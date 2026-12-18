@@ -1,5 +1,7 @@
 # audiobook-app
 
+[English](README.md) · [简体中文](README.zh-Hans.md) · [繁體中文](README.zh-Hant.md)
+
 Turn a Chinese novel (a TXT file) into a full-cast audiobook on your own GPU machine:
 every character gets their own voice, and you listen on your phone.
 

@@ -1,0 +1,102 @@
+# audiobook-app
+
+[English](README.md) · [简体中文](README.zh-Hans.md) · [繁體中文](README.zh-Hant.md)
+
+在自己的 GPU 電腦上，把中文小說（TXT 檔案）製作成多角色配音的有聲書：每個角色都有自己的聲音，用手機即可收聽。
+
+這是一個供個人自用的單使用者專案：由一台配備 NVIDIA GPU 的 Windows 筆電負責所有運算，手機透過 [Tailscale](https://tailscale.com) 直接與它連線。除了角色分析步驟會將各章文字傳送至 DeepSeek API 之外，書籍文字與音訊都保留在你自己的裝置上。
+
+## 運作方式
+
+1. **上傳**：從手機上傳 TXT 檔案，伺服器會將文字正規化並切分章節。
+2. **角色分析**：語言模型（DeepSeek）依序閱讀各章，建立角色列表（別名、性別、年齡層、簡短的聲音描述），並標註每處引號內容的說話人。產生的結果是一份不含書籍正文的角色清單檔案（[`docs/cast-format.md`](docs/cast-format.md)）。
+3. **產生候選聲音**：GPU 為旁白和主要角色各設計 3 個候選聲音：先由 Qwen3-TTS VoiceDesign 依聲音描述產生參考音訊片段，再由 IndexTTS-2.5 用它朗讀該角色在書中的一句台詞。
+4. **選擇聲音**：在手機上為每個角色選定一個聲音，也可以自行描述想要的聲音來產生 3 個新候選。
+5. **第一章**：用選好的聲音渲染第一章；試聽後若覺得滿意，即可確認繼續。
+6. **其餘章節**：全書其餘部分逐章渲染。收聽時可隨時點選「標記這句」（例如說話人有誤或朗讀效果不佳），該句會單獨重錄。
+
+```
+phone (web page or Android app) ──HTTPS over Tailscale──> laptop: FastAPI server
+                                                            ├─ job queue (SQLite), one GPU job at a time
+                                                            ├─ IndexTTS-2.5 worker     (its own env)
+                                                            ├─ Qwen3-TTS worker        (its own env)
+                                                            └─ attribution: DeepSeek API
+```
+
+兩個 TTS 模型鎖定了不同版本的 `transformers`，因此各自以子行程在獨立環境中執行，且同一時間只有一個模型會佔用 GPU。需要空出 GPU 做其他事時，可以從手機上暫停渲染。
+
+## 目錄結構
+
+| 路徑 | 說明 |
+|---|---|
+| `src/server/` | Python 3.12 伺服器（FastAPI、uv）：API、工作佇列、角色分析、GPU 工作行程 |
+| `src/server/windows/` | 筆電端使用的防火牆規則與排程工作指令碼 |
+| `src/web/` | 手機端網頁介面：純 HTML、CSS 與 JS，由伺服器直接提供 |
+| `src/app/` | 使用同一套 API 的 Android 應用程式（Expo、TypeScript）：支援含鎖定畫面控制的背景播放、離線下載、QR 碼配對 |
+| `docs/cast-format.md` | 記錄台詞歸屬的 `cast/0.1` 格式說明 |
+| `examples/fog-harbour.txt` | 用於試跑整套流程的虛構短篇故事 |
+
+介面提供簡體中文、繁體中文與英文三種語言。
+
+## 環境需求
+
+- Windows 11，配備 12 GB 以上顯示卡記憶體（VRAM）的 NVIDIA GPU。
+- 筆電與手機皆已安裝 [Tailscale](https://tailscale.com)，並在 tailnet 中啟用 MagicDNS 與 HTTPS 憑證。
+- [IndexTTS-2.5](https://github.com/index-tts/index-tts) 與 [Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS)（VoiceDesign 模型），分別安裝在各自獨立的目錄中，並擁有各自的 `.venv`。這兩者不包含在本儲存庫內，各自適用其授權條款。
+- DeepSeek API 金鑰。
+- 伺服器端需安裝 [uv](https://docs.astral.sh/uv/)。
+- 僅建置 Android 應用程式時需要：macOS（用於執行建置指令碼）、Node.js 22 或更新版本、JDK 17 以及 Android SDK。
+
+## 筆電端設定
+
+以下路徑皆為預設值。伺服器會讀取三個環境變數：`AUDIOBOOK_TTS_ROOT`（存放兩個 TTS 安裝目錄的資料夾，預設為 `%USERPROFILE%\tts`）、`AUDIOBOOK_ROOT`（存放書籍的目錄，預設為 `%USERPROFILE%\audiobooks`）與 `AUDIOBOOK_PORT`（預設為 8443）。防火牆指令碼則改以 `-Port` 參數指定連接埠。
+
+1. 將兩個 TTS 模型分別安裝至 `%USERPROFILE%\tts\index-tts` 與 `%USERPROFILE%\tts\qwen3-tts`，各自建立獨立的 `.venv`。
+2. 將 `src/server` 與 `src/web` 複製到 `%USERPROFILE%\tts\audiobook-app\server` 與 `...\web`，接著在 `server\` 目錄下執行 `uv sync`。
+3. 以系統管理員身分開啟 PowerShell，僅在 Tailscale 網路介面上放行該連接埠：
+   `powershell -NoProfile -ExecutionPolicy Bypass -File windows\firewall-rule.ps1`
+4. 直接在筆電本機操作（不要透過 SSH：大多數 SSH 工作階段無法存取 Windows 認證管理員），建立存取權杖並儲存 DeepSeek 金鑰：
+   ```
+   .venv\Scripts\audiobook-token.exe new
+   .venv\Scripts\python.exe -m keyring set audiobook-app deepseek-api-key
+   ```
+5. 將伺服器註冊為登入時自動啟動的排程工作，並立即啟動：
+   ```
+   powershell -NoProfile -ExecutionPolicy Bypass -File windows\register-task.ps1
+   Start-ScheduledTask audiobook-server
+   ```
+
+`audiobook-token.exe new` 會顯示一組 QR 碼。用手機掃描後會開啟 `https://<laptop>.<tailnet>.ts.net:8443/` 並完成瀏覽器配對。之後可執行 `.venv\Scripts\audiobook-token.exe show` 再次顯示。
+
+## Android 應用程式
+
+在手機上單用網頁介面就已足夠。Android 應用程式額外提供含鎖定畫面控制的背景播放與離線下載功能。建置方式（於 macOS 上）：
+
+1. 將 `src/app/scripts/local.env.example` 複製為 `src/app/scripts/local.env` 並設定 Android SDK 路徑；也可在其中選填你自己的正式版簽章金鑰。
+2. 執行 `src/app/scripts/sync.sh` 將應用程式複製到原始碼目錄樹外的建置資料夾（`$APP_BUILD_DIR`）；首次使用時先在該目錄下執行 `npm install`，接著執行 `src/app/scripts/build-apk.sh` 建置正式版 APK。
+
+掃描同一個 QR 碼即可完成應用程式配對。應用程式會先顯示伺服器位址，並在傳送權杖前詢問確認。
+
+## 安全模型
+
+- 伺服器僅綁定筆電的 Tailscale 位址（位於 `100.64.0.0/10` 網段內），否則拒絕啟動；絕不監聽 `0.0.0.0` 或區域網路。
+- 使用 Tailscale 憑證提供 HTTPS，並在憑證到期前自動重新取得。
+- 同屬一個 tailnet 是第一道關卡，隨機存取權杖是第二道關卡：權杖在筆電上保存於 Windows 認證管理員，在手機上則存於 Cookie（網頁版）或 Android 金鑰庫（應用程式版）。配對 QR 碼會將權杖放在 URL 片段中，瀏覽器發送請求時不會附帶該部分；頁面讀取並向伺服器驗證後，就會將它從網址列移除。
+- 上傳檔案有大小上限且僅以純文字讀取；書籍 ID 與檔案名稱皆由伺服器產生。
+- DeepSeek 金鑰只保留在筆電上，絕不會傳送到手機或寫入日誌。
+- 模型回傳的內容一律視為不可信輸入：ID、名稱與標籤皆會經過檢查與長度限制。
+
+## 開發
+
+```
+cd src/server && uv run pytest
+cd src/app && npm install && npm test && npx tsc --noEmit
+```
+
+## 目前狀態
+
+單台筆電搭配單支手機的端對端流程已完整可用：上傳、角色分析、候選聲音試聽、章節渲染、標記句子、網頁介面與 Android 應用程式。尚未實作：EPUB 匯入、渲染速度最佳化，以及任何多使用者功能。
+
+## 授權條款
+
+MIT，詳見 [`LICENSE`](LICENSE)。
