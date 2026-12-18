@@ -1,0 +1,745 @@
+"""Attribution: quote cut, request text, answer checks, the run, the client, the API."""
+
+import io
+import json
+import time
+import urllib.error
+from pathlib import Path
+from urllib.parse import quote
+
+import pytest
+from fastapi.testclient import TestClient
+
+from audiobook import attribution as at
+from audiobook.app import Settings, create_app
+from audiobook.auth import COOKIE_NAME
+from audiobook.chapters import Chapter
+from audiobook.jobqueue import JobQueue
+from audiobook.library import Library
+from audiobook.quotes import quote_spans
+from audiobook.textio import normalise, paragraphs
+
+PRIVATE = Path(__file__).resolve().parents[3] / "data" / "private"
+
+
+# --- quote-split/1 ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("text, spans", [
+    ("他说：“走吧。”", [(3, 8)]),
+    ("“甲。”她说，“乙。”", [(0, 4), (7, 11)]),
+    ("“长长的一段话，没有结束", [(0, 12)]),
+    ("「走吧。」他说", [(0, 5)]),
+    ("没有引号”的段落", []),
+    ("“外面‘里面’外面”", [(0, 10)]),
+    ("“开“还在”", [(0, 6)]),
+])
+def test_quote_spans(text, spans):
+    assert quote_spans(text) == spans
+
+
+# A local reference cut, made by hand for a book that is not part of the repository:
+# data/private/quote-reference.json = {"quotes": "<quotes.json>", "chapters": {"<number>":
+# "<chapter text file>", ...}}, paths relative to data/private.
+REFERENCE = PRIVATE / "quote-reference.json"
+
+
+@pytest.mark.skipif(not REFERENCE.exists(), reason="no local quote reference")
+def test_quote_spans_match_the_reference_cut():
+    manifest = json.loads(REFERENCE.read_text("utf-8"))
+    ref = json.loads((PRIVATE / manifest["quotes"]).read_text("utf-8"))
+    want = {k: (v["chapter"], v["p"], v["start"], v["end"]) for k, v in ref["quotes"].items()}
+    got = {}
+    for number, name in manifest["chapters"].items():
+        number = int(number)
+        text = (PRIVATE / name).read_text("utf-8")
+        for p, para in enumerate(paragraphs(normalise(text))):
+            if p == 0:
+                continue  # the heading
+            for n, (s, e) in enumerate(quote_spans(para), 1):
+                got[f"{number}.{p}.{n}"] = (number, p, s, e)
+    assert got == want
+
+
+# --- request text ----------------------------------------------------------------------
+
+
+PARAS = ["第一章 开端", "他说：“走吧。”", "天黑了。", "“好。”“真的？”"]
+
+
+def chapter_text(paras=PARAS):
+    return at.ChapterText.from_book(paras, Chapter(0, paras[0], "chapter", 0, 1, len(paras), 0))
+
+
+def test_listing_marks_every_quote_and_keeps_the_heading_whole():
+    text = chapter_text(["第一章 “标题”", *PARAS[1:]])
+    (part,) = text.parts()
+    assert part.text.splitlines() == [
+        "p0 [heading]: 第一章 “标题”",
+        "p1: 他说：⟨0.1.1⟩“走吧。”",
+        "p2: 天黑了。",
+        "p3: ⟨0.3.1⟩“好。”⟨0.3.2⟩“真的？”",
+    ]
+    assert part.markers == ["0.1.1", "0.3.1", "0.3.2"]
+
+
+def test_long_chapters_are_cut_at_paragraphs(monkeypatch):
+    monkeypatch.setattr(at, "CHUNK_CHARS", 12)
+    parts = chapter_text().parts()
+    assert [p.markers for p in parts] == [["0.1.1"], ["0.3.1", "0.3.2"]]
+
+
+def test_parts_without_quotes_are_not_sent(monkeypatch):
+    monkeypatch.setattr(at, "CHUNK_CHARS", 1)
+    assert len(chapter_text().parts()) == 2  # p0 and p2 hold no quote
+
+
+def test_oversized_paragraph_is_not_sent(monkeypatch):
+    monkeypatch.setattr(at, "MAX_PART_CHARS", 5)
+    with pytest.raises(at.AttributionError) as exc:
+        chapter_text().parts()
+    assert exc.value.code == "too_long" and not exc.value.fatal
+
+
+def test_system_prompt_does_not_change_with_the_list():
+    part = chapter_text().parts()[0]
+    a = at.user_message([], {}, part, 1, 1)
+    b = at.user_message([at.clean_character({"id": "zhang-san", "name": "张三"})], {}, part, 1, 2)
+    assert "zhang-san" in b and "part 1 of 2" in b and "zhang-san" not in a
+    assert "{" not in at.SYSTEM_PROMPT.split("Return only JSON")[0]
+
+
+# --- answers ---------------------------------------------------------------------------
+
+
+def test_parse_answer_keeps_only_valid_labels():
+    content = json.dumps({
+        "characters": [{"id": "zhang-san", "name": "张三\u0007", "aliases": ["老张", 3, ""],
+                        "gender": "male", "age_band": "old", "voice": "low", "minor": "yes"},
+                       {"id": "Bad Id", "name": "x"}],
+        "labels": {
+            "0.1.1": {"kind": "speech", "speaker": "zhang-san", "confidence": "high"},
+            "0.3.1": {"kind": "other"},
+            "0.3.2": {"kind": "speech", "speaker": "../etc"},
+            "9.9.9": {"kind": "speech", "speaker": "zhang-san"},
+        },
+    })
+    updates, labels = at.parse_answer(content, ["0.1.1", "0.3.1", "0.3.2"])
+    assert updates == [{"id": "zhang-san", "name": "张三", "aliases": ["老张"], "gender": "male",
+                        "age_band": "unknown", "voice": "low", "minor": False}]
+    assert labels == {"0.1.1": {"kind": "speech", "speaker": "zhang-san", "confidence": "high"},
+                      "0.3.1": {"kind": "other", "confidence": "low"}}
+
+
+@pytest.mark.parametrize("content", ["not json", "[]", "null"])
+def test_parse_answer_rejects_non_objects(content):
+    with pytest.raises(at.AttributionError) as exc:
+        at.parse_answer(content, [])
+    assert exc.value.code == "bad_response" and not exc.value.fatal
+
+
+@pytest.mark.parametrize("speaker, ok", [("a", True), ("zhang-san+li-si", True), ("a+b+c+d+e", False),
+                                         ("A", False), ("a--b", False), ("a" * 65, False), ("", False)])
+def test_valid_speaker(speaker, ok):
+    assert at.valid_speaker(speaker) is ok
+
+
+def test_merge_never_renames_and_unions_aliases():
+    old = [at.clean_character({"id": "x", "name": "周伯", "aliases": ["老周"]})]
+    new = [at.clean_character({"id": "x", "name": "周海生", "aliases": ["老周", "周叔"],
+                               "gender": "male", "voice": "cool"}),
+           at.clean_character({"id": "y", "name": "侍卫", "minor": True})]
+    merged = at.merge_characters(old, new)
+    assert [c["id"] for c in merged] == ["x", "y"]
+    assert merged[0]["name"] == "周伯"
+    assert merged[0]["aliases"] == ["老周", "周海生", "周叔"]
+    assert merged[0]["gender"] == "male" and merged[0]["voice"] == "cool"
+
+
+def test_unlisted_speakers_get_an_entry():
+    chars = at.add_unlisted_speakers([], {"m": {"kind": "speech", "speaker": "a+b"}})
+    assert [(c["id"], c["minor"]) for c in chars] == [("a", True), ("b", True)]
+
+
+# --- the run ---------------------------------------------------------------------------
+
+
+BOOK = "第一章 开端\n张三说：“走吧。”\n李四说：“好。”\n第二章 转折\n“下雨了。”\n天黑了。\n"
+
+
+class FakeClient:
+    """Labels every marker as speech by zhang-san, adding him on first sight."""
+
+    def __init__(self, fail_on=None, drop=False):
+        self.calls = []
+        self.fail_on = fail_on or {}
+        self.drop = drop
+
+    def complete(self, system, user, wait):
+        self.calls.append(user)
+        n = len(self.calls)
+        if n in self.fail_on:
+            raise self.fail_on[n]
+        markers = [line.split("⟩")[0] for line in user.split("⟨")[1:]]
+        labels = {m: {"kind": "speech", "speaker": "zhang-san", "confidence": "high"}
+                  for m in markers}
+        if self.drop and n == 1:
+            labels = {}
+        content = {"characters": [] if "zhang-san" in user.split("Chapter")[0] else
+                   [{"id": "zhang-san", "name": "张三", "aliases": [], "gender": "male",
+                     "age_band": "adult", "voice": "calm", "minor": False}],
+                   "labels": labels}
+        return at.Answer(json.dumps(content, ensure_ascii=False),
+                         {"prompt_tokens": 1000, "completion_tokens": 2000})
+
+
+@pytest.fixture
+def book(tmp_path):
+    lib = Library(tmp_path)
+    return lib.folder(lib.create(normalise(BOOK), "书"))
+
+
+def never():
+    return False
+
+
+def test_run_labels_every_chapter(book):
+    client = FakeClient()
+    assert at.run_book(book, client, never, lambda s: False) == "done"
+    assert len(client.calls) == 2
+    status = json.loads((book / "cast/status.json").read_text("utf-8"))
+    assert status["state"] == "done" and status["chapters_done"] == 2
+    assert status["lines"] == {"zhang-san": {"speech": 3, "thought": 0, "written": 0}}
+    assert status["usage"]["cost_usd_peak"] == round((1000 * 0.30 + 2000 * 1.20) * 2 / 1e6, 5)
+    ch = json.loads((book / "cast/ch-00000.json").read_text("utf-8"))
+    assert ch["paragraph_count"] == 3 and ch["heading"] is True
+    assert ch["paragraphs"][1]["segments"] == [
+        {"start": 0, "end": 4, "kind": "narration"},
+        {"start": 4, "end": 9, "kind": "speech", "confidence": "high", "speaker": "zhang-san"},
+    ]
+    cast = at.cast(book)
+    assert [(c["id"], c["lines"]) for c in cast["characters"]] == [("zhang-san", 3)]
+    assert at.done_chapters(book) == {0, 1}
+
+
+def test_run_resumes_after_a_stop(book):
+    calls = []
+
+    def stop_after_first():
+        return len(calls) >= 1
+
+    client = FakeClient()
+    orig = client.complete
+    client.complete = lambda *a: calls.append(1) or orig(*a)
+    assert at.run_book(book, client, stop_after_first, lambda s: False) == "stopped"
+    assert at.done_chapters(book) == {0}
+    second = FakeClient()
+    assert at.run_book(book, second, never, lambda s: False) == "done"
+    assert len(second.calls) == 1  # only chapter 2
+    status = json.loads((book / "cast/status.json").read_text("utf-8"))
+    assert status["lines"]["zhang-san"]["speech"] == 3  # counted once
+    assert status["usage"]["requests"] == 2
+
+
+def test_chapter_failure_is_recorded_and_skipped(book):
+    client = FakeClient(fail_on={1: at.AttributionError("content_filter", fatal=False)})
+    assert at.run_book(book, client, never, lambda s: False) == "done"
+    status = json.loads((book / "cast/status.json").read_text("utf-8"))
+    assert status["failed"] == [{"index": 0, "code": "content_filter"}]
+    assert at.done_chapters(book) == {1}
+    # Starting again retries the failed chapter only.
+    again = FakeClient()
+    at.run_book(book, again, never, lambda s: False)
+    assert len(again.calls) == 1 and at.done_chapters(book) == {0, 1}
+
+
+def test_fatal_error_stops_the_run(book):
+    client = FakeClient(fail_on={1: at.AttributionError("auth", fatal=True)})
+    with pytest.raises(at.AttributionError):
+        at.run_book(book, client, never, lambda s: False)
+    assert len(client.calls) == 1
+    assert json.loads((book / "cast/status.json").read_text("utf-8"))["state"] == "failed"
+
+
+def test_missing_labels_are_asked_again_then_go_to_the_narrator(book):
+    client = FakeClient(drop=True)
+    at.run_book(book, client, never, lambda s: False)
+    assert len(client.calls) == 3  # chapter 1 asked twice
+    always_drop = FakeClient()
+    always_drop.complete = lambda s, u, w: at.Answer('{"labels": {}}', {})
+    (book / "cast/ch-00001.json").unlink()
+    at.run_book(book, always_drop, never, lambda s: False)
+    seg = json.loads((book / "cast/ch-00001.json").read_text("utf-8"))["paragraphs"][1]["segments"]
+    assert seg == [{"start": 0, "end": 6, "kind": "other", "confidence": "missing"}]
+
+
+# --- the client ------------------------------------------------------------------------
+
+
+KEY = "sk-test-not-a-real-key-0000000000"
+
+
+class FakeResponse(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self.close()
+
+
+def opener(*results):
+    seen = []
+
+    def open_(request, timeout):
+        seen.append(request)
+        result = results[len(seen) - 1]
+        if isinstance(result, Exception):
+            raise result
+        return FakeResponse(json.dumps(result).encode())
+
+    open_.seen = seen
+    return open_
+
+
+def http_error(code, body=b"{}"):
+    return urllib.error.HTTPError("https://api.deepseek.com", code, "x", {}, io.BytesIO(body))
+
+
+OK = {"choices": [{"message": {"content": "{}"}, "finish_reason": "stop"}],
+      "usage": {"prompt_tokens": 5}}
+
+
+def test_client_sends_the_key_only_in_the_header():
+    open_ = opener(OK)
+    answer = at.DeepSeek(KEY, open_).complete("s", "u", lambda s: False)
+    assert answer.content == "{}" and answer.usage == {"prompt_tokens": 5}
+    (req,) = open_.seen
+    assert req.get_header("Authorization") == "Bearer " + KEY
+    assert KEY not in req.data.decode() and KEY not in req.full_url
+    assert KEY not in repr(at.DeepSeek(KEY, open_))
+
+
+@pytest.mark.parametrize("error, code, fatal", [
+    (http_error(401), "auth", True),
+    (http_error(402), "balance", True),
+    (http_error(400, b'{"error":{"message":"Content Exists Risk"}}'), "content_filter", False),
+    (http_error(400), "bad_request", False),
+])
+def test_client_error_codes(error, code, fatal):
+    with pytest.raises(at.AttributionError) as exc:
+        at.DeepSeek(KEY, opener(error)).complete("s", "u", lambda s: False)
+    assert (exc.value.code, exc.value.fatal) == (code, fatal)
+    assert KEY not in str(exc.value) and exc.value.__cause__ is None
+
+
+def test_client_retries_busy_and_unreachable_api():
+    waits = []
+    open_ = opener(http_error(429), urllib.error.URLError("down"), http_error(503), OK)
+    at.DeepSeek(KEY, open_).complete("s", "u", lambda s: waits.append(s) or False)
+    assert waits == list(at.RETRY_WAITS)
+
+
+def test_client_gives_up_after_retries():
+    open_ = opener(*[http_error(429)] * 4)
+    with pytest.raises(at.AttributionError) as exc:
+        at.DeepSeek(KEY, open_).complete("s", "u", lambda s: False)
+    assert exc.value.code == "rate" and exc.value.fatal
+
+
+def test_client_stops_while_waiting():
+    with pytest.raises(at.AttributionError) as exc:
+        at.DeepSeek(KEY, opener(http_error(500))).complete("s", "u", lambda s: True)
+    assert exc.value.code == "stopped"
+
+
+@pytest.mark.parametrize("body", [{}, {"choices": []},
+                                  {"choices": [{"message": {"content": "{}"}, "finish_reason": "length"}]}])
+def test_client_bad_answers(body):
+    with pytest.raises(at.AttributionError) as exc:
+        at.DeepSeek(KEY, opener(body)).complete("s", "u", lambda s: False)
+    assert exc.value.code == "bad_response" and not exc.value.fatal
+
+
+def test_missing_key(monkeypatch):
+    import keyring
+
+    monkeypatch.setattr(keyring, "get_password", lambda s, u: None)
+    with pytest.raises(at.AttributionError) as exc:
+        at.load_key()
+    assert exc.value.code == "no_key"
+
+
+# --- the queue -------------------------------------------------------------------------
+
+
+def test_queue_jobs(tmp_path):
+    q = JobQueue(tmp_path / "q.sqlite3")
+    a = q.enqueue("attribute", "b1")
+    assert q.enqueue("attribute", "b1") == a  # one active job per book
+    assert q.claim("attribute") == (a, "b1")
+    assert q.claim("attribute") is None
+    assert q.counts()["running"] == 0  # attribution is not a GPU job
+    assert q.cancel("attribute", "b1")
+    q.finish(a, "done")
+    assert q.state_of(a) == "cancelled"  # a cancelled job stays cancelled
+    b = q.enqueue("attribute", "b1")
+    q.claim("attribute")
+    assert q.requeue_running("attribute") == 1
+    assert q.latest("attribute", "b1") == {"id": b, "state": "queued", "error": None}
+
+
+# --- the API ---------------------------------------------------------------------------
+
+
+TOKEN = "t" * 43
+HOST = "laptop.example.ts.net"
+CLIENT = {"X-Audiobook-Client": "1"}
+
+
+def make_client(tmp_path, factory):
+    settings = Settings(root=tmp_path / "books", allowed_hosts=[HOST],
+                        attribution_client=factory)
+    c = TestClient(create_app(settings, TOKEN), base_url=f"https://{HOST}")
+    c.cookies.set(COOKIE_NAME, TOKEN)
+    return c
+
+
+def upload(c):
+    r = c.post("/api/books", content=BOOK.encode(), headers={
+        **CLIENT, "X-Book-Title": quote("书"), "Content-Type": "text/plain"})
+    assert r.status_code == 201
+    return r.json()["id"]
+
+
+def wait_for(c, book_id, states, timeout=10):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        book = c.get(f"/api/books/{book_id}").json()
+        if book["attribution"]["state"] in states:
+            return book
+        time.sleep(0.05)
+    raise AssertionError(book["attribution"])
+
+
+def test_api_runs_attribution_and_lists_the_cast(tmp_path):
+    with make_client(tmp_path, FakeClient) as c:
+        book_id = upload(c)
+        before = c.get(f"/api/books/{book_id}").json()
+        assert before["attribution"]["state"] == "none"
+        assert before["attribution"]["estimate_usd_peak"] >= 0
+        assert [ch["attributed"] for ch in before["chapters"]] == [False, False]
+        assert c.post(f"/api/books/{book_id}/attribution", json={"action": "start"}).status_code == 403
+        r = c.post(f"/api/books/{book_id}/attribution", json={"action": "start"}, headers=CLIENT)
+        assert r.status_code == 200
+        book = wait_for(c, book_id, {"done"})
+        assert book["attribution"]["chapters_done"] == 2
+        assert [ch["attributed"] for ch in book["chapters"]] == [True, True]
+        cast = c.get(f"/api/books/{book_id}/cast").json()
+        assert cast["characters"][0]["name"] == "张三" and cast["characters"][0]["lines"] == 3
+
+
+def test_api_reports_a_missing_key(tmp_path):
+    def no_key():
+        raise at.AttributionError("no_key", fatal=True)
+
+    with make_client(tmp_path, no_key) as c:
+        book_id = upload(c)
+        c.post(f"/api/books/{book_id}/attribution", json={"action": "start"}, headers=CLIENT)
+        book = wait_for(c, book_id, {"failed"})
+        assert book["attribution"]["error"] == "no_key"
+
+
+def test_api_attribution_rejects_bad_input(tmp_path):
+    c = make_client(tmp_path, FakeClient)
+    book_id = upload(c)
+    assert c.post(f"/api/books/{book_id}/attribution", json={"action": "go"},
+                  headers=CLIENT).status_code == 422
+    assert c.post("/api/books/0123456789ab/attribution", json={"action": "start"},
+                  headers=CLIENT).status_code == 404
+    assert c.get("/api/books/0123456789ab/cast").status_code == 404
+    assert c.get(f"/api/books/{book_id}/cast").json()["characters"] == []
+
+
+def test_api_stop_cancels_a_running_job(tmp_path):
+    started = []
+
+    class Slow(FakeClient):
+        def complete(self, system, user, wait):
+            started.append(1)
+            wait(0.3)
+            return super().complete(system, user, wait)
+
+    with make_client(tmp_path, Slow) as c:
+        book_id = upload(c)
+        c.post(f"/api/books/{book_id}/attribution", json={"action": "start"}, headers=CLIENT)
+        deadline = time.monotonic() + 5
+        while not started and time.monotonic() < deadline:
+            time.sleep(0.02)
+        r = c.post(f"/api/books/{book_id}/attribution", json={"action": "stop"}, headers=CLIENT)
+        assert r.json()["state"] == "cancelled"
+        time.sleep(0.8)
+        book = c.get(f"/api/books/{book_id}").json()
+        assert book["attribution"]["state"] == "cancelled"
+        assert book["attribution"]["chapters_done"] < 2
+        # Starting again finishes the rest.
+        c.post(f"/api/books/{book_id}/attribution", json={"action": "start"}, headers=CLIENT)
+        assert wait_for(c, book_id, {"done"})["attribution"]["chapters_done"] == 2
+
+
+# --- review fixes ----------------------------------------------------------------------
+
+
+def test_authorization_is_not_forwarded_on_redirect():
+    open_ = opener(OK)
+    at.DeepSeek(KEY, open_).complete("s", "u", lambda s: False)
+    (req,) = open_.seen
+    assert "Authorization" in req.unredirected_hdrs and "Authorization" not in req.headers
+    assert at._NoRedirect().redirect_request(req, None, 302, "x", {}, "https://evil.example/") is None
+
+
+def test_default_opener_has_no_proxy_and_no_redirect():
+    import urllib.request
+
+    opener_ = urllib.request.build_opener(urllib.request.ProxyHandler({}), at._NoRedirect())
+    proxies = [h for h in opener_.handlers if isinstance(h, urllib.request.ProxyHandler)]
+    assert all(h.proxies == {} for h in proxies)
+    assert any(isinstance(h, at._NoRedirect) for h in opener_.handlers)
+
+
+def test_redirect_status_stops_the_job():
+    with pytest.raises(at.AttributionError) as exc:
+        at.DeepSeek(KEY, opener(http_error(302))).complete("s", "u", lambda s: False)
+    assert (exc.value.code, exc.value.fatal) == ("redirect", True)
+
+
+def test_huge_answer_is_refused(monkeypatch):
+    monkeypatch.setattr(at, "MAX_RESPONSE_BYTES", 100)
+
+    def open_(request, timeout):
+        return FakeResponse(b"x" * 1000)
+
+    with pytest.raises(at.AttributionError) as exc:
+        at.DeepSeek(KEY, open_).complete("s", "u", lambda s: False)
+    assert exc.value.code == "bad_response"
+
+
+def test_broken_http_is_retried():
+    import http.client
+
+    open_ = opener(http.client.IncompleteRead(b""), OK)
+    waits = []
+    at.DeepSeek(KEY, open_).complete("s", "u", lambda s: waits.append(s) or False)
+    assert len(open_.seen) == 2
+
+
+def test_deeply_nested_answers_fail_the_chapter_only():
+    nested = "[" * 100000 + "]" * 100000
+    with pytest.raises(at.AttributionError) as exc:
+        at.parse_answer(nested, [])
+    assert exc.value.code == "bad_response"
+    with pytest.raises(at.AttributionError):
+        at._answer(nested.encode())
+
+
+def test_unbelievable_usage_is_ignored():
+    total = {}
+    at._add_usage(total, {"prompt_tokens": 10**309, "completion_tokens": True,
+                          "prompt_cache_miss_tokens": -5})
+    assert total["cost_usd_peak"] == 0.0 and total["requests"] == 1
+    json.dumps(total, allow_nan=False)
+
+
+def test_failed_answers_still_count_their_cost():
+    body = {"choices": [{"message": {"content": "{}"}, "finish_reason": "length"}],
+            "usage": {"completion_tokens": 1000}}
+    with pytest.raises(at.AttributionError) as exc:
+        at.DeepSeek(KEY, opener(body)).complete("s", "u", lambda s: False)
+    assert exc.value.usage == {"completion_tokens": 1000}
+
+
+@pytest.mark.parametrize("key", ["   ", "a b", "ab\nc", "ключ", None, ""])
+def test_unusable_keys(monkeypatch, key):
+    import keyring
+
+    monkeypatch.setattr(keyring, "get_password", lambda s, u: key)
+    with pytest.raises(at.AttributionError) as exc:
+        at.load_key()
+    assert exc.value.code == "no_key"
+
+
+def test_speakers_outside_the_capped_list_go_to_the_narrator(monkeypatch):
+    monkeypatch.setattr(at, "MAX_CHARACTERS", 1)
+    labels = {"m1": {"kind": "speech", "speaker": "a"}, "m2": {"kind": "speech", "speaker": "b"},
+              "m3": {"kind": "speech", "speaker": "a+b"}}
+    chars = at.add_unlisted_speakers([], labels)
+    assert [c["id"] for c in chars] == ["a"]
+    assert at.drop_unknown_speakers(chars, labels) == {
+        "m1": {"kind": "speech", "speaker": "a"},
+        "m2": {"kind": "other", "confidence": "missing"},
+        "m3": {"kind": "other", "confidence": "missing"},
+    }
+
+
+def test_prompt_list_leaves_out_quiet_walk_ons_first(monkeypatch):
+    chars = [at.clean_character({"id": f"c{i}", "name": "人" * 10, "minor": i % 2 == 0})
+             for i in range(10)]
+    full = len(at.prompt_list(chars, {}))
+    monkeypatch.setattr(at, "PROMPT_LIST_CHARS", full - 300)  # room for 6 of 10
+    listed = json.loads(at.prompt_list(chars, {"c0": {"speech": 9}}))
+    ids = [c["id"] for c in listed]
+    assert len(at.prompt_list(chars, {})) <= full - 300
+    assert ids == sorted(ids, key=lambda x: int(x[1:]))  # order kept
+    assert "c1" in ids and "c0" in ids and "c2" not in ids  # minor with lines kept longer
+
+
+def test_parts_are_capped_by_quote_count(monkeypatch):
+    monkeypatch.setattr(at, "MAX_MARKERS_PER_PART", 2)
+    parts = chapter_text().parts()
+    assert [p.markers for p in parts] == [["0.1.1"], ["0.3.1", "0.3.2"]]
+    monkeypatch.setattr(at, "MAX_MARKERS_PER_PART", 1)
+    with pytest.raises(at.AttributionError):
+        chapter_text().parts()
+
+
+def test_merge_ignores_a_missing_name():
+    old = [at.clean_character({"id": "x", "name": "甲"})]
+    merged = at.merge_characters(old, [at.clean_character({"id": "x", "aliases": ["甲", "乙"]})])
+    assert merged[0]["aliases"] == ["乙"]
+
+
+LONG = ("第一章 开端\n" + "张三说：“走吧。”\n" * 6 + "第二章 转折\n“下雨了。”\n")
+
+
+@pytest.fixture
+def long_book(tmp_path):
+    lib = Library(tmp_path)
+    return lib.folder(lib.create(normalise(LONG), "书"))
+
+
+def test_long_chapter_resumes_at_the_next_part(long_book, monkeypatch):
+    monkeypatch.setattr(at, "MAX_MARKERS_PER_PART", 2)  # chapter 1: 3 parts
+    first = FakeClient()
+    stop_after = lambda: len(first.calls) >= 2  # noqa: E731
+    assert at.run_book(long_book, first, stop_after, lambda s: False) == "stopped"
+    partial = json.loads((long_book / "cast/ch-00000.partial.json").read_text("utf-8"))
+    assert partial["done"] == 2 and partial["parts"] == 3
+    second = FakeClient()
+    assert at.run_book(long_book, second, never, lambda s: False) == "done"
+    assert len(second.calls) == 2  # part 3 of chapter 1, then chapter 2
+    assert not (long_book / "cast/ch-00000.partial.json").exists()
+    status = json.loads((long_book / "cast/status.json").read_text("utf-8"))
+    assert status["lines"]["zhang-san"]["speech"] == 7
+
+
+def test_repeated_failures_stop_the_job(tmp_path, monkeypatch):
+    lib = Library(tmp_path)
+    text = "".join(f"第{i}章 题\n“话。”\n" for i in range(1, 9))
+    book = lib.folder(lib.create(normalise(text), "书"))
+    refuse = FakeClient()
+    refuse.complete = lambda s, u, w: (_ for _ in ()).throw(at.AttributionError("content_filter", False))
+    assert at.run_book(book, refuse, never, lambda s: False) == "done"  # refusals do not count
+    broken = FakeClient()
+    broken.complete = lambda s, u, w: (broken.calls.append(1),
+                                       (_ for _ in ()).throw(at.AttributionError("bad_request", False)))[1]
+    with pytest.raises(at.AttributionError) as exc:
+        at.run_book(book, broken, never, lambda s: False)
+    assert exc.value.code == "too_many_failures" and len(broken.calls) == at.MAX_CONSECUTIVE_FAILURES
+
+
+def test_second_ask_keeps_the_first_answers_labels(book):
+    answers = iter([
+        {"labels": {"0.1.1": {"kind": "speech", "speaker": "a"}}},  # 1 of 2: ask again
+        {"labels": {}},
+        {"labels": {"1.1.1": {"kind": "other"}}},
+    ])
+    client = FakeClient()
+    client.complete = lambda s, u, w: at.Answer(json.dumps(next(answers)), {})
+    at.run_book(book, client, never, lambda s: False)
+    segs = json.loads((book / "cast/ch-00000.json").read_text("utf-8"))["paragraphs"][1]["segments"]
+    assert segs[1]["speaker"] == "a"
+
+
+def test_only_one_worker_per_queue(tmp_path):
+    from audiobook.worker import AttributionWorker
+
+    lib, q = Library(tmp_path / "b"), JobQueue(tmp_path / "q.sqlite3")
+    w1, w2 = AttributionWorker(lib, q, FakeClient), AttributionWorker(lib, q, FakeClient)
+    assert w1.start()
+    try:
+        assert not w2.start()
+    finally:
+        w1.stop()
+    assert w2.start()
+    w2.stop()
+
+
+# --- review round 2 --------------------------------------------------------------------
+
+
+def test_damaged_character_list_stops_instead_of_wiping(book):
+    at.run_book(book, FakeClient(), never, lambda s: False)
+    (book / "cast/characters.json").write_text("{broken", "utf-8")
+    (book / "cast/ch-00001.json").unlink()
+    with pytest.raises(at.AttributionError) as exc:
+        at.run_book(book, FakeClient(), never, lambda s: False)
+    assert exc.value.code == "damaged_cast"
+    assert (book / "cast/characters.json").read_text("utf-8") == "{broken"
+
+
+def test_slow_answers_hit_the_deadline(monkeypatch):
+    monkeypatch.setattr(at, "CALL_DEADLINE", 0.05)
+
+    class Drip(FakeResponse):
+        def read1(self, n):
+            time.sleep(0.03)
+            return b"x"
+
+    def open_(request, timeout):
+        return Drip(b"")
+
+    with pytest.raises(at.AttributionError) as exc:
+        at.DeepSeek(KEY, open_).complete("s", "u", lambda s: False)
+    assert exc.value.code == "network"  # retried, then given up
+
+
+def test_long_chapter_reports_cost_per_part(long_book, monkeypatch):
+    monkeypatch.setattr(at, "MAX_MARKERS_PER_PART", 2)
+    first = FakeClient()
+    at.run_book(long_book, first, lambda: len(first.calls) >= 2, lambda s: False)
+    status = json.loads((long_book / "cast/status.json").read_text("utf-8"))
+    assert status["usage"]["requests"] == 2
+
+
+def test_partial_ignored_without_a_character_list(long_book, monkeypatch):
+    monkeypatch.setattr(at, "MAX_MARKERS_PER_PART", 2)
+    first = FakeClient()
+    at.run_book(long_book, first, lambda: len(first.calls) >= 2, lambda s: False)
+    (long_book / "cast/characters.json").unlink()
+    second = FakeClient()
+    at.run_book(long_book, second, never, lambda s: False)
+    assert len(second.calls) == 4  # chapter 1 from part 1 again, then chapter 2
+
+
+def test_breaker_ignores_refusals_and_too_long_without_resetting(tmp_path):
+    lib = Library(tmp_path)
+    text = "".join(f"第{i}章 题\n“话。”\n" for i in range(1, 12))
+    book = lib.folder(lib.create(normalise(text), "书"))
+    codes = iter(["bad_request", "content_filter"] * 10)
+    client = FakeClient()
+
+    def complete(s, u, w):
+        client.calls.append(1)
+        raise at.AttributionError(next(codes), False)
+
+    client.complete = complete
+    with pytest.raises(at.AttributionError) as exc:
+        at.run_book(book, client, never, lambda s: False)
+    assert exc.value.code == "too_many_failures" and len(client.calls) == 9
+
+
+def test_new_characters_of_this_chapter_stay_in_the_prompt(monkeypatch):
+    chars = [at.clean_character({"id": f"c{i}", "name": "人" * 10, "minor": True}) for i in range(4)]
+    full = len(at.prompt_list(chars, {}))
+    monkeypatch.setattr(at, "PROMPT_LIST_CHARS", full - 100)
+    ids = [c["id"] for c in json.loads(at.prompt_list(chars, {}, {"c3"}))]
+    assert "c3" in ids and len(ids) < 4

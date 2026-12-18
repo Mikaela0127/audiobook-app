@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1d2433">
+<title>Audiobook</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/style.css">
+<script src="/i18n.js" defer></script>
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header class="bar">
+  <a class="back" id="back" href="#/" hidden></a>
+  <h1 id="heading"></h1>
+  <select id="lang" aria-label="Language">
+    <option value="zh-Hans">简体</option>
+    <option value="zh-Hant">繁體</option>
+    <option value="en">EN</option>
+  </select>
+</header>
+
+<main id="main">
+  <section id="view-loading" class="view"><p class="muted" data-i18n="loading"></p></section>
+
+  <section id="view-pair" class="view" hidden>
+    <p data-i18n="pairIntro"></p>
+    <form id="pair-form" class="stack">
+      <input id="pair-token" type="password" autocomplete="off" autocapitalize="off" spellcheck="false">
+      <button type="submit" data-i18n="pairButton"></button>
+    </form>
+    <p id="pair-msg" class="msg" role="status"></p>
+  </section>
+
+  <section id="view-library" class="view" hidden>
+    <div class="queue" data-queue>
+      <span class="queue-state"></span>
+      <button type="button" class="queue-toggle"></button>
+    </div>
+    <label class="upload">
+      <input id="upload-input" type="file" accept=".txt,text/plain">
+      <span data-i18n="upload"></span>
+    </label>
+    <p id="upload-msg" class="msg" role="status"></p>
+    <ul id="books" class="list"></ul>
+    <p id="books-empty" class="muted" data-i18n="noBooks" hidden></p>
+  </section>
+
+  <section id="view-book" class="view" hidden>
+    <dl class="facts">
+      <dt data-i18n="stage"></dt><dd id="book-stage"></dd>
+      <dt data-i18n="chapters"></dt><dd id="book-count"></dd>
+      <dt data-i18n="characters"></dt><dd id="book-chars"></dd>
+    </dl>
+    <div class="queue" data-queue>
+      <span class="queue-state"></span>
+      <button type="button" class="queue-toggle"></button>
+    </div>
+    <div class="card attrib">
+      <div class="card-head">
+        <strong data-i18n="attribTitle"></strong>
+        <button type="button" id="attrib-toggle"></button>
+      </div>
+      <p id="attrib-state"></p>
+      <progress id="attrib-progress" max="1" value="0"></progress>
+      <p id="attrib-failed" class="warn" hidden></p>
+      <p id="attrib-cost" class="muted"></p>
+      <a id="cast-link" class="cast-link" hidden></a>
+      <a id="voices-link" class="cast-link" hidden></a>
+    </div>
+    <div id="render-card" class="card" hidden>
+      <div class="card-head">
+        <strong data-i18n="renderTitle"></strong>
+        <button type="button" id="render-toggle"></button>
+      </div>
+      <p id="render-state"></p>
+      <progress id="render-progress" max="1" value="0" hidden></progress>
+      <p id="render-help" class="muted"></p>
+      <a id="render-listen" class="cast-link" hidden></a>
+      <button type="button" id="render-approve" hidden></button>
+    </div>
+    <p id="book-split" class="muted" hidden data-i18n="noHeadings"></p>
+    <ol id="chapters" class="list chapters"></ol>
+  </section>
+
+  <section id="view-cast" class="view" hidden>
+    <p id="cast-summary" class="muted"></p>
+    <p id="cast-empty" class="muted" data-i18n="castEmpty" hidden></p>
+    <ul id="cast-main" class="list cast"></ul>
+    <details id="cast-minor-box" class="minor">
+      <summary id="cast-minor-title"></summary>
+      <ul id="cast-minor" class="list cast"></ul>
+    </details>
+    <p id="cast-joint" class="muted" hidden></p>
+  </section>
+
+  <section id="view-voices" class="view" hidden>
+    <div class="queue" data-queue>
+      <span class="queue-state"></span>
+      <button type="button" class="queue-toggle"></button>
+    </div>
+    <div class="card">
+      <div class="card-head">
+        <strong data-i18n="voicesCardTitle"></strong>
+        <button type="button" id="voices-toggle"></button>
+      </div>
+      <p id="voices-state"></p>
+      <progress id="voices-progress" max="1" value="0" hidden></progress>
+      <p class="muted" data-i18n="voicesHelp"></p>
+    </div>
+    <ul id="voices-list" class="list voices"></ul>
+  </section>
+
+  <section id="view-play" class="view" hidden>
+    <audio id="play-audio" controls preload="metadata"></audio>
+    <p id="play-pending" class="muted" hidden data-i18n="playPending"></p>
+    <div class="card now">
+      <div class="card-head">
+        <strong id="play-who"></strong>
+        <button type="button" id="play-flag" data-i18n="playFlag"></button>
+      </div>
+      <p id="play-text"></p>
+    </div>
+    <div id="flag-box" class="card" hidden>
+      <strong data-i18n="flagTitle"></strong>
+      <p id="flag-text" class="flag-text"></p>
+      <button type="button" id="flag-retake" data-i18n="flagRetake"></button>
+      <div id="flag-units"></div>
+      <p id="flag-done" class="muted" hidden data-i18n="flagDone"></p>
+      <button type="button" id="flag-close" class="plain" data-i18n="flagClose"></button>
+    </div>
+    <div class="chapter-nav">
+      <a id="play-prev" class="cast-link" hidden></a>
+      <a id="play-next" class="cast-link" hidden></a>
+    </div>
+  </section>
+
+  <section id="view-error" class="view" hidden><p id="error-msg" class="msg"></p></section>
+</main>
+</body>
+</html>

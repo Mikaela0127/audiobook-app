@@ -1,0 +1,111 @@
+/* Phone-first layout. Follows the system light/dark setting. */
+:root {
+  color-scheme: light dark;
+  --bg: #f6f7f9;
+  --card: #ffffff;
+  --text: #1d2433;
+  --muted: #667085;
+  --line: #e3e6ec;
+  --accent: #2f6fde;
+  --warn: #b25e09;
+  font-family: system-ui, -apple-system, "Noto Sans SC", "Noto Sans TC", sans-serif;
+  font-size: 17px;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #11151c; --card: #1b212b; --text: #e8ebf0; --muted: #98a2b3; --line: #2a313d; --accent: #78a6ff; --warn: #f0a050; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); line-height: 1.45; }
+[hidden] { display: none !important; }
+
+.bar {
+  position: sticky; top: 0; z-index: 1;
+  display: flex; align-items: center; gap: .6rem;
+  padding: calc(.6rem + env(safe-area-inset-top)) 1rem .6rem;
+  background: var(--card); border-bottom: 1px solid var(--line);
+}
+.bar h1 { flex: 1; margin: 0; font-size: 1.1rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.back { color: var(--accent); text-decoration: none; white-space: nowrap; }
+#lang { font: inherit; font-size: .85rem; background: transparent; color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: .2rem; }
+
+main { padding: 1rem; padding-bottom: calc(2rem + env(safe-area-inset-bottom)); max-width: 40rem; margin: 0 auto; }
+.muted { color: var(--muted); }
+.msg { min-height: 1.4em; }
+.stack { display: flex; gap: .5rem; }
+.stack input { flex: 1; min-width: 0; }
+
+input, button { font: inherit; }
+input[type="password"] { padding: .6rem; border: 1px solid var(--line); border-radius: 8px; background: var(--card); color: var(--text); }
+button, .upload {
+  padding: .6rem 1rem; border: 0; border-radius: 8px;
+  background: var(--accent); color: #fff; cursor: pointer;
+}
+button:disabled { opacity: .5; }
+
+.upload { display: block; text-align: center; margin: 1rem 0 .3rem; }
+.upload input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.upload.busy { opacity: .6; pointer-events: none; }
+
+.queue {
+  display: flex; align-items: center; justify-content: space-between; gap: .6rem;
+  padding: .6rem .8rem; border-radius: 10px; background: var(--card); border: 1px solid var(--line);
+  font-size: .92rem;
+}
+.queue.paused { border-color: var(--warn); }
+.queue.paused .queue-state { color: var(--warn); }
+.queue button { padding: .4rem .9rem; white-space: nowrap; flex-shrink: 0; }
+
+.list { list-style: none; margin: 1rem 0; padding: 0; background: var(--card); border-radius: 10px; border: 1px solid var(--line); }
+.list li { border-top: 1px solid var(--line); }
+.list li:first-child { border-top: 0; }
+.list a { display: flex; flex-direction: column; padding: .75rem .9rem; color: inherit; text-decoration: none; }
+.list a strong { font-weight: 600; }
+.list .muted { font-size: .85rem; }
+.chapters li { display: flex; justify-content: space-between; gap: .8rem; padding: .6rem .9rem; }
+.chapters li span:first-child { overflow-wrap: anywhere; }
+.chapters li .muted { white-space: nowrap; }
+
+.facts { display: grid; grid-template-columns: auto 1fr; gap: .3rem 1rem; margin: 0 0 1rem; }
+.facts dt { color: var(--muted); }
+.facts dd { margin: 0; }
+
+.warn { color: var(--warn); }
+.card { margin: 1rem 0; padding: .8rem .9rem; border-radius: 10px; background: var(--card); border: 1px solid var(--line); }
+.card p { margin: .4rem 0; }
+.card-head { display: flex; align-items: center; justify-content: space-between; gap: .6rem; }
+.card-head button { padding: .4rem .9rem; white-space: nowrap; }
+.card progress { width: 100%; height: .5rem; accent-color: var(--accent); }
+.cast-link { display: inline-block; margin: .3rem 1rem 0 0; color: var(--accent); text-decoration: none; font-weight: 600; }
+.chapters .done::before { content: "✓ "; color: var(--accent); }
+
+.cast li { padding: .7rem .9rem; }
+.cast .who { display: flex; justify-content: space-between; gap: .8rem; }
+.cast .who strong { overflow-wrap: anywhere; }
+.cast .who .muted { white-space: nowrap; }
+.cast .aliases, .cast .traits { font-size: .85rem; color: var(--muted); margin-top: .15rem; overflow-wrap: anywhere; }
+.cast .voice { font-size: .9rem; margin-top: .25rem; font-style: italic; overflow-wrap: anywhere; }
+.voices li { padding: .7rem .9rem; }
+.voices .desc { font-size: .9rem; font-style: italic; margin: .2rem 0; overflow-wrap: anywhere; }
+.voices .round { margin-top: .5rem; }
+.voices .round-label { font-size: .85rem; color: var(--muted); overflow-wrap: anywhere; }
+.voices .cands { display: flex; gap: .5rem; margin-top: .3rem; flex-wrap: wrap; }
+.voices .cand { display: flex; flex-direction: column; align-items: stretch; gap: .25rem; min-width: 5.5rem; flex: 1; }
+.voices .cand button { padding: .45rem .5rem; }
+.voices .cand .pick { background: transparent; color: var(--accent); border: 1px solid var(--accent); }
+.voices .cand.chosen .pick { background: var(--accent); color: #fff; }
+.voices .cand .muted { font-size: .8rem; text-align: center; }
+.voices details { margin-top: .5rem; }
+.voices textarea { width: 100%; box-sizing: border-box; min-height: 4rem; font: inherit; margin: .3rem 0; padding: .4rem; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: inherit; }
+#view-play audio { width: 100%; margin: .5rem 0; }
+.now p { font-size: 1.05rem; line-height: 1.6; overflow-wrap: anywhere; }
+.flag-text { font-style: italic; overflow-wrap: anywhere; }
+.flag-unit { margin: .5rem 0; display: flex; flex-direction: column; gap: .3rem; }
+.flag-unit span { overflow-wrap: anywhere; }
+.flag-unit select { font: inherit; padding: .35rem; border-radius: 8px; }
+#flag-box button { margin: .3rem .3rem .3rem 0; }
+button.plain { background: transparent; color: var(--accent); border: 1px solid var(--line); }
+.chapter-nav { display: flex; justify-content: space-between; margin-top: 1rem; }
+#render-approve { margin-top: .5rem; width: 100%; }
+.chapters a.listen { color: var(--accent); text-decoration: none; white-space: nowrap; }
+.chosen-tag { font-size: .85rem; color: var(--accent); white-space: nowrap; }
+.minor summary { cursor: pointer; color: var(--accent); padding: .4rem 0; }

@@ -1,0 +1,46 @@
+{
+  "expo": {
+    "name": "Audiobooks",
+    "slug": "audiobook-app",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "light",
+    "backgroundColor": "#f7f7fa",
+    "android": {
+      "package": "local.personal.audiobooks",
+      "versionCode": 1,
+      "adaptiveIcon": {
+        "backgroundColor": "#f7f7fa",
+        "foregroundImage": "./assets/android-icon-foreground.png"
+      },
+      "predictiveBackGestureEnabled": false,
+      "allowBackup": false,
+      "blockedPermissions": [
+        "android.permission.RECORD_AUDIO"
+      ]
+    },
+    "plugins": [
+      [
+        "expo-audio",
+        {
+          "microphonePermission": false,
+          "recordAudioAndroid": false,
+          "enableBackgroundPlayback": true
+        }
+      ],
+      "expo-secure-store",
+      "expo-localization",
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "The camera scans the pairing QR code shown on the laptop.",
+          "microphonePermission": false,
+          "recordAudioAndroid": false
+        }
+      ],
+      "expo-system-ui",
+      "./plugins/withSigning"
+    ]
+  }
+}

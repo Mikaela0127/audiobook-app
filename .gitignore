@@ -1,0 +1,51 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Secrets
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+secrets/
+
+# Dependencies and build output
+node_modules/
+dist/
+build/
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Editors
+.idea/
+.vscode/
+*.swp
+
+# Logs and temporary files
+*.log
+tmp/
+.cache/
+
+# Per-user Claude Code settings (a shared .claude/settings.json stays in version control)
+.claude/settings.local.json
+
+# Private: book text, cast files, rendered audio, models. Never commit.
+data/private/
+renders/
+models/
+.venv/
+node_modules/
+*.wav
+*.m4a
+*.mp3
+
+# Local signing and machine settings
+local.env
+*.jks
+*.keystore
+*.p12
+*.cast.json
