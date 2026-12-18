@@ -97,7 +97,10 @@ The paths below are the defaults. The server reads three environment variables:
 ## The Android app
 
 The web UI is enough on a phone. The Android app adds background playback with
-lock-screen controls and offline downloads. To build it (on macOS):
+lock-screen controls and offline downloads. Download the APK from
+[Releases](https://github.com/Mikaela0127/audiobook-app/releases) and install it (Android
+asks you to allow installs from your browser or file manager). To build it yourself
+(on macOS):
 
 1. Copy `src/app/scripts/local.env.example` to `src/app/scripts/local.env` and set the
    Android SDK path; optionally set your own release signing key there.

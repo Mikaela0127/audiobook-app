@@ -70,7 +70,7 @@ phone (web page or Android app) ──HTTPS over Tailscale──> laptop: FastAP
 
 ## Android 應用程式
 
-在手機上單用網頁介面就已足夠。Android 應用程式額外提供含鎖定畫面控制的背景播放與離線下載功能。建置方式（於 macOS 上）：
+在手機上單用網頁介面就已足夠。Android 應用程式額外提供含鎖定畫面控制的背景播放與離線下載功能。可以從 [Releases](https://github.com/Mikaela0127/audiobook-app/releases) 下載 APK 安裝（Android 會要求你允許瀏覽器或檔案管理員安裝應用程式）。自行建置的方式（於 macOS 上）：
 
 1. 將 `src/app/scripts/local.env.example` 複製為 `src/app/scripts/local.env` 並設定 Android SDK 路徑；也可在其中選填你自己的正式版簽章金鑰。
 2. 執行 `src/app/scripts/sync.sh` 將應用程式複製到原始碼目錄樹外的建置資料夾（`$APP_BUILD_DIR`）；首次使用時先在該目錄下執行 `npm install`，接著執行 `src/app/scripts/build-apk.sh` 建置正式版 APK。

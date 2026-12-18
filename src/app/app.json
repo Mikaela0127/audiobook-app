@@ -8,7 +8,7 @@
     "userInterfaceStyle": "light",
     "backgroundColor": "#f7f7fa",
     "android": {
-      "package": "local.personal.audiobooks",
+      "package": "io.github.mikaela0127.audiobooks",
       "versionCode": 1,
       "adaptiveIcon": {
         "backgroundColor": "#f7f7fa",
