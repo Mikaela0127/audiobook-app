@@ -49,3 +49,7 @@ local.env
 *.keystore
 *.p12
 *.cast.json
+
+# Windows installer build output
+installer/build/
+installer/dist/

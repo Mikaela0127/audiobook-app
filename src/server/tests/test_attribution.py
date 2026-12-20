@@ -4,6 +4,7 @@ import io
 import json
 import time
 import urllib.error
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
 
@@ -193,6 +194,18 @@ class FakeClient:
                          {"prompt_tokens": 1000, "completion_tokens": 2000})
 
 
+# Friday 2026-12-18 10:00 Beijing time (peak) and Saturday 2026-12-19 10:00 (off-peak).
+PEAK = datetime(2026, 12, 18, 2, 0, tzinfo=timezone.utc)
+OFFPEAK = datetime(2026, 12, 19, 2, 0, tzinfo=timezone.utc)
+
+
+@pytest.fixture(autouse=True)
+def peak_clock(monkeypatch):
+    now = {"t": PEAK}
+    monkeypatch.setattr(at, "_utcnow", lambda: now["t"])
+    return now
+
+
 @pytest.fixture
 def book(tmp_path):
     lib = Library(tmp_path)
@@ -210,7 +223,7 @@ def test_run_labels_every_chapter(book):
     status = json.loads((book / "cast/status.json").read_text("utf-8"))
     assert status["state"] == "done" and status["chapters_done"] == 2
     assert status["lines"] == {"zhang-san": {"speech": 3, "thought": 0, "written": 0}}
-    assert status["usage"]["cost_usd_peak"] == round((1000 * 0.30 + 2000 * 1.20) * 2 / 1e6, 5)
+    assert status["usage"]["cost_cny"] == round((1000 * 2.0 + 2000 * 8.0) * 2 / 1e6, 5)
     ch = json.loads((book / "cast/ch-00000.json").read_text("utf-8"))
     assert ch["paragraph_count"] == 3 and ch["heading"] is True
     assert ch["paragraphs"][1]["segments"] == [
@@ -426,7 +439,9 @@ def test_api_runs_attribution_and_lists_the_cast(tmp_path):
         book_id = upload(c)
         before = c.get(f"/api/books/{book_id}").json()
         assert before["attribution"]["state"] == "none"
-        assert before["attribution"]["estimate_usd_peak"] >= 0
+        a = before["attribution"]
+        assert a["cny_per_1k_chars_peak"] > 0 and a["estimate_cny_peak"] >= 0
+        assert abs(a["estimate_cny_offpeak"] * 2 - a["estimate_cny_peak"]) <= 0.01
         assert [ch["attributed"] for ch in before["chapters"]] == [False, False]
         assert c.post(f"/api/books/{book_id}/attribution", json={"action": "start"}).status_code == 403
         r = c.post(f"/api/books/{book_id}/attribution", json={"action": "start"}, headers=CLIENT)
@@ -545,7 +560,7 @@ def test_unbelievable_usage_is_ignored():
     total = {}
     at._add_usage(total, {"prompt_tokens": 10**309, "completion_tokens": True,
                           "prompt_cache_miss_tokens": -5})
-    assert total["cost_usd_peak"] == 0.0 and total["requests"] == 1
+    assert total["cost_cny"] == 0.0 and total["requests"] == 1
     json.dumps(total, allow_nan=False)
 
 
@@ -743,3 +758,231 @@ def test_new_characters_of_this_chapter_stay_in_the_prompt(monkeypatch):
     monkeypatch.setattr(at, "PROMPT_LIST_CHARS", full - 100)
     ids = [c["id"] for c in json.loads(at.prompt_list(chars, {}, {"c3"}))]
     assert "c3" in ids and len(ids) < 4
+
+
+def test_peak_hours():
+    bj = at.BEIJING
+    assert at.peak_ends(datetime(2026, 12, 18, 9, 0, tzinfo=bj)).hour == 12
+    assert at.peak_ends(datetime(2026, 12, 18, 17, 59, tzinfo=bj)).hour == 18
+    for off in (datetime(2026, 12, 18, 8, 59, tzinfo=bj), datetime(2026, 12, 18, 12, 0, tzinfo=bj),
+                datetime(2026, 12, 18, 18, 0, tzinfo=bj), datetime(2026, 12, 19, 10, 0, tzinfo=bj)):
+        assert not at.is_peak(off)
+
+
+def test_off_peak_requests_cost_half(peak_clock):
+    total = {}
+    at._add_usage(total, {"prompt_tokens": 1000, "completion_tokens": 1000})
+    peak_clock["t"] = OFFPEAK
+    at._add_usage(total, {"prompt_tokens": 1000, "completion_tokens": 1000})
+    assert total["cost_cny"] == round(1.5 * (1000 * 2.0 + 1000 * 8.0) / 1e6, 5)
+
+
+def test_an_old_usd_total_is_carried_over_in_cny():
+    total = {"cost_usd_peak": 0.012}
+    assert at.cost_cny(total) == round(0.012 * 8.0 / 1.2, 5)
+    at._add_usage(total, {"prompt_tokens": 0, "completion_tokens": 1000})
+    assert total["cost_cny"] == round(0.012 * 8.0 / 1.2 + 0.008, 5)
+
+
+def test_only_selected_chapters_are_attributed(book):
+    at.write_options(book, [1], offpeak=False)
+    client = FakeClient()
+    assert at.run_book(book, client, never, lambda s: False) == "done"
+    assert at.done_chapters(book) == {1}
+    status = json.loads((book / "cast/status.json").read_text("utf-8"))
+    assert status["chapters_total"] == 1 and status["chapters_done"] == 1
+    chapters = [{"index": 0, "chars": 100}, {"index": 1, "chars": 100}]
+    info = at.summary(book, chapters)
+    assert info["chapters_total"] == 1 and info["chapters_done"] == 1 and info["selection"] == [1]
+    assert info["estimate_cny_peak"] == 0  # nothing selected is left
+
+
+def test_off_peak_only_waits_through_peak_hours(book, peak_clock):
+    at.write_options(book, None, offpeak=True)
+    client = FakeClient()
+    waits = []
+
+    def wait(seconds):
+        waits.append(seconds)
+        status = json.loads((book / "cast/status.json").read_text("utf-8"))
+        assert status["state"] == "waiting_offpeak" and not client.calls
+        peak_clock["t"] = OFFPEAK
+        return False
+
+    assert at.run_book(book, client, never, wait) == "done"
+    assert waits == [at.OFFPEAK_RECHECK] and len(client.calls) == 2
+
+
+def test_a_stop_while_waiting_for_off_peak(book):
+    at.write_options(book, None, offpeak=True)
+    client = FakeClient()
+    assert at.run_book(book, client, never, lambda s: True) == "stopped"
+    assert not client.calls
+
+
+def test_api_start_with_chapters_and_off_peak(tmp_path):
+    with make_client(tmp_path, FakeClient) as c:
+        book_id = upload(c)
+        r = c.post(f"/api/books/{book_id}/attribution", headers=CLIENT,
+                   json={"action": "start", "chapters": [7]})
+        assert r.status_code == 400
+        r = c.post(f"/api/books/{book_id}/attribution", headers=CLIENT,
+                   json={"action": "start", "chapters": []})
+        assert r.status_code == 422
+        r = c.post(f"/api/books/{book_id}/attribution", headers=CLIENT,
+                   json={"action": "start", "chapters": [1], "offpeak": False})
+        assert r.status_code == 200 and r.json()["selection"] == [1]
+        book = wait_for(c, book_id, {"done"})
+        assert [ch["attributed"] for ch in book["chapters"]] == [False, True]
+        assert book["attribution"]["chapters_total"] == 1
+        assert book["attribution"]["peak_now"] is True
+        assert book["attribution"]["peak_ends"] == "2026-12-18T04:00:00+00:00"
+
+
+def test_off_peak_is_checked_before_every_request(book, peak_clock):
+    # The first answer is unusable, so the chapter is asked again: by then peak hours
+    # have started, and the second request waits for them to end.
+    at.write_options(book, None, offpeak=True)
+    peak_clock["t"] = OFFPEAK
+    client = FakeClient(drop=True)
+    sent_at = []
+    original = client.complete
+
+    def complete(system, user, wait):
+        sent_at.append(peak_clock["t"])
+        answer = original(system, user, wait)
+        peak_clock["t"] = PEAK
+        return answer
+
+    client.complete = complete
+    waits = []
+
+    def wait(seconds):
+        waits.append(seconds)
+        peak_clock["t"] = OFFPEAK
+        return False
+
+    assert at.run_book(book, client, never, wait) == "done"
+    assert waits and all(t == OFFPEAK for t in sent_at)
+
+
+def test_off_peak_waits_just_before_peak_hours(book, peak_clock):
+    at.write_options(book, None, offpeak=True)
+    peak_clock["t"] = datetime(2026, 12, 18, 0, 59, 50, tzinfo=timezone.utc)  # 08:59:50 Fri
+    client = FakeClient()
+    waits = []
+
+    def wait(seconds):
+        waits.append(seconds)
+        peak_clock["t"] = OFFPEAK
+        return False
+
+    assert at.run_book(book, client, never, wait) == "done"
+    assert waits and len(client.calls) == 2
+
+
+def test_a_chapter_taken_out_of_the_selection_stops_being_asked(book):
+    at.write_options(book, None, offpeak=False)
+    client = FakeClient(drop=True)  # chapter 0 needs a second ask
+    original = client.complete
+
+    def complete(system, user, wait):
+        if not client.calls:
+            at.write_options(book, [1], offpeak=False)
+        return original(system, user, wait)
+
+    client.complete = complete
+    assert at.run_book(book, client, never, lambda s: False) == "done"
+    assert at.done_chapters(book) == {1} and len(client.calls) == 2
+
+
+def test_a_chapter_added_during_the_run_is_not_passed_over(book):
+    at.write_options(book, [1], offpeak=False)
+    client = FakeClient()
+    original = client.complete
+
+    def complete(system, user, wait):
+        if not client.calls:
+            at.write_options(book, [0, 1], offpeak=False)
+        return original(system, user, wait)
+
+    client.complete = complete
+    assert at.run_book(book, client, never, lambda s: False) == "done"
+    assert at.done_chapters(book) == {0, 1}
+
+
+def test_damaged_options_send_nothing(book):
+    (book / "cast").mkdir(exist_ok=True)
+    (book / "cast/options.json").write_text('{"chapters": "1", "offpeak": true}', "utf-8")
+    client = FakeClient()
+    with pytest.raises(at.AttributionError) as err:
+        at.run_book(book, client, never, lambda s: False)
+    assert err.value.code == "damaged_options" and not client.calls
+    assert at.read_options(book) == {"chapters": None, "offpeak": False}
+
+
+@pytest.mark.parametrize("body", [
+    {"action": "start", "off_peak": True},
+    {"action": "start", "chapters": ["1"]},
+    {"action": "start", "chapters": [True]},
+    {"action": "start", "offpeak": "yes"},
+])
+def test_api_start_rejects_loose_input(tmp_path, body):
+    with make_client(tmp_path, FakeClient) as c:
+        book_id = upload(c)
+        r = c.post(f"/api/books/{book_id}/attribution", headers=CLIENT, json=body)
+        assert r.status_code == 422
+
+
+def test_off_peak_holds_until_the_very_end_of_peak_hours(book, peak_clock):
+    at.write_options(book, None, offpeak=True)
+    peak_clock["t"] = datetime(2026, 12, 18, 3, 59, 50, tzinfo=timezone.utc)  # 11:59:50 Fri
+    client = FakeClient()
+    waits = []
+
+    def wait(seconds):
+        waits.append(seconds)
+        peak_clock["t"] = datetime(2026, 12, 18, 4, 0, 1, tzinfo=timezone.utc)
+        return False
+
+    assert at.run_book(book, client, never, wait) == "done"
+    assert waits == [10.0] and len(client.calls) == 2
+
+
+def test_a_resend_after_an_error_waits_for_off_peak_too(book, peak_clock):
+    at.write_options(book, None, offpeak=True)
+    peak_clock["t"] = OFFPEAK
+    gated = []
+
+    class Retrying(FakeClient):
+        def complete(self, system, user, wait):
+            if not self.calls:
+                peak_clock["t"] = PEAK  # the first send fails; peak hours begin meanwhile
+                self.calls.append("failed")
+                assert wait(5) is False
+                gated.append(peak_clock["t"])
+            return super().complete(system, user, wait)
+
+    def wait(seconds):
+        if peak_clock["t"] == PEAK:
+            peak_clock["t"] = OFFPEAK
+        return False
+
+    assert at.run_book(book, Retrying(), never, wait) == "done"
+    assert gated == [OFFPEAK]
+
+
+def test_a_stop_is_saved_even_with_damaged_options(book):
+    at.write_options(book, None, offpeak=False)
+    client = FakeClient()
+    original = client.complete
+
+    def complete(system, user, wait):
+        (book / "cast/options.json").write_text("not json", "utf-8")
+        return original(system, user, wait)
+
+    client.complete = complete
+    with pytest.raises(at.AttributionError):
+        at.run_book(book, client, never, lambda s: False)
+    status = json.loads((book / "cast/status.json").read_text("utf-8"))
+    assert status["usage"]["cost_cny"] > 0

@@ -49,6 +49,10 @@
   </section>
 
   <section id="view-book" class="view" hidden>
+    <div class="book-go">
+      <a id="book-continue" class="continue" hidden></a>
+      <a id="book-read" class="continue read" hidden></a>
+    </div>
     <dl class="facts">
       <dt data-i18n="stage"></dt><dd id="book-stage"></dd>
       <dt data-i18n="chapters"></dt><dd id="book-count"></dd>
@@ -67,6 +71,27 @@
       <progress id="attrib-progress" max="1" value="0"></progress>
       <p id="attrib-failed" class="warn" hidden></p>
       <p id="attrib-cost" class="muted"></p>
+      <div id="attrib-options" class="attrib-options">
+        <label class="check"><input type="checkbox" id="attrib-offpeak"> <span data-i18n="attribOffpeak"></span></label>
+        <p id="attrib-peak" class="muted"></p>
+        <div class="scope">
+          <label for="attrib-scope" data-i18n="attribScope"></label>
+          <select id="attrib-scope">
+            <option value="all" data-i18n="attribScopeAll"></option>
+            <option value="pick" data-i18n="attribScopePick"></option>
+          </select>
+        </div>
+        <form id="attrib-range" class="range" hidden>
+          <span data-i18n="rangeFrom"></span>
+          <input type="number" id="attrib-from" min="1" inputmode="numeric">
+          <span data-i18n="rangeTo"></span>
+          <input type="number" id="attrib-to" min="1" inputmode="numeric">
+          <span data-i18n="rangeUnit"></span>
+          <button type="submit" data-i18n="rangeApply"></button>
+          <button type="button" id="attrib-clear" data-i18n="rangeClear"></button>
+        </form>
+        <p id="attrib-picked" class="muted" hidden></p>
+      </div>
       <a id="cast-link" class="cast-link" hidden></a>
       <a id="voices-link" class="cast-link" hidden></a>
     </div>
@@ -114,14 +139,14 @@
   </section>
 
   <section id="view-play" class="view" hidden>
-    <audio id="play-audio" controls preload="metadata"></audio>
-    <p id="play-pending" class="muted" hidden data-i18n="playPending"></p>
-    <div class="card now">
-      <div class="card-head">
-        <strong id="play-who"></strong>
-        <button type="button" id="play-flag" data-i18n="playFlag"></button>
+    <audio id="play-audio" preload="metadata"></audio>
+    <p id="play-pending" class="muted play-note" hidden data-i18n="playPending"></p>
+    <div class="play-body">
+      <div id="play-lines" class="play-lines" tabindex="0">
+        <p class="muted play-hint" data-i18n="playTapHint"></p>
+        <div id="play-paras"></div>
       </div>
-      <p id="play-text"></p>
+      <button type="button" id="play-follow" class="play-follow" hidden data-i18n="playBackToCurrent"></button>
     </div>
     <div id="flag-box" class="card" hidden>
       <strong data-i18n="flagTitle"></strong>
@@ -131,10 +156,133 @@
       <p id="flag-done" class="muted" hidden data-i18n="flagDone"></p>
       <button type="button" id="flag-close" class="plain" data-i18n="flagClose"></button>
     </div>
-    <div class="chapter-nav">
-      <a id="play-prev" class="cast-link" hidden></a>
-      <a id="play-next" class="cast-link" hidden></a>
+    <div class="play-bar">
+      <p id="play-error" class="warn play-note" role="alert" hidden data-i18n="playAudioFailed"></p>
+      <p id="play-sleep-left" class="muted play-note" hidden></p>
+      <div class="play-scrub">
+        <span id="play-elapsed"></span>
+        <input type="range" id="play-seek" min="0" max="0" step="1" value="0" data-i18n-label="playSeek">
+        <span id="play-total"></span>
+      </div>
+      <div class="play-keys">
+        <button type="button" id="play-prev-line" class="plain" data-i18n="playPrevSentence"></button>
+        <button type="button" id="play-back15" class="plain" data-i18n="playBack15"></button>
+        <button type="button" id="play-toggle"></button>
+        <button type="button" id="play-fwd15" class="plain" data-i18n="playFwd15"></button>
+        <button type="button" id="play-next-line" class="plain" data-i18n="playNextSentence"></button>
+      </div>
+      <div class="play-opts">
+        <label><span data-i18n="playSpeed"></span> <select id="play-rate"></select></label>
+        <label><span data-i18n="playSleep"></span> <select id="play-sleep"></select></label>
+        <label class="check"><input type="checkbox" id="play-tags"> <span data-i18n="playSpeakerTags"></span></label>
+        <button type="button" id="play-flag" class="plain" data-i18n="playFlag"></button>
+        <button type="button" id="play-read" class="plain wide" data-i18n="readFromHere"></button>
+      </div>
+      <div class="chapter-nav">
+        <a id="play-prev" class="cast-link" hidden></a>
+        <button type="button" id="play-chapters" class="plain">
+          <span data-i18n="playChapters"></span>
+          <small id="play-progress"></small>
+        </button>
+        <a id="play-next" class="cast-link" hidden></a>
+      </div>
     </div>
+    <dialog id="chapters-box" class="sheet">
+      <div class="card-head">
+        <strong data-i18n="playChapters"></strong>
+        <button type="button" id="chapters-close" class="plain" data-i18n="flagClose"></button>
+      </div>
+      <ol id="chapters-list" class="list chapter-list"></ol>
+    </dialog>
+  </section>
+
+  <section id="view-read" class="view" hidden>
+    <div id="read-stage" class="read-stage" tabindex="0">
+      <button type="button" id="read-prev" class="plain read-turn" hidden></button>
+      <div id="read-text" class="read-text"></div>
+      <button type="button" id="read-next" class="plain read-turn" hidden></button>
+    </div>
+    <div class="read-foot">
+      <button type="button" id="read-page-prev" data-i18n-label="readPrevPage">‹</button>
+      <span id="read-progress"></span>
+      <button type="button" id="read-page-next" data-i18n-label="readNextPage">›</button>
+      <button type="button" id="read-menu" aria-expanded="false" data-i18n-label="readMenu">≡</button>
+    </div>
+    <div id="read-top" class="read-top" hidden>
+      <a id="read-back" class="back" href="#/" data-i18n="backBook"></a>
+      <strong id="read-chapter"></strong>
+      <button type="button" id="read-mark" class="plain read-icon">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.5 3.5h11v17L12 16.2l-5.5 4.3z"/></svg>
+      </button>
+      <button type="button" id="read-search-open" class="plain read-icon" data-i18n-label="readSearch">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 21 21"/></svg>
+      </button>
+    </div>
+    <div id="read-bottom" class="read-bottom" hidden>
+      <p id="read-slide-label" class="muted"></p>
+      <input type="range" id="read-slider" min="0" max="1000" step="1" value="0" data-i18n-label="readSlider">
+      <div class="read-keys">
+        <button type="button" id="read-contents-open" class="plain" data-i18n="readContents"></button>
+        <button type="button" id="read-settings-open" class="plain" data-i18n="readSettings"></button>
+        <button type="button" id="read-listen" hidden data-i18n="readListen"></button>
+      </div>
+    </div>
+    <dialog id="read-contents" class="sheet">
+      <div class="card-head">
+        <div class="tabs" role="tablist">
+          <button type="button" id="read-tab-chapters" class="plain" role="tab" aria-controls="read-chapters" data-i18n="readContents"></button>
+          <button type="button" id="read-tab-marks" class="plain" role="tab" aria-controls="read-marks-box" data-i18n="readBookmarks"></button>
+        </div>
+        <button type="button" class="plain" data-close data-i18n="flagClose"></button>
+      </div>
+      <ol id="read-chapters" class="list chapter-list" role="tabpanel"></ol>
+      <div id="read-marks-box" role="tabpanel" hidden>
+        <p id="read-marks-none" class="muted" data-i18n="readNoBookmarks"></p>
+        <ul id="read-marks" class="list mark-list"></ul>
+      </div>
+    </dialog>
+    <dialog id="read-settings" class="sheet">
+      <div class="card-head">
+        <strong data-i18n="readSettings"></strong>
+        <button type="button" class="plain" data-close data-i18n="flagClose"></button>
+      </div>
+      <div class="look">
+        <span data-i18n="readMode"></span>
+        <div class="segs">
+          <button type="button" class="plain" data-look="mode" data-value="pages" data-i18n="readModePages"></button>
+          <button type="button" class="plain" data-look="mode" data-value="scroll" data-i18n="readModeScroll"></button>
+        </div>
+        <span data-i18n="readFontSize"></span>
+        <div class="segs">
+          <button type="button" id="read-smaller" class="plain" data-look="size" data-value="-1" data-i18n-label="readSmaller">A−</button>
+          <output id="read-size"></output>
+          <button type="button" id="read-larger" class="plain" data-look="size" data-value="1" data-i18n-label="readLarger">A+</button>
+        </div>
+        <span data-i18n="readLineSpacing"></span>
+        <div class="segs">
+          <button type="button" class="plain" data-look="spacing" data-value="tight" data-i18n="readSpacingTight"></button>
+          <button type="button" class="plain" data-look="spacing" data-value="normal" data-i18n="readSpacingNormal"></button>
+          <button type="button" class="plain" data-look="spacing" data-value="loose" data-i18n="readSpacingLoose"></button>
+        </div>
+        <span data-i18n="readTheme"></span>
+        <div class="segs">
+          <button type="button" class="swatch swatch-light" data-look="theme" data-value="light" data-i18n="readThemeLight"></button>
+          <button type="button" class="swatch swatch-sepia" data-look="theme" data-value="sepia" data-i18n="readThemeSepia"></button>
+          <button type="button" class="swatch swatch-dark" data-look="theme" data-value="dark" data-i18n="readThemeDark"></button>
+        </div>
+      </div>
+      <label class="check"><input type="checkbox" id="read-awake"> <span data-i18n="readKeepAwake"></span></label>
+      <p id="read-awake-none" class="muted" hidden data-i18n="readKeepAwakeNone"></p>
+    </dialog>
+    <dialog id="read-search" class="sheet top">
+      <div class="card-head">
+        <strong data-i18n="readSearch"></strong>
+        <button type="button" class="plain" data-close data-i18n="flagClose"></button>
+      </div>
+      <input type="search" id="read-query" maxlength="100" enterkeyhint="search" autocomplete="off" autocapitalize="off" spellcheck="false">
+      <p id="read-search-note" class="muted" role="status"></p>
+      <ol id="read-hits" class="list hit-list" hidden></ol>
+    </dialog>
   </section>
 
   <section id="view-error" class="view" hidden><p id="error-msg" class="msg"></p></section>

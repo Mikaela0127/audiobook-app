@@ -6,10 +6,12 @@ A heading is a whole paragraph (line) that looks like a chapter title:
   Markdown `#` prefix;
 - a fixed opener or closer: 序章, 楔子, 引子, 序言, 前言, 尾声, 后记, 终章, 番外...;
 - `Chapter N` in English;
-- a line that is only a number (`1`, `２.`, `十二`), but only in books without
-  numbered headings (第N章 / Chapter N, where such lines are sub-sections), and only
-  when such lines, in one style, count up from 1 in order: 1, 2, 3 ... (see
-  _number_sequence_heads for the guards against lists, countdowns and contents pages).
+- a line that is a number (`1`, `２.`, `十二`) or a number, a separator and a short
+  title (`一·雾港`, `12、归来`, `3. Home`), but only when such lines, in one style, count
+  up from 1 in order: 1, 2, 3 ... (see _number_sequence_heads for the guards against
+  lists, countdowns and contents pages). In a book that also has 第N章 / Chapter N
+  headings these are usually sub-sections, so the sequence is used only when it is
+  longer than the named headings.
 Heading lines are at most MAX_HEADING_CHARS long, so a sentence that happens to begin
 with 第三回 is not taken as a heading.
 
@@ -42,8 +44,10 @@ _ENGLISH_RE = re.compile(r"^(?:#{1,6}\s*)?chapter\s+(?:\d+|[ivxlcdm]+)\b.*$", re
 _MARKDOWN_PREFIX_RE = re.compile(r"^#{1,6}\s*")
 _BARE_NUMBER_RE = re.compile(
     r"^(?P<hash>#{1,6}\s*)?(?P<n>[0-9]{1,4}|[０-９]{1,4}|[一二三四五六七八九十百千零〇两兩]{1,10})"
-    r"(?P<suffix>[.．、]?)$"
+    r"(?:(?P<suffix>[.．、]?)$|(?P<sep>\s*[·•・.．、:：\-—_]\s*|\s+)(?P<title>\S.*))"
 )
+# A title that ends like a sentence is prose that starts with a number (三天后，他走了。).
+_SENTENCE_END = "。，；,;"
 
 
 def _chinese_numerals() -> dict[str, int]:
@@ -79,13 +83,33 @@ def _chinese_numerals() -> dict[str, int]:
 
 
 _CN_NUMERALS = _chinese_numerals()
+_CN_DIGITS = {c: i for i, c in enumerate("零一二三四五六七八九")} | {"〇": 0}
+
+
+def _chinese_value(n: str, lenient: bool) -> int:
+    """A Chinese numeral's value, or 0. When lenient (a number with a title after it),
+    two forms common in headings count too: 十 without 一 after 百/千 (二百十一 = 211)
+    and digit by digit (一〇五 = 105). A bare 一二 or 一零 is not taken as a number."""
+    n = n.replace("〇", "零")
+    if n in _CN_NUMERALS or not lenient:
+        return _CN_NUMERALS.get(n, 0)
+    fixed = re.sub(r"(?<=[百千零])十", "一十", n)
+    if fixed in _CN_NUMERALS:
+        return _CN_NUMERALS[fixed]
+    if 2 <= len(n) <= 4 and all(c in _CN_DIGITS for c in n) and n[0] != "零":
+        return int("".join(str(_CN_DIGITS[c]) for c in n))
+    return 0
 
 
 def _number_and_style(paragraph: str) -> tuple[int, tuple[str, str, bool]] | None:
     """(value, style) of a line that is only a number, else None. The style (Arabic,
     full-width or Chinese; trailing mark; Markdown #) must be the same across a sequence."""
-    m = _BARE_NUMBER_RE.match(paragraph.strip())
-    if not m:
+    text = paragraph.strip()
+    m = _BARE_NUMBER_RE.match(text)
+    if not m or len(text) > MAX_HEADING_CHARS:
+        return None
+    title = m.group("title")
+    if title is not None and title.rstrip()[-1] in _SENTENCE_END:
         return None
     n = m.group("n")
     if n[0] in "0123456789":
@@ -93,20 +117,27 @@ def _number_and_style(paragraph: str) -> tuple[int, tuple[str, str, bool]] | Non
     elif n[0] in "０１２３４５６７８９":
         value, kind = int(n), "fullwidth"  # int() reads full-width digits
     else:
-        value, kind = _CN_NUMERALS.get(n.replace("〇", "零"), 0), "chinese"
+        value, kind = _chinese_value(n, lenient=title is not None), "chinese"
     if value == 0:
         return None
-    return value, (kind, m.group("suffix"), bool(m.group("hash")))
+    if title is None:
+        mark = m.group("suffix")
+    else:  # 一·title and 一 · title are one style; 一、title is another
+        sep = m.group("sep").strip()
+        mark = "title" + (sep if sep in "-—_" else sep.replace("•", "·").replace("・", "·"))
+    return value, (kind, mark, bool(m.group("hash")))
 
 
 def bare_number(paragraph: str) -> int | None:
     """The value of a line that is only a number, else None."""
     found = _number_and_style(paragraph)
-    return found[0] if found else None
+    return found[0] if found and not found[1][1].startswith("title") else None
 
 
 # Share of a style's number lines that must belong to the 1, 2, 3 ... sequence.
 _MIN_SEQUENCE_SHARE = 0.8
+# Largest step from one heading number to the next: books skip or misnumber a few.
+_MAX_SEQUENCE_STEP = 10
 
 
 def _number_sequence_heads(paragraphs: list[str]) -> list[int]:
@@ -114,9 +145,11 @@ def _number_sequence_heads(paragraphs: list[str]) -> list[int]:
 
     A number line next to another number line (a table of contents, a countdown
     三/二/一) is skipped, except a 1 right after a run that reached 3 or more: the first
-    part after a contents page. The sequence must hold at least two lines and at
-    least 80% of that style's remaining number lines, so a book whose number lines are
-    mostly something else (lists, dialogue) is not split on a few of them.
+    part after a contents page. The sequence starts at 1 and each next head is larger
+    than the last by at most _MAX_SEQUENCE_STEP (a few chapters may be missing, misnumbered
+    or written oddly). It must hold at least two lines and at least 80% of that style's
+    remaining number lines, so a book whose number lines are mostly something else
+    (lists, dialogue) is not split on a few of them.
     """
     numbers = [_number_and_style(p) for p in paragraphs]
     candidates: dict[tuple, list[tuple[int, int]]] = {}
@@ -134,15 +167,40 @@ def _number_sequence_heads(paragraphs: list[str]) -> list[int]:
 
     best: list[int] = []
     for lines in candidates.values():
-        heads, expected = [], 1
-        for i, value in lines:
-            if value == expected:
-                heads.append(i)
-                expected += 1
+        heads = _longest_chain(lines)
         long_enough = len(heads) >= 2 and len(heads) > len(best)
         if long_enough and len(heads) >= _MIN_SEQUENCE_SHARE * len(lines):
             best = heads
     return best
+
+
+def _longest_chain(lines: list[tuple[int, int]]) -> list[int]:
+    """Indexes of the longest run of lines, in order, whose values start at 1 and rise
+    by 1 to _MAX_SEQUENCE_STEP each time (so a stray 7 between 1 and 2 is left out).
+    best[v] is the longest chain so far ending at value v: O(lines x step)."""
+    best: dict[int, tuple[int, int]] = {}  # value -> (length, position in lines)
+    parent: list[int] = []
+    end = (0, -1)
+    for pos, (_, value) in enumerate(lines):
+        if value == 1:
+            here, prev = 1, -1
+        else:
+            options = [best[v] for v in range(max(1, value - _MAX_SEQUENCE_STEP), value) if v in best]
+            if not options:
+                parent.append(-1)
+                continue
+            length, prev = max(options)
+            here = length + 1
+        parent.append(prev)
+        if here > best.get(value, (0, -1))[0]:
+            best[value] = (here, pos)
+        if here > end[0]:
+            end = (here, pos)
+    chain, pos = [], end[1]
+    while pos >= 0:
+        chain.append(lines[pos][0])
+        pos = parent[pos]
+    return chain[::-1]
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,8 +232,8 @@ def _numbered_heading(text: str) -> bool:
 def is_heading(paragraph: str) -> bool:
     """A named heading (第N章, 番外, Chapter N ...); number-only lines are handled apart."""
     text = paragraph.strip()
-    if not text or len(text) > MAX_HEADING_CHARS:
-        return False
+    if not text or len(text) > MAX_HEADING_CHARS or "。" in text:
+        return False  # a full stop means a sentence that starts like a heading
     return bool(_numbered_heading(text) or _SPECIAL_RE.match(text))
 
 
@@ -186,9 +244,12 @@ def heading_title(paragraph: str) -> str:
 def split_chapters(paragraphs: list[str]) -> list[Chapter]:
     """Chapters over `paragraphs` (the non-empty lines from textio.paragraphs)."""
     heads = [i for i, p in enumerate(paragraphs) if is_heading(p)]
-    has_numbered = any(_numbered_heading(paragraphs[i].strip()) for i in heads)
-    if not has_numbered:
-        heads = sorted(set(heads) | set(_number_sequence_heads(paragraphs)))
+    numbered = sum(1 for i in heads if _numbered_heading(paragraphs[i].strip()))
+    sequence = _number_sequence_heads(paragraphs)
+    if len(sequence) > numbered:
+        # The book is numbered 1, 2, 3 ...: a few 第N章 lines in it are prose or quotes.
+        specials = [i for i in heads if not _numbered_heading(paragraphs[i].strip())]
+        heads = sorted(set(specials) | set(sequence))
 
     def chars(start: int, end: int) -> int:
         return sum(len(p) for p in paragraphs[start:end])

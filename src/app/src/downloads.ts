@@ -1,23 +1,30 @@
-// Chapters kept on the phone for listening without the laptop.
-//   <documents>/books/<book id>/book.json      a snapshot of the book (title, chapters)
-//   <documents>/books/<book id>/ch-<i>.mp3      the chapter audio
+// Books kept on the phone for use without the laptop.
+//   <documents>/books/library.json              the book list (store.ts)
+//   <documents>/books/<book id>/book.json       the book as the laptop last sent it
+//   <documents>/books/<book id>/text.json       its whole text; text.meta.json: the version
+//   <documents>/books/<book id>/cast.json       its cast (store.ts)
+//   <documents>/books/<book id>/ch-<i>.mp3      a chapter's audio
 //   <documents>/books/<book id>/ch-<i>.json     its lines (runs, names); written after the
 //                                               MP3, so a .json always matches its .mp3
 // App-private storage: other apps cannot read it, and Android backup is off (app.json).
 import { Directory, File, Paths } from "expo-file-system";
 import { useSyncExternalStore } from "react";
 
+import AsyncStorage from "@react-native-async-storage/async-storage";
+
 import { api, rawFetch } from "./api";
 import { BOOK_ID_RE, playable, SIGNATURE_RE } from "./format";
+import { autoTargets, parseAuto } from "./offline";
 import type { Book, Chapter, Lines } from "./types";
 
+/** What every stored book.json has; one written since 0.2 is the whole Book. */
 export type BookSnapshot = { id: string; title: string; chapters: Chapter[] };
 
-function root(): Directory {
+export function root(): Directory {
   return new Directory(Paths.document, "books");
 }
 
-function bookDir(id: string): Directory {
+export function bookDir(id: string): Directory {
   if (!BOOK_ID_RE.test(id)) throw new Error("bad book id");
   return new Directory(root(), id);
 }
@@ -30,7 +37,7 @@ function checkIndex(index: number) {
 const mp3 = (id: string, index: number) => (checkIndex(index), new File(bookDir(id), `ch-${index}.mp3`));
 const linesFile = (id: string, index: number) => (checkIndex(index), new File(bookDir(id), `ch-${index}.json`));
 
-async function readJson<T>(file: File): Promise<T | null> {
+export async function readJson<T>(file: File): Promise<T | null> {
   try {
     return file.exists ? (JSON.parse(await file.text()) as T) : null;
   } catch {
@@ -38,10 +45,26 @@ async function readJson<T>(file: File): Promise<T | null> {
   }
 }
 
-async function writeJson(file: File, data: unknown): Promise<void> {
-  const tmp = new File(file.parentDirectory, file.name + ".part");
-  await tmp.write(JSON.stringify(data));
-  await tmp.move(file, { overwrite: true });
+const writing = new Map<string, Promise<void>>(); // file uri -> its last write
+
+/** Writes JSON through a .part file. Writes to the same file run one after another, so
+ *  two of them never share the .part file. */
+export function writeJson(file: File, data: unknown): Promise<void> {
+  const key = file.uri;
+  const run = (writing.get(key) ?? Promise.resolve())
+    .catch(() => {}) // an earlier write's failure belongs to its own caller
+    .then(async () => {
+      const tmp = new File(file.parentDirectory, file.name + ".part");
+      await tmp.write(typeof data === "string" ? data : JSON.stringify(data));
+      await tmp.move(file, { overwrite: true });
+    });
+  writing.set(key, run);
+  run
+    .finally(() => {
+      if (writing.get(key) === run) writing.delete(key);
+    })
+    .catch(() => {});
+  return run;
 }
 
 function validLines(data: Lines | null): data is Lines {
@@ -61,6 +84,12 @@ export async function localBook(id: string): Promise<BookSnapshot | null> {
   return snap && snap.id === id && Array.isArray(snap.chapters) ? snap : null;
 }
 
+/** The stored book when it is a whole Book (with its cast-detection and render state). */
+export async function localFullBook(id: string): Promise<Book | null> {
+  const book = (await localBook(id)) as Book | null;
+  return book && book.attribution && book.render ? book : null;
+}
+
 /** Chapter indexes with audio on the phone. */
 export function localIndexes(id: string): Set<number> {
   const out = new Set<number>();
@@ -73,6 +102,7 @@ export function localIndexes(id: string): Set<number> {
   return out;
 }
 
+/** Every book with data on the phone, with how many chapters have audio here. */
 export async function localBooks(): Promise<{ book: BookSnapshot; chapters: number; bytes: number }[]> {
   const dir = root();
   if (!dir.exists) return [];
@@ -81,23 +111,40 @@ export async function localBooks(): Promise<{ book: BookSnapshot; chapters: numb
     if (!(item instanceof Directory) || !BOOK_ID_RE.test(item.name)) continue;
     const book = await localBook(item.name);
     if (!book) continue;
-    let size = 0;
-    for (const f of item.list()) if (f instanceof File) size += f.size ?? 0;
+    let size = 0; // of the audio and its lines: what "remove" frees
+    for (const f of item.list()) if (f instanceof File && f.name.startsWith("ch-")) size += f.size ?? 0;
     out.push({ book, chapters: localIndexes(item.name).size, bytes: size });
   }
   return out;
 }
 
-export async function saveSnapshot(book: Book): Promise<void> {
+const lastSaved = new Map<string, string>(); // book id -> the JSON written last
+
+/** Keeps the book as the laptop sent it (skipped when nothing changed since the last save). */
+export async function saveBook(book: Book): Promise<void> {
+  const json = JSON.stringify(book);
+  if (lastSaved.get(book.id) === json) return;
   const dir = bookDir(book.id);
   dir.create({ intermediates: true, idempotent: true });
-  await writeJson(new File(dir, "book.json"), { id: book.id, title: book.title, chapters: book.chapters });
+  await writeJson(new File(dir, "book.json"), json);
+  lastSaved.set(book.id, json);
 }
 
-export function removeBook(id: string): void {
+/** A book.json for a download when the book has none yet (title and chapters only). */
+async function ensureSnapshot(book: BookSnapshot): Promise<void> {
+  const dir = bookDir(book.id);
+  dir.create({ intermediates: true, idempotent: true });
+  const file = new File(dir, "book.json");
+  if (!file.exists) await writeJson(file, { id: book.id, title: book.title, chapters: book.chapters });
+}
+
+/** Removes a book's downloaded audio. Its text, cast and chapter list stay (they are small). */
+export function removeAudio(id: string): void {
   if (progress?.running && progress.bookId === id) cancelDownload();
   const dir = bookDir(id);
-  if (dir.exists) dir.delete();
+  if (dir.exists)
+    for (const item of dir.list())
+      if (item instanceof File && /^ch-\d+\.(mp3|json|mp3\.part|json\.part)$/.test(item.name)) item.delete();
   notify();
 }
 
@@ -168,7 +215,11 @@ async function downloadChapter(id: string, index: number): Promise<void> {
       if (old.exists) old.delete();
       await tmp.move(mp3(id, index), { overwrite: true });
       moved = true;
-      await writeJson(linesFile(id, index), after);
+      if (!cancelled) await writeJson(linesFile(id, index), after);
+      if (cancelled) {
+        // Removed while this chapter was being put in place: leave nothing of it behind.
+        for (const file of [mp3(id, index), linesFile(id, index)]) if (file.exists) file.delete();
+      }
       return;
     }
     throw new Error("the chapter kept changing; try again later");
@@ -178,13 +229,13 @@ async function downloadChapter(id: string, index: number): Promise<void> {
 }
 
 /** Chapters with audio on the laptop that are not on the phone. */
-export function missing(book: Book): Chapter[] {
+export function missing(book: BookSnapshot): Chapter[] {
   const have = localIndexes(book.id);
   return book.chapters.filter((c) => playable(c) && !have.has(c.index));
 }
 
 /** Downloaded chapters whose audio changed on the laptop (a flagged line, a new voice). */
-export async function changed(book: Book): Promise<Chapter[]> {
+export async function changed(book: BookSnapshot): Promise<Chapter[]> {
   const out = [];
   for (const c of book.chapters) {
     if (!playable(c)) continue;
@@ -197,13 +248,14 @@ export async function changed(book: Book): Promise<Chapter[]> {
   return out;
 }
 
-export async function download(book: Book, chapters: Chapter[]): Promise<void> {
+/** `quiet`: started by the app, not the user, so a failure is not reported. */
+export async function download(book: BookSnapshot, chapters: Chapter[], opts: { quiet?: boolean } = {}): Promise<void> {
   if (progress?.running) return;
   cancelled = false;
   let done = 0;
   setProgress({ bookId: book.id, done, total: chapters.length, error: null, running: true });
   try {
-    await saveSnapshot(book);
+    await ensureSnapshot(book);
     for (const c of chapters) {
       if (cancelled) break;
       await downloadChapter(book.id, c.index);
@@ -216,10 +268,34 @@ export async function download(book: Book, chapters: Chapter[]): Promise<void> {
       bookId: book.id,
       done,
       total: chapters.length,
-      error: cancelled ? null : (err?.code ?? err?.message ?? "error"),
+      error: cancelled || opts.quiet ? null : (err?.code ?? err?.message ?? "error"),
       running: false,
     });
   }
+}
+
+// --- fetching ahead --------------------------------------------------------------------
+
+const AUTO_KEY = "autoDownload";
+
+/** How many chapters after the current one are fetched while listening (0: none). */
+export async function getAutoDownload(): Promise<number> {
+  return parseAuto(await AsyncStorage.getItem(AUTO_KEY).catch(() => null));
+}
+
+export async function setAutoDownload(n: number): Promise<void> {
+  await AsyncStorage.setItem(AUTO_KEY, String(parseAuto(String(n))));
+}
+
+/**
+ * Fetches the chapter being heard and the next few with audio, if the setting asks for
+ * it and no other download is running. Only called when the laptop was just reached.
+ */
+export async function autoDownload(book: BookSnapshot, current: number): Promise<void> {
+  const ahead = await getAutoDownload();
+  if (!ahead || progress?.running) return;
+  const todo = autoTargets(book.chapters, current, localIndexes(book.id), ahead);
+  if (todo.length > 0) await download(book, todo, { quiet: true });
 }
 
 export function cancelDownload(): void {

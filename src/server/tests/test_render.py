@@ -67,8 +67,44 @@ def test_steps_design_missing_voices_first_then_clips_then_join(book):
     steps = render.steps_for(folder, [0], cast)
     kinds = [s.kind for s in steps]
     assert kinds[:2] == ["design", "design"]  # narrator and zhang-san have no picked voice
-    assert kinds[-1] == "join" and set(kinds[2:-1]) == {"clip"}
+    assert kinds[2] == "emotions" and kinds[-1] == "join" and set(kinds[3:-1]) == {"clip"}
     assert steps[-1].request["parts"][0][1] == render.GAP_PARAGRAPH_MS
+
+
+def test_clips_are_rendered_voice_by_voice_after_their_emotions(book, monkeypatch):
+    _, _, folder = book
+    cast = {c["id"]: c for c in at.cast(folder)["characters"]}
+    in_order = [r.text for r in render.plan(folder, 0, set(cast))]
+    assert in_order == ["第一章 开端", "张三说：", "走吧。", "李四说：", "好。"]  # the voices alternate
+    steps = render.steps_for(folder, [0], cast)[2:]
+    clips = [s for s in steps if s.kind == "clip"]
+    assert [s.request["text"] for s in clips] == ["第一章 开端", "张三说：", "李四说：", "走吧。", "好。"]
+    assert len({s.request["ref"] for s in clips[:3]}) == len({s.request["ref"] for s in clips[3:]}) == 1
+    assert steps[0].kind == "emotions" and steps[0].request == {
+        "op": "emotions", "texts": [s.request["text"] for s in clips]}
+    # The join still reads the clips in the book's order.
+    by_text = {s.request["text"]: s.request["out"] for s in clips}
+    assert [p[0] for p in steps[-1].request["parts"]] == [by_text[t] for t in in_order]
+
+    monkeypatch.setattr(render, "EMOTION_CHUNK", 2)
+    steps = render.steps_for(folder, [0], cast)[2:]
+    assert [s.kind for s in steps] == ["emotions", "clip", "clip", "emotions", "clip", "clip",
+                                       "clip", "join"]  # no batch for one last line
+    assert steps[3].request["texts"] == ["李四说：", "走吧。"]
+
+
+def test_the_same_line_twice_is_rendered_once(tmp_path):
+    lib = Library(tmp_path / "books")
+    text = "第一章 甲\n“好。”\n天亮了。\n“好。”\n第二章 乙\n“好。”\n"
+    folder = lib.folder(lib.create(normalise(text), "书"))
+    assert at.run_book(folder, FakeClient(), lambda: False, lambda s: None) == "done"
+    cast = {c["id"]: c for c in at.cast(folder)["characters"]}
+    steps = render.steps_for(folder, [0, 1], cast)
+    said = [s for s in steps if s.kind == "clip" and s.request["text"] == "好。"]
+    assert len(said) == 1 and said[0].chapter == 0
+    joins = [s for s in steps if s.kind == "join"]
+    assert [p[0] for p in joins[0].request["parts"]].count(said[0].request["out"]) == 2
+    assert said[0].request["out"] in [p[0] for p in joins[1].request["parts"]]
 
 
 def run_render(lib, queue, gpu, book_id, chapters):
@@ -110,9 +146,30 @@ def test_a_retake_renders_one_clip_and_joins_again(book, tmp_path):
 def test_a_line_the_model_cannot_read_becomes_silence(book, tmp_path):
     lib, book_id, folder = book
     queue = JobQueue(tmp_path / "q.sqlite3")
-    gpu = FakeGpu(fail={3: "tts_error"})  # two designs, then the first clip
+    gpu = FakeGpu(fail={4: "tts_error"})  # two designs, the emotions, then the first clip
     job = run_render(lib, queue, gpu, book_id, [0])
     assert queue.state_of(job) == "done" and render.current_mp3(folder, 0).is_file()
+
+
+def test_failed_batch_emotions_do_not_stop_the_render(book, tmp_path):
+    lib, book_id, folder = book
+    queue = JobQueue(tmp_path / "q.sqlite3")
+    gpu = FakeGpu(fail={3: "tts_error"})  # two designs, then the emotions
+    job = run_render(lib, queue, gpu, book_id, [0])
+    assert gpu.calls[2][1]["op"] == "emotions"
+    assert queue.state_of(job) == "done" and render.current_mp3(folder, 0).is_file()
+    assert sum(1 for _, r in gpu.calls if "ref" in r) == 5  # every clip was still made
+
+    def retake_two_lines(code):
+        for n in (1, 3):
+            render.set_fix(folder, 0, render.plan(folder, 0, {"zhang-san"})[n].key, None)
+        gpu = FakeGpu(fail={1: code})
+        job = run_render(lib, queue, gpu, book_id, [0])
+        assert gpu.calls[0][1]["op"] == "emotions"
+        return queue.state_of(job), sum(1 for _, r in gpu.calls if "ref" in r)
+
+    assert retake_two_lines("gpu_memory") == ("done", 2)  # the batch was too big: line by line
+    assert retake_two_lines("load_failed") == ("failed", 0)  # the model itself is not there
 
 
 def test_api_render_approve_and_flag(tmp_path):
@@ -146,6 +203,13 @@ def test_api_render_approve_and_flag(tmp_path):
         assert c.get(base + "/chapters/9/audio").status_code == 404
         lines = c.get(base + "/chapters/0/lines").json()
         assert lines["names"]["zhang-san"] == "张三" and lines["pending"] is False
+        # The chapter's text comes with the lines, and every unit says where it lies in
+        # it: the pieces of a run, without their quote marks, are the run's text.
+        text = c.get(base + "/text").json()["chapters"][0]["paragraphs"]
+        assert lines["paragraphs"] == text == ["第一章 开端", "张三说：“走吧。”", "李四说：“好。”"]
+        for run in lines["runs"]:
+            pieces = [text[int(u["key"].split(".")[0])][u["start"]:u["end"]] for u in run["units"]]
+            assert "".join(pieces).translate(render.QUOTE_MARKS) == run["text"]
         unit = next(u["key"] for r in lines["runs"] for u in r["units"] if u["speaker"] == "zhang-san")
         bad = [{"unit": "99.0"}, {"unit": unit, "speaker": "nobody"}, {"unit": "../x"}]
         assert [c.post(base + "/chapters/0/flag", json=b, headers=CLIENT).status_code
@@ -160,6 +224,46 @@ def test_api_render_approve_and_flag(tmp_path):
         assert r["approved"] is True
         book = settle()
         assert all(ch["audio_seconds"] for ch in book["chapters"])
+
+
+def test_chapter_text_spans_skip_paragraphs_that_changed(book):
+    _, _, folder = book
+    paras, spans = render.chapter_text(folder, 0)
+    assert paras == ["第一章 开端", "张三说：“走吧。”", "李四说：“好。”"]
+    assert {k: paras[int(k.split(".")[0])][a:b] for k, (a, b) in spans.items()}["1.1"] == "“走吧。”"
+    path = at.chapter_file(folder, 0)
+    record = json.loads(path.read_text(encoding="utf-8"))
+    record["paragraphs"][1]["hash"] = "0" * 16  # the book changed under the cast file
+    record["paragraphs"][2]["segments"][0]["end"] = 999  # outside the paragraph
+    path.write_text(json.dumps(record), encoding="utf-8")
+    _, spans = render.chapter_text(folder, 0)
+    assert not any(k.startswith("1.") for k in spans) and "2.0" not in spans and "0.0" in spans
+    assert render.chapter_text(folder, 99) == ([], {})
+
+
+def test_units_get_their_place_only_if_it_gives_the_text_the_run_reads(book):
+    lib, _, folder = book
+    cast = {c["id"] for c in at.cast(folder)["characters"]}
+
+    def index():  # what read_index gives for a chapter rendered from the cast as it was
+        return {"runs": [{"key": r.key, "text": r.text, "units": [{"key": u.key} for u in r.units]}
+                         for r in render.plan(folder, 0, cast)]}
+
+    data = index()
+    render.add_text(folder, 0, data)
+    assert data["paragraphs"] == ["第一章 开端", "张三说：“走吧。”", "李四说：“好。”"]
+    assert all("start" in u for run in data["runs"] for u in run["units"])
+    # The cast is redone after the audio was made: the quote in paragraph 1 is cut
+    # elsewhere, under the same keys. Its runs are left without a place, the others keep theirs.
+    data = index()
+    path = at.chapter_file(folder, 0)
+    record = json.loads(path.read_text(encoding="utf-8"))
+    first, second = record["paragraphs"][1]["segments"][:2]
+    first["end"] = second["start"] = first["end"] - 1
+    path.write_text(json.dumps(record), encoding="utf-8")
+    render.add_text(folder, 0, data)
+    placed = {u["key"] for run in data["runs"] for u in run["units"] if "start" in u}
+    assert not any(k.startswith("1.") for k in placed) and {"0.0", "2.0", "2.1"} <= placed
 
 
 def test_a_new_take_gets_a_new_file_and_the_old_one_goes(book, tmp_path):
@@ -232,3 +336,12 @@ def test_a_fix_not_rendered_yet_makes_the_chapter_stale(book, tmp_path):
     assert render.chapter_audio_info(folder)[0]["stale"] is True
     run_render(lib, queue, FakeGpu(), book_id, [0])
     assert render.chapter_audio_info(folder)[0]["stale"] is False
+
+
+def test_the_trial_chapter_is_the_first_analysed_one():
+    chapters = [{"index": 0, "kind": "preamble"}, {"index": 1, "kind": "chapter"},
+                {"index": 2, "kind": "chapter"}, {"index": 3, "kind": "chapter"}]
+    assert render.first_chapter(chapters) == 1
+    assert render.first_chapter(chapters, set()) == 1
+    assert render.first_chapter(chapters, {3, 2}) == 2  # analysed from chapter 2 on
+    assert render.first_chapter(chapters, {0}) == 0  # only the front matter

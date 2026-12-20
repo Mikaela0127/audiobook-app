@@ -7,7 +7,9 @@ Request:  {"id": 1, "ref": "C:\\\\...\\\\ref.wav", "text": "...", "out": "...\\\
 Reply:    {"id": 1, "ok": true, "seconds": 4.8}
 Or {"op": "join", "parts": [[wav, gap_ms], ...], "out": "...\\ch.mp3"}: one MP3 of the
 clips with silences; the reply has each clip's length in "durations".
-Emotion comes from the line's own text (IndexTTS's Qwen emotion model).
+Emotion comes from the line's own text (IndexTTS's Qwen emotion model). Asking that model
+line by line is slow, so {"op": "emotions", "texts": [...]} asks about the lines to come in
+batches (see emotions.py); the reply's "ready" is how many of them it answered.
 """
 
 import os
@@ -16,14 +18,17 @@ import wave
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.append(os.getcwd())  # the index-tts checkout, if indextts is not installed
+import emotions  # noqa: E402
 from childio import serve  # noqa: E402
 
 
 def load():
     from indextts.infer_v2_5 import IndexTTS2
 
-    return IndexTTS2(cfg_path="checkpoints/config.yaml", model_dir="checkpoints",
-                     use_bf16=True, use_qwen_emo=True)
+    model = IndexTTS2(cfg_path="checkpoints/config.yaml", model_dir="checkpoints",
+                      use_bf16=True, use_qwen_emo=True)
+    model.qwen_emo = emotions.Batched(model.qwen_emo)
+    return model
 
 
 def join(req):
@@ -66,6 +71,8 @@ def join(req):
 def handle(model, req):
     if req.get("op") == "join":
         return join(req)
+    if req.get("op") == "emotions":
+        return {"ready": model.qwen_emo.prepare(req["texts"])}
     tmp = req["out"] + ".part.wav"
     model.infer(spk_audio_prompt=req["ref"], text=req["text"], lang="ZH", output_path=tmp,
                 use_emo_text=True, emo_alpha=float(req.get("emo_alpha", 0.6)))

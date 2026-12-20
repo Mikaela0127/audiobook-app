@@ -1,22 +1,37 @@
-// The library: the queue, "Upload TXT", and the books. When the laptop cannot be
-// reached, the books downloaded on this phone instead.
+// The library: the queue, "Upload TXT", and the books. The list kept on the phone shows
+// at once and stays when the laptop cannot be reached; when it can, every book's text,
+// cast and position are brought up to date in the background.
 import * as DocumentPicker from "expo-document-picker";
 import { File } from "expo-file-system";
 import { useEffect, useState } from "react";
 import { RefreshControl, ScrollView, StyleSheet, View } from "react-native";
 
 import { api, HttpError, rawFetch } from "../api";
-import { localBooks, onLocalChange, type BookSnapshot } from "../downloads";
+import { localBooks, onLocalChange } from "../downloads";
 import { bytes } from "../format";
 import { useI18n } from "../i18n";
 import { errorText, isNetwork, useNav } from "../nav";
 import { space } from "../theme";
 import type { BookSummary, Queue } from "../types";
 import { Body, Button, Loading, Muted, Row, Title, Warn } from "../ui";
+import { localLibrary, saveLibrary, syncBooks } from "../store";
 import { useRemote } from "../useRemote";
 import { QueueBar } from "./QueueBar";
 
-type Data = { books: BookSummary[]; queue: Queue };
+type Data = { books: BookSummary[]; queue: Queue | null }; // queue null: the phone's copy
+
+/** The list kept on the phone; before 0.2 only downloaded books left a trace. */
+async function cachedBooks(): Promise<Data | null> {
+  const books =
+    (await localLibrary()) ??
+    (await localBooks()).map(({ book }) => ({
+      id: book.id,
+      title: book.title,
+      chapter_count: book.chapters.length,
+      stage: "uploaded",
+    }));
+  return books.length > 0 ? { books, queue: null } : null;
+}
 
 export function LibraryScreen() {
   const { t, fmt, lang } = useI18n();
@@ -30,15 +45,27 @@ export function LibraryScreen() {
       return { books, queue };
     },
     [],
-    { onUnauthorised: nav.unpaired },
+    {
+      onUnauthorised: nav.unpaired,
+      cache: { read: cachedBooks, write: ({ books }) => saveLibrary(books) },
+    },
   );
   const [upload, setUpload] = useState("");
   const [uploading, setUploading] = useState(false);
-  const [local, setLocal] = useState<{ book: BookSnapshot; chapters: number; bytes: number }[]>([]);
+  const [local, setLocal] = useState<Map<string, { chapters: number; bytes: number }>>(new Map());
   const offline = isNetwork(remote.error);
+  const fresh = remote.data && !remote.cached ? remote.data.books : null;
 
   useEffect(() => {
-    const refresh = () => localBooks().then(setLocal, () => setLocal([]));
+    if (fresh) syncBooks(fresh);
+  }, [fresh]);
+
+  useEffect(() => {
+    const refresh = () =>
+      localBooks().then(
+        (list) => setLocal(new Map(list.map((l) => [l.book.id, l]))),
+        () => setLocal(new Map()),
+      );
     refresh();
     return onLocalChange(refresh);
   }, []);
@@ -89,24 +116,16 @@ export function LibraryScreen() {
         <>
           <Warn>{t("offline")}</Warn>
           <Button label={t("retry")} onPress={remote.reload} style={styles.left} />
-          {local.length === 0 ? <Muted>{t("noDownloads")}</Muted> : null}
-          <View>
-            {local.map(({ book, chapters, bytes: size }) => (
-              <Row key={book.id} onPress={() => nav.push({ name: "book", id: book.id })}>
-                <Body>{book.title}</Body>
-                <Muted>
-                  {t("chapterCount", { n: fmt(chapters) })} · {t("storageUsed", { size: bytes(size, lang) })}
-                </Muted>
-              </Row>
-            ))}
-          </View>
         </>
       ) : remote.error ? (
         <>
           <Warn>{errorText(lang, remote.error)}</Warn>
           <Button label={t("retry")} onPress={remote.reload} style={styles.left} />
         </>
-      ) : remote.data ? (
+      ) : remote.cached ? (
+        <Muted>{t("updating")}</Muted>
+      ) : null}
+      {remote.data?.queue ? (
         <>
           <QueueBar queue={remote.data.queue} onChange={remote.reload} />
           <Button
@@ -117,22 +136,30 @@ export function LibraryScreen() {
             style={styles.left}
           />
           {upload ? <Muted>{upload}</Muted> : null}
+        </>
+      ) : null}
+      {remote.data ? (
+        <>
           {remote.data.books.length === 0 ? <Muted>{t("noBooks")}</Muted> : null}
           <View>
             {remote.data.books.map((book) => {
-              const here = local.find((l) => l.book.id === book.id);
+              const here = local.get(book.id);
               return (
                 <Row key={book.id} onPress={() => nav.push({ name: "book", id: book.id })}>
                   <Body>{book.title}</Body>
                   <Muted>
                     {t("chapterCount", { n: fmt(book.chapter_count) })} · {t("stage." + book.stage)}
-                    {here ? " · " + t("downloadedMark") : ""}
+                    {here && here.chapters > 0
+                      ? ` · ${t("downloadedMark")} ${fmt(here.chapters)} (${bytes(here.bytes, lang)})`
+                      : ""}
                   </Muted>
                 </Row>
               );
             })}
           </View>
         </>
+      ) : offline ? (
+        <Muted>{t("noDownloads")}</Muted>
       ) : null}
     </ScrollView>
   );

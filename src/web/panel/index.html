@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Audiobooks Control Panel</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/panel.css">
+<script src="/panel-i18n.js" defer></script>
+<script src="/panel.js" defer></script>
+</head>
+<body>
+<header class="bar">
+  <div class="bar-inner">
+    <img class="brand-icon" src="/icon.svg" alt="">
+    <h1 id="heading" data-i18n="panelTitle"></h1>
+    <span id="version" class="version muted" hidden></span>
+    <select id="lang" aria-label="Language">
+      <option value="zh-Hans">简体</option>
+      <option value="zh-Hant">繁體</option>
+      <option value="en">EN</option>
+    </select>
+  </div>
+</header>
+
+<main>
+  <section id="view-locked" class="card locked" hidden>
+    <p data-i18n="lockedOnly"></p>
+  </section>
+
+  <section id="view-loading">
+    <p class="muted" data-i18n="loading"></p>
+  </section>
+
+  <div id="view-panel" hidden>
+    <p id="net-banner" class="banner" role="alert" hidden></p>
+
+    <section id="card-status" class="card">
+      <div class="card-head">
+        <h2 data-i18n="statusTitle"></h2>
+        <button type="button" id="pause-btn"></button>
+      </div>
+      <dl class="facts">
+        <dt data-i18n="statusServer"></dt>
+        <dd>
+          <span id="server-state"></span>
+          <span id="server-since" class="muted small"></span>
+        </dd>
+        <dt data-i18n="statusUrl"></dt>
+        <dd id="server-url-cell"></dd>
+        <dt data-i18n="statusTailnet"></dt>
+        <dd id="tailnet-state"></dd>
+        <dt data-i18n="statusQueue"></dt>
+        <dd>
+          <span id="queue-state"></span><span id="queue-counts" class="muted"></span>
+        </dd>
+      </dl>
+      <p id="status-msg" class="msg warn" role="status" hidden></p>
+    </section>
+
+    <section id="card-pair" class="card">
+      <div class="card-head">
+        <h2 data-i18n="pairTitle"></h2>
+      </div>
+      <p class="muted" data-i18n="pairExplain"></p>
+      <p id="pair-no-token" class="warn small" data-i18n="pairNoToken" hidden></p>
+      <div class="actions">
+        <button type="button" id="token-create-btn" data-i18n="tokenCreate" hidden></button>
+        <button type="button" id="qr-toggle-btn" hidden></button>
+        <button type="button" id="token-replace-btn" class="plain" data-i18n="tokenReplace" hidden></button>
+      </div>
+      <div id="qr-box" class="qr-box" hidden>
+        <img id="qr-img" alt="">
+        <p class="muted small" data-i18n="qrAutoHide"></p>
+      </div>
+      <p id="pair-msg" class="msg" role="status" hidden></p>
+    </section>
+
+    <section id="card-deepseek" class="card">
+      <div class="card-head">
+        <h2 data-i18n="deepseekTitle"></h2>
+        <span id="deepseek-badge" class="tag"></span>
+      </div>
+      <p class="muted small" data-i18n="deepseekHelp"></p>
+      <div class="stack">
+        <input id="deepseek-input" type="password" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <button type="button" id="deepseek-save" data-i18n="save"></button>
+      </div>
+      <p id="deepseek-msg" class="msg" role="status" hidden></p>
+    </section>
+
+    <section id="card-tts" class="card">
+      <div class="card-head">
+        <h2 data-i18n="ttsTitle"></h2>
+        <span id="setup-badge" class="tag" hidden></span>
+      </div>
+      <dl class="facts">
+        <dt data-i18n="ttsIndexLabel"></dt>
+        <dd id="tts-index"></dd>
+        <dt data-i18n="ttsDesignLabel"></dt>
+        <dd id="tts-design"></dd>
+      </dl>
+      <p class="muted small">
+        <span data-i18n="ttsLicenceBefore"></span><a href="https://github.com/index-tts/index-tts" target="_blank" rel="noopener noreferrer" data-i18n="ttsLicenceLink"></a><span data-i18n="ttsLicenceAfter"></span>
+      </p>
+      <label class="check">
+        <input id="tts-agree" type="checkbox">
+        <span data-i18n="ttsAgree"></span>
+      </label>
+      <div class="actions">
+        <button type="button" id="setup-btn" data-i18n="ttsInstall" disabled></button>
+      </div>
+      <p id="setup-msg" class="msg warn" role="status" hidden></p>
+      <pre id="setup-log" class="log" hidden></pre>
+    </section>
+
+    <section id="card-server" class="card">
+      <div class="card-head">
+        <h2 data-i18n="serverCardTitle"></h2>
+        <div class="actions">
+          <button type="button" id="srv-start" data-i18n="serverStart"></button>
+          <button type="button" id="srv-stop" class="plain" data-i18n="serverStop"></button>
+          <button type="button" id="srv-restart" class="plain" data-i18n="serverRestart"></button>
+          <button type="button" id="log-refresh" class="plain" data-i18n="logRefresh"></button>
+        </div>
+      </div>
+      <p id="server-msg" class="msg warn" role="status" hidden></p>
+      <pre id="server-log" class="log"></pre>
+    </section>
+  </div>
+</main>
+</body>
+</html>

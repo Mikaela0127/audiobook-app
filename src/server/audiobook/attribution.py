@@ -30,12 +30,13 @@ import http.client
 import json
 import logging
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .chapters import Chapter
@@ -50,10 +51,23 @@ KEYRING_KEY_USER = "deepseek-api-key"
 
 BASE_URL = "https://api.deepseek.com"
 MODEL = "deepseek-flash"
-# USD per 1M tokens at peak (cache-hit input, cache-miss input, output); off-peak is half.
-PRICE_PEAK = (0.006, 0.30, 1.20)
-# Peak cost per 1,000 characters of book text, measured in test 2b ($0.0299 for 9,626).
-COST_PER_1K_CHARS = 0.0031
+# CNY per 1M tokens at peak (cache-hit input, cache-miss input, output); off-peak is half.
+# api-docs.deepseek.com/zh-cn/quick_start/pricing, read 2026-12-19.
+PRICE_PEAK_CNY = (0.04, 2.0, 8.0)
+# Peak cost per 1,000 characters of book text, reasoning included, measured on a whole
+# 49,720-character book on 2026-12-18 (56.2K tokens in, 66.8K out: about 0.62 CNY).
+COST_PER_1K_CHARS_CNY = 0.0125
+# Books attributed before the CNY prices kept a USD total; the two price lists differ by
+# this factor on every line, so the old total converts exactly.
+USD_TO_CNY_PRICE = 8.0 / 1.2
+# DeepSeek's peak hours: Beijing time, Monday to Friday, 09:00-12:00 and 14:00-18:00.
+# Chinese public holidays are off-peak but are not known here, so they count as peak:
+# an off-peak-only run may wait longer than needed, never pays more.
+BEIJING = timezone(timedelta(hours=8))
+PEAK_HOURS = ((9, 12), (14, 18))
+OFFPEAK_RECHECK = 300  # seconds between checks while waiting for off-peak hours
+# A request sent this close to the start of peak hours may arrive in them: wait instead.
+PEAK_MARGIN = timedelta(seconds=30)
 
 CHUNK_CHARS = 8000  # one request covers at most this much text, cut at paragraphs
 MAX_PART_CHARS = 4 * CHUNK_CHARS  # a single paragraph longer than this is not sent
@@ -132,6 +146,26 @@ class AttributionError(Exception):
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _utcnow() -> datetime:
+    """The clock for peak hours (tests replace it)."""
+    return datetime.now(timezone.utc)
+
+
+def peak_ends(when: datetime) -> datetime | None:
+    """When the peak period around `when` ends, or None when `when` is off-peak."""
+    t = when.astimezone(BEIJING)
+    if t.weekday() >= 5:
+        return None
+    for start, end in PEAK_HOURS:
+        if start <= t.hour < end:
+            return t.replace(hour=end, minute=0, second=0, microsecond=0)
+    return None
+
+
+def is_peak(when: datetime) -> bool:
+    return peak_ends(when) is not None
 
 
 # --- the provider ---------------------------------------------------------------------
@@ -576,7 +610,7 @@ def count_lines(record: dict, lines: dict[str, dict[str, int]]) -> int:
     return narrator
 
 
-def _add_usage(total: dict, usage: dict) -> None:
+def _add_usage(total: dict, usage: dict, when: datetime | None = None) -> None:
     def num(key):
         value = usage.get(key)
         ok = isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= MAX_USAGE_TOKENS
@@ -589,20 +623,26 @@ def _add_usage(total: dict, usage: dict) -> None:
     total["prompt_tokens"] = total.get("prompt_tokens", 0) + prompt
     total["completion_tokens"] = total.get("completion_tokens", 0) + out
     total["requests"] = total.get("requests", 0) + 1
-    hit_p, miss_p, out_p = PRICE_PEAK
-    total["cost_usd_peak"] = round(
-        total.get("cost_usd_peak", 0.0) + (hit * hit_p + miss * miss_p + out * out_p) / 1e6, 5)
+    hit_p, miss_p, out_p = PRICE_PEAK_CNY
+    rate = 1.0 if is_peak(when or _utcnow()) else 0.5
+    total["cost_cny"] = round(
+        cost_cny(total) + rate * (hit * hit_p + miss * miss_p + out * out_p) / 1e6, 5)
 
 
 class _Stopped(Exception):
     pass
 
 
+class _Unchosen(Exception):
+    """The user took the chapter being labelled out of the selection."""
+
+
 class BookRun:
     """One pass over a book's chapters. Owns the in-memory character list and counts."""
 
     def __init__(self, book: Path, client, should_stop: Callable[[], bool],
-                 wait: Callable[[float], bool]):
+                 wait: Callable[[float], bool], gate: Callable[[], None] = lambda: None):
+        self.gate = gate  # called before every request: off-peak wait, chapter still chosen
         self.book = book
         self.folder = cast_dir(book)
         self.client = client
@@ -639,13 +679,25 @@ class BookRun:
         for attempt in range(2):
             if attempt and self.should_stop():
                 raise _Stopped  # do not pay for the second ask
+            self.gate()
+            sent = [_utcnow()]  # the price is the one when the request is sent
+
+            def retry_wait(seconds: float) -> bool:
+                # The client waits before resending after a 429, 5xx or network error:
+                # by then peak hours may have begun, or the chapter been unchosen.
+                if self.wait(seconds):
+                    return True
+                self.gate()
+                sent[0] = _utcnow()
+                return False
+
             try:
-                answer = self.client.complete(SYSTEM_PROMPT, message, self.wait)
+                answer = self.client.complete(SYSTEM_PROMPT, message, retry_wait)
             except AttributionError as exc:
                 if exc.usage:
-                    _add_usage(self.usage, exc.usage)
+                    _add_usage(self.usage, exc.usage, sent[0])
                 raise
-            _add_usage(self.usage, answer.usage)
+            _add_usage(self.usage, answer.usage, sent[0])
             new_updates, got = parse_answer(answer.content, part.markers)
             updates += new_updates
             labels.update(got)  # a later answer wins where both have a label
@@ -694,14 +746,16 @@ class BookRun:
 
 def run_book(book: Path, client, should_stop: Callable[[], bool],
              wait: Callable[[float], bool]) -> str:
-    """Label every chapter without a result yet. Returns "done" or "stopped"; raises a
-    fatal AttributionError. Writes progress to status.json as it goes."""
+    """Label every selected chapter without a result yet (options.json: which chapters,
+    off-peak hours only; read again before each chapter, so a change applies to a running
+    job). Returns "done" or "stopped"; raises a fatal AttributionError. Writes progress
+    to status.json as it goes."""
     if should_stop():
         return "stopped"
     meta = json.loads((book / "chapters.json").read_text(encoding="utf-8"))
     chapters = [Chapter(**c) for c in meta["chapters"]]
     paras = paragraphs((book / "source.txt").read_text(encoding="utf-8"))
-    run = BookRun(book, client, should_stop, wait)
+    run = BookRun(book, client, should_stop, wait, lambda: gate())
     narrator = 0
     done_set: set[int] = set()
     for chapter in chapters:
@@ -711,18 +765,57 @@ def run_book(book: Path, client, should_stop: Callable[[], bool],
             done_set.add(chapter.index)
     failed: list[dict] = []
     failures_in_a_row = 0
+    all_indexes = {c.index for c in chapters}
+    tried: set[int] = set()  # failed in this run: retried by the next start, not now
+    current = {"index": None}
+
+    def selected(options: dict | None = None) -> set[int]:
+        chosen = (options or read_options(book, strict=True))["chapters"]
+        return all_indexes if chosen is None else all_indexes & set(chosen)
 
     def save(state: str) -> None:
+        chosen = read_options(book)["chapters"]  # never raises: a stop must still be saved
+        sel = all_indexes if chosen is None else all_indexes & set(chosen)
         _write_json(run.folder / "status.json", {
             "version": 1, "state": state, "updated": _now(), "model": MODEL,
-            "chapters_total": len(chapters), "chapters_done": len(done_set), "failed": failed,
+            "chapters_total": len(sel), "chapters_done": len(done_set & sel), "failed": failed,
             "usage": run.usage, "lines": run.lines, "narrator_quotes": narrator,
         })
 
+    def gate() -> None:
+        """Before every request: the chapter must still be chosen, and with the off-peak
+        option, wait until a little past the start of peak hours is not ahead."""
+        waited = False
+        while True:
+            options = read_options(book, strict=True)  # one snapshot for both checks
+            if current["index"] not in selected(options):
+                raise _Unchosen
+            if not options["offpeak"]:
+                break
+            now = _utcnow()
+            end = peak_ends(now) or peak_ends(now + PEAK_MARGIN)
+            if end is None:
+                break
+            if not waited:
+                save("waiting_offpeak")
+                waited = True
+            if wait(min(max((end - now).total_seconds(), 1.0), OFFPEAK_RECHECK)):
+                raise _Stopped
+        if waited:
+            save("running")
+
+    def next_chapter() -> Chapter | None:
+        """The first chosen chapter not done or failed yet, looked up again each time,
+        so a chapter added to the selection during the run is not passed over."""
+        sel = selected()
+        for chapter in chapters:
+            if chapter.index in sel and chapter.index not in done_set | tried:
+                return chapter
+        return None
+
     save("running")
-    for chapter in chapters:
-        if chapter.index in done_set:
-            continue
+    while (chapter := next_chapter()) is not None:
+        current["index"] = chapter.index
         if should_stop():
             save("stopped")
             return "stopped"
@@ -732,6 +825,9 @@ def run_book(book: Path, client, should_stop: Callable[[], bool],
         except _Stopped:
             save("stopped")
             return "stopped"
+        except _Unchosen:
+            save("running")  # its finished parts were saved; it is just not done
+            continue
         except AttributionError as exc:
             if exc.code == "stopped":
                 save("stopped")
@@ -741,6 +837,7 @@ def run_book(book: Path, client, should_stop: Callable[[], bool],
                 raise
             log.warning("attribution: chapter %d failed: %s", chapter.index, exc.code)
             failed.append({"index": chapter.index, "code": exc.code})
+            tried.add(chapter.index)
             # Refusals are about one chapter's content and too_long costs nothing; other
             # failures in a row mean something is wrong with every request: stop paying.
             if exc.code not in ("content_filter", "too_long"):
@@ -773,14 +870,66 @@ def _status(book: Path) -> dict:
     return status if isinstance(status, dict) else {}
 
 
-def summary(book: Path, chars: int) -> dict:
+def cost_cny(usage: dict) -> float:
+    """The CNY spent so far; a total kept in USD before the CNY prices is converted."""
+    value = usage.get("cost_cny")
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    old = usage.get("cost_usd_peak")
+    ok = isinstance(old, (int, float)) and not isinstance(old, bool)
+    return round(old * USD_TO_CNY_PRICE, 5) if ok else 0.0
+
+
+_options_lock = threading.Lock()
+
+
+def read_options(book: Path, strict: bool = False) -> dict:
+    """Which chapters to attribute (None: all) and whether to wait for off-peak hours.
+    A damaged file must not turn into "all chapters at peak prices" for a run: strict
+    (the run) raises a fatal error; the API just shows the defaults."""
+    raw = _read_json(cast_dir(book) / "options.json", {}, damaged=None)
+    chosen = raw.get("chapters") if isinstance(raw, dict) else None
+    ok = (isinstance(raw, dict) and (chosen is None or (
+        isinstance(chosen, list) and all(type(i) is int for i in chosen)))
+        and type(raw.get("offpeak", False)) is bool)
+    if not ok:
+        if strict:
+            raise AttributionError("damaged_options", fatal=True)
+        return {"chapters": None, "offpeak": False}
+    return {"chapters": chosen, "offpeak": raw.get("offpeak") is True}
+
+
+def write_options(book: Path, chapters: list[int] | None, offpeak: bool) -> None:
+    with _options_lock:  # two quick requests must not share the .tmp file
+        cast_dir(book).mkdir(exist_ok=True)
+        _write_json(cast_dir(book) / "options.json", {
+            "version": 1, "chapters": None if chapters is None else sorted(set(chapters)),
+            "offpeak": bool(offpeak)})
+
+
+def summary(book: Path, chapters: list[dict], now: datetime | None = None) -> dict:
+    """Progress and money for the API. `chapters` is the book's list (index, chars)."""
     status = _status(book)
     usage = status.get("usage") if isinstance(status.get("usage"), dict) else {}
+    options = read_options(book)
+    done = done_chapters(book)
+    indexes = {c["index"] for c in chapters}
+    sel = indexes if options["chapters"] is None else indexes & set(options["chapters"])
+    left = sum(c["chars"] for c in chapters if c["index"] in sel and c["index"] not in done)
+    end = peak_ends(now or _utcnow())
     return {
-        "chapters_done": status.get("chapters_done", 0),
+        "chapters_total": len(sel),
+        "chapters_done": len(done & sel),
         "failed": status.get("failed", []),
-        "cost_usd_peak": usage.get("cost_usd_peak", 0.0),
-        "estimate_usd_peak": round(chars / 1000 * COST_PER_1K_CHARS, 2),
+        "selection": options["chapters"],
+        "offpeak": options["offpeak"],
+        "waiting_offpeak": status.get("state") == "waiting_offpeak",
+        "peak_now": end is not None,
+        "peak_ends": end.astimezone(timezone.utc).isoformat(timespec="seconds") if end else None,
+        "cost_cny": round(cost_cny(usage), 4),
+        "estimate_cny_peak": round(left / 1000 * COST_PER_1K_CHARS_CNY, 2),
+        "estimate_cny_offpeak": round(left / 1000 * COST_PER_1K_CHARS_CNY / 2, 2),
+        "cny_per_1k_chars_peak": COST_PER_1K_CHARS_CNY,  # for estimates of another choice
     }
 
 

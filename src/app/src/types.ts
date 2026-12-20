@@ -29,10 +29,18 @@ export type Book = {
   attribution: {
     state: JobState;
     error: string | null;
+    chapters_total: number;
     chapters_done: number;
     failed: { code: string }[];
-    cost_usd_peak: number;
-    estimate_usd_peak: number;
+    selection: number[] | null;
+    offpeak: boolean;
+    waiting_offpeak: boolean;
+    peak_now: boolean;
+    peak_ends: string | null;
+    cost_cny: number;
+    estimate_cny_peak: number;
+    estimate_cny_offpeak: number;
+    cny_per_1k_chars_peak: number;
   };
   render: { job: Job; approved: boolean; first: number };
 };
@@ -67,13 +75,36 @@ export type VoiceMember = {
 };
 export type Voices = { job: Job; characters: VoiceMember[] };
 
-export type Unit = { key: string; kind: string; speaker: string; fixed: boolean };
+export type Unit = {
+  key: string;
+  kind: string;
+  speaker: string;
+  fixed: boolean;
+  // Where it lies in its paragraph, in Unicode code points. Missing when the book's text
+  // changed after it was analysed.
+  start?: number;
+  end?: number;
+};
 export type Run = { key: string; voice: string; text: string; start: number; end: number; units: Unit[] };
 export type Lines = {
   signature: string;
   seconds: number;
+  paragraphs?: string[]; // the chapter's text; missing in downloads saved by older versions
   runs: Run[];
   names: Record<string, string>;
   speakers: string[];
   pending: boolean;
 };
+
+/** GET /api/books/{id}/text: paragraphs numbered as in the run keys ("p.s"). */
+export type ChapterText = { index: number; heading: boolean; paragraphs: string[] };
+export type BookText = { version: string; chapters: ChapterText[] };
+
+/**
+ * A bookmark as the laptop gives it: one per paragraph, named by (chapter, paragraph).
+ * GET and POST /api/books/{id}/bookmarks answer `{bookmarks: [...]}` with the ones that
+ * are set, in reading order.
+ */
+export type ServerBookmark = { chapter: number; paragraph: number; created: number; updated: number };
+/** One entry of what a POST carries (at most 100): a bookmark set, or with `deleted` taken away. */
+export type BookmarkChange = ServerBookmark & { deleted: boolean };

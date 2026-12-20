@@ -1,6 +1,6 @@
 // The app shell: pairing until the laptop accepts a token, then a header with the
 // site-style tab switcher (Books / Playing / Settings), the screen, and a slim
-// now-playing bar on the tabs that are not the player.
+// now-playing bar on the tabs that are not the player. The reader takes the whole screen.
 import { StatusBar } from "expo-status-bar";
 import * as SystemUI from "expo-system-ui";
 import { useCallback, useEffect, useState } from "react";
@@ -11,11 +11,13 @@ import { loadSession } from "./src/api";
 import { I18nProvider, useI18n } from "./src/i18n";
 import { NavProvider, useNav, type Tab } from "./src/nav";
 import { setChapterNamer, toggle, usePlayer } from "./src/player";
+import { migratePositions } from "./src/positions";
 import { BookScreen } from "./src/screens/Book";
 import { CastScreen } from "./src/screens/Cast";
 import { LibraryScreen } from "./src/screens/Library";
 import { PairScreen } from "./src/screens/Pair";
 import { PlayerScreen } from "./src/screens/Player";
+import { ReaderScreen } from "./src/screens/Reader";
 import { SettingsScreen } from "./src/screens/Settings";
 import { VoicesScreen } from "./src/screens/Voices";
 import { color, font, space } from "./src/theme";
@@ -38,7 +40,10 @@ function Root() {
   const [paired, setPaired] = useState<boolean | null>(null);
   const { t } = useI18n();
   useEffect(() => {
-    loadSession().then((s) => setPaired(Boolean(s)));
+    migratePositions()
+      .catch(() => {})
+      .then(loadSession)
+      .then((s) => setPaired(Boolean(s)));
   }, []);
   useEffect(() => {
     setChapterNamer((c) => (c.kind === "preamble" ? t("preamble") : c.kind === "whole" ? t("wholeBook") : c.title));
@@ -56,6 +61,9 @@ function Root() {
 function Shell({ onUnpaired }: { onUnpaired: () => void }) {
   const { t } = useI18n();
   const nav = useNav();
+  // The reader has the screen to itself: no tabs above it, no now-playing bar below.
+  if (nav.tab === "books" && nav.route.name === "reader")
+    return <ReaderScreen key={nav.route.id} id={nav.route.id} />;
   return (
     <SafeAreaView style={styles.safe} edges={["top", "left", "right", "bottom"]}>
       <View style={styles.header}>
@@ -118,7 +126,7 @@ function MiniPlayer() {
         onPress={toggle}
         style={styles.miniButton}
         accessibilityRole="button"
-        accessibilityLabel={p.playing ? t("pausePlay") : t("play")}
+        accessibilityLabel={p.playing ? t("playPause") : t("playPlay")}
       >
         <Text style={styles.miniIcon}>{p.playing ? "❚❚" : "▶"}</Text>
       </Pressable>

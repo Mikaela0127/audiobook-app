@@ -28,13 +28,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import attribution, voices
-from .library import _write_json
+from .library import _write_json, chapter_paragraphs
 from .textio import paragraphs
 
 VOICED = {"speech", "thought", "written"}
 NARRATOR = voices.NARRATOR
 NARRATOR_ALPHA, LINE_ALPHA = 0.35, 0.6
 GAP_PARAGRAPH_MS, GAP_RUN_MS = 450, 150
+EMOTION_CHUNK = 48  # lines per "emotions" step: a pause waits for at most one of them
 STOP_AT = ("作者有话说", "作者有話說")  # author's notes at a chapter end are not read
 QUOTE_MARKS = str.maketrans("", "", "“”「」")
 MAX_TAKES = 20
@@ -102,12 +103,17 @@ def chapters_meta(book: Path) -> list[dict]:
     return json.loads((book / "chapters.json").read_text(encoding="utf-8"))["chapters"]
 
 
-def first_chapter(chapters: list[dict]) -> int:
-    """The chapter played for approval: the first real chapter, not the front matter."""
-    for c in chapters:
-        if c.get("kind") in ("chapter", "whole"):
-            return c["index"]
-    return chapters[0]["index"]
+def first_chapter(chapters: list[dict], done: set[int] | None = None) -> int:
+    """The chapter played for approval: the first real chapter (not the front matter)
+    whose cast is known, so a book analysed from chapter 50 on starts at chapter 50.
+    Without one, the first real chapter."""
+    real = [c["index"] for c in chapters if c.get("kind") in ("chapter", "whole")]
+    for index in real:
+        if done is not None and index in done:
+            return index
+    if done:
+        return min(done)  # only front matter analysed
+    return real[0] if real else chapters[0]["index"]
 
 
 # --- fixes from flagging ---------------------------------------------------------------
@@ -182,9 +188,8 @@ def plan(book: Path, index: int, known: set[str]) -> list[Run]:
     meta = next((c for c in chapters_meta(book) if c["index"] == index), None)
     if meta is None:
         return []
-    paras = paragraphs((book / "source.txt").read_text(encoding="utf-8"))
-    cparas = ([paras[meta["heading"]]] if meta["heading"] is not None else []) \
-        + paras[meta["start"]:meta["end"]]
+    cparas = chapter_paragraphs(
+        paragraphs((book / "source.txt").read_text(encoding="utf-8")), meta)
     fixes = read_fixes(book, index)
     runs: list[Run] = []
     for entry in record["paragraphs"]:
@@ -224,6 +229,53 @@ def plan(book: Path, index: int, known: set[str]) -> list[Run]:
     return runs
 
 
+def chapter_text(book: Path, index: int) -> tuple[list[str], dict[str, tuple[int, int]]]:
+    """For following the narration in the text: the chapter's paragraphs (the heading
+    first, numbered as in the unit keys) and where each unit "p.s" lies in its paragraph,
+    as (start, end) in Unicode code points. A paragraph whose text no longer matches the
+    cast file has no spans (the player then marks the whole paragraph)."""
+    meta = next((c for c in chapters_meta(book) if c["index"] == index), None)
+    if meta is None:
+        return [], {}
+    cparas = chapter_paragraphs(
+        paragraphs((book / "source.txt").read_text(encoding="utf-8")), meta)
+    record = attribution._read_json(attribution.cast_dir(book) / f"ch-{index:05d}.json", None)
+    spans: dict[str, tuple[int, int]] = {}
+    entries = record.get("paragraphs") if isinstance(record, dict) else None
+    for entry in entries if isinstance(entries, list) else []:
+        p = entry.get("p") if isinstance(entry, dict) else None
+        if type(p) is not int or not 0 <= p < len(cparas):
+            continue
+        if attribution.text_hash(cparas[p]) != entry.get("hash"):
+            continue
+        segments = entry.get("segments")
+        for s, seg in enumerate(segments if isinstance(segments, list) else []):
+            a, b = (seg.get("start"), seg.get("end")) if isinstance(seg, dict) else (None, None)
+            if type(a) is int and type(b) is int and 0 <= a < b <= len(cparas[p]):
+                spans[f"{p}.{s}"] = (a, b)
+    return cparas, spans
+
+
+def add_text(book: Path, index: int, data: dict) -> None:
+    """Adds to a chapter's index (read_index) what the player shows of its text: the
+    chapter's paragraphs, and on each unit where it lies in its paragraph ("start",
+    "end"). A run gets them only if they give the very text it reads: when the cast was
+    redone after this audio was made, the same keys may point at other text."""
+    data["paragraphs"], spans = chapter_text(book, index)
+    for run in data["runs"]:
+        units = run.get("units") or []
+        found = [spans.get(unit.get("key")) for unit in units]
+        if not found or None in found:
+            continue
+        read = "".join(
+            data["paragraphs"][int(unit["key"].split(".")[0])][a:b].translate(QUOTE_MARKS)
+            for unit, (a, b) in zip(units, found))
+        if read != run.get("text"):
+            continue
+        for unit, (a, b) in zip(units, found):
+            unit["start"], unit["end"] = a, b
+
+
 def reference(book: Path, voice: str) -> Path:
     """The reference clip a voice reads with: the picked candidate, else its auto voice."""
     state = voices.read_state(book, voice)
@@ -251,13 +303,33 @@ def clip_path(book: Path, ref: Path, run: Run) -> Path:
 
 @dataclass
 class Step:
-    kind: str  # "design", "clip", "join" or "empty" (a chapter with nothing to read)
+    kind: str  # "design", "emotions", "clip", "join" or "empty" (a chapter with nothing to read)
     chapter: int
     request: dict
-    out: Path
+    out: Path  # the file the step makes ("emotions" makes none: the clips folder)
     runs: list[Run] | None = None  # join: the runs joined, in order
     signature: str = ""  # join: identifies the parts, to tell when it is out of date
     refs: dict | None = None  # join: voice -> reference clip used
+
+
+def _clip_steps(book: Path, index: int, missing: list[Step]) -> list[Step]:
+    """A chapter's missing clips in the order that renders fastest: one voice after
+    another (the model keeps one voice's reference at a time; the join puts the clips
+    back in reading order), and before every EMOTION_CHUNK of them an "emotions" step,
+    so the emotion model is asked about those lines in a batch, not one by one."""
+    first: dict[str, int] = {}
+    for step in missing:
+        first.setdefault(step.request["ref"], len(first))
+    missing = sorted(missing, key=lambda step: first[step.request["ref"]])
+    out: list[Step] = []
+    for i in range(0, len(missing), EMOTION_CHUNK):
+        chunk = missing[i:i + EMOTION_CHUNK]
+        if len(chunk) > 1:  # one line gains nothing from a batch
+            out.append(Step("emotions", index, {
+                "op": "emotions", "texts": [step.request["text"] for step in chunk]},
+                audio_dir(book) / "clips"))
+        out.extend(chunk)
+    return out
 
 
 def steps_for(book: Path, chapters: list[int], characters: dict[str, dict]) -> list[Step]:
@@ -266,6 +338,7 @@ def steps_for(book: Path, chapters: list[int], characters: dict[str, dict]) -> l
     known = set(characters)
     designs: dict[str, Step] = {}
     rest: list[Step] = []
+    queued: set[Path] = set()  # clips with a step already: the same line twice is one clip
     for index in chapters:
         runs = plan(book, index, known)
         parts = []
@@ -282,7 +355,8 @@ def steps_for(book: Path, chapters: list[int], characters: dict[str, dict]) -> l
             clip = clip_path(book, ref, run)
             alpha = NARRATOR_ALPHA if run.voice == NARRATOR else LINE_ALPHA
             parts.append([str(clip), GAP_PARAGRAPH_MS if run.paragraph_end else GAP_RUN_MS])
-            if not clip.is_file():
+            if not clip.is_file() and clip not in queued:
+                queued.add(clip)
                 missing.append(Step("clip", index, {
                     "ref": str(ref), "text": run.text, "out": str(clip), "emo_alpha": alpha}, clip))
         speakers = [[u.key, u.speaker] for r in runs for u in r.units]
@@ -291,7 +365,7 @@ def steps_for(book: Path, chapters: list[int], characters: dict[str, dict]) -> l
         if (not missing and current is not None and current["signature"] == signature
                 and (not runs or chapter_mp3(book, index, signature).is_file())):
             continue
-        rest.extend(missing)
+        rest.extend(_clip_steps(book, index, missing))
         out = chapter_mp3(book, index, signature)
         step = Step("join" if parts else "empty", index,
                     {"op": "join", "parts": parts, "out": str(out)}, out, runs)

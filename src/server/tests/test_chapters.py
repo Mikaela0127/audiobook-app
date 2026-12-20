@@ -236,3 +236,84 @@ def test_not_bare_numbers(text):
     from audiobook.chapters import bare_number
 
     assert bare_number(text) is None
+
+
+def _book(*heads, body=("雾从海上漫过来。", "灯塔还亮着。")):
+    lines = ["雾港来信", "作者：某人"]
+    for h in heads:
+        lines += [h, *body]
+    return lines
+
+
+def test_numbered_titles_with_a_middle_dot():
+    paras = _book("一·雾港", "二·来信", "三·灯塔守", "四·归航")
+    chapters = split_chapters(paras)
+    assert [c.kind for c in chapters] == ["preamble", "chapter", "chapter", "chapter", "chapter"]
+    assert [c.title for c in chapters[1:]] == ["一·雾港", "二·来信", "三·灯塔守", "四·归航"]
+
+
+@pytest.mark.parametrize("fmt", ["{}、{}", "{}. {}", "{} {}", "{}：{}", "{} · {}"])
+def test_other_title_separators(fmt):
+    heads = [fmt.format(n, t) for n, t in zip(("1", "2", "3"), ("雾港", "来信", "归航"))]
+    assert [c.kind for c in split_chapters(_book(*heads))].count("chapter") == 3
+
+
+def test_long_numbered_titles_count_up():
+    from audiobook.chapters import _CN_NUMERALS
+
+    names = {v: k for k, v in _CN_NUMERALS.items() if not k.startswith(("两", "兩"))}
+    heads = [f"{names[n]}·第{n}夜" for n in range(1, 131)]
+    chapters = split_chapters(_book(*heads))
+    assert len([c for c in chapters if c.kind == "chapter"]) == 130
+    assert chapters[-1].title == "一百三十·第130夜"
+
+
+def test_sentences_starting_with_a_number_are_not_titles():
+    paras = ["序", "三天后，他回到港口。", "二人沉默。", "一·雾港", "正文。", "二·来信", "正文。",
+             "三天以后，雾散了；"]
+    chapters = split_chapters(paras)
+    assert [c.title for c in chapters if c.kind == "chapter"] == ["一·雾港", "二·来信"]
+
+
+def test_a_few_named_headings_do_not_hide_the_numbered_sequence():
+    paras = _book("一·雾港", "二·来信", "三·灯塔守", "四·归航")
+    paras.insert(5, "第三章")  # a quoted line inside the text, not a heading
+    chapters = split_chapters(paras)
+    assert [c.title for c in chapters if c.kind == "chapter"] == ["一·雾港", "二·来信", "三·灯塔守", "四·归航"]
+
+
+def test_named_chapters_keep_their_numbered_sub_sections():
+    paras = []
+    for ch in ("第一章 雾港", "第二章 来信", "第三章 归航"):
+        paras += [ch, "1·清晨", "正文。", "2·黄昏", "正文。"]
+    chapters = split_chapters(paras)
+    assert [c.title for c in chapters] == ["第一章 雾港", "第二章 来信", "第三章 归航"]
+
+
+def test_a_titled_contents_page_is_dropped():
+    toc = ["目录", "一·雾港", "二·来信", "三·归航"]
+    chapters = split_chapters(toc + ["一·雾港", "正文。", "二·来信", "正文。", "三·归航", "正文。"])
+    assert [c.title for c in chapters if c.kind == "chapter"] == ["一·雾港", "二·来信", "三·归航"]
+    assert all(c.chars > 0 for c in chapters)
+
+
+def test_a_numbered_sequence_survives_gaps_and_odd_numerals():
+    heads = ["一·雾港", "二·来信", "三·灯塔守", "五·归航", "六·海鸟", "六·重复", "十六·远行",
+             "十七·风", "十八·雨", "十九·晴", "三十·太远"]
+    titles = [c.title for c in split_chapters(_book(*heads)) if c.kind == "chapter"]
+    # 6 twice: the second is body text of chapter 6; 30 is more than 10 past 19
+    assert titles == ["一·雾港", "二·来信", "三·灯塔守", "五·归航", "六·海鸟", "十六·远行",
+                      "十七·风", "十八·雨", "十九·晴"]
+
+
+@pytest.mark.parametrize("numeral,value", [("二百十一", 211), ("一〇五", 105), ("一一", 11),
+                                           ("三千零十", 3010)])
+def test_heading_numerals_in_common_odd_forms(numeral, value):
+    from audiobook.chapters import _number_and_style
+
+    assert _number_and_style(numeral + "·题")[0] == value
+
+
+def test_a_sentence_like_a_named_heading_is_not_one():
+    assert not is_heading("第一部，他想了很久。终于走了”")
+    assert is_heading("第一部 雾港")

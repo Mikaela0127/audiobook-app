@@ -1,13 +1,16 @@
-// The cast found so far: main characters first, the rest folded away.
+// The cast found so far: main characters first, the rest folded away. Shown from the
+// phone's copy when the laptop cannot be reached.
 import { useState } from "react";
 import { Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
 
 import { api } from "../api";
+import { localBook, saveBook } from "../downloads";
 import { useI18n } from "../i18n";
-import { useNav } from "../nav";
+import { isNetwork, useNav } from "../nav";
 import { base, color, space } from "../theme";
 import type { Book, Cast, CastMember } from "../types";
 import { Body, Link, Loading, Muted, Row, Title, Warn } from "../ui";
+import { localCast, saveCast } from "../store";
 import { useRemote } from "../useRemote";
 import { errorText } from "../nav";
 
@@ -17,10 +20,22 @@ export function CastScreen({ id }: { id: string }) {
   const { t, fmt, lang } = useI18n();
   const nav = useNav();
   const [showMinor, setShowMinor] = useState(false);
-  const remote = useRemote(
+  const remote = useRemote<[Pick<Book, "title" | "chapters">, Cast]>(
     () => Promise.all([api<Book>(`/api/books/${id}`), api<Cast>(`/api/books/${id}/cast`)]),
     [id],
-    { onUnauthorised: nav.unpaired },
+    {
+      onUnauthorised: nav.unpaired,
+      cache: {
+        read: async () => {
+          const [book, cast] = [await localBook(id), await localCast(id)];
+          return book && cast ? [book, cast] : null;
+        },
+        write: async ([book, cast]) => {
+          await saveBook(book as Book);
+          await saveCast(id, cast);
+        },
+      },
+    },
   );
   if (remote.loading && !remote.data) return <Loading />;
   if (!remote.data)
@@ -42,10 +57,11 @@ export function CastScreen({ id }: { id: string }) {
     >
       <Link label={t("backBook")} onPress={nav.pop} />
       <Title meta={book.title}>{t("castTitle")}</Title>
+      {isNetwork(remote.error) ? <Warn>{t("offline")}</Warn> : null}
       <Muted>
         {t("castSummary", {
           done: fmt(cast.chapters_done),
-          total: fmt(book.chapter_count),
+          total: fmt(book.chapters.length),
           narr: fmt(cast.narrator_quotes),
         })}
       </Muted>

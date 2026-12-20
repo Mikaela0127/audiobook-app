@@ -173,6 +173,16 @@ class GpuWorker:
         step.out.parent.mkdir(parents=True, exist_ok=True)
         if step.kind == "design":
             self._call("design", step.request)
+        elif step.kind == "emotions":
+            try:
+                self._call("index", step.request)
+            except GpuError as exc:
+                if exc.code not in ("tts_error", "gpu_memory"):
+                    raise
+                # Only a shortcut failed: the model asks about each line as it reads it.
+                # If the card really is full, the next clip says so and stops the job.
+                log.warning("gpu: emotions in a batch failed in chapter %d (%s)",
+                            step.chapter, exc.code)
         elif step.kind == "clip":
             try:
                 self._call("index", step.request)

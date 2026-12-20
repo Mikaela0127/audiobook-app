@@ -33,6 +33,8 @@ class FakeGpu:
         code = self.fail.get(len(self.calls))
         if code:
             raise GpuError(code)
+        if request.get("op") == "emotions":
+            return {"ok": True, "ready": len(request["texts"])}
         Path(request["out"]).write_bytes(b"RIFF" + name.encode())
         if request.get("op") == "join":
             return {"ok": True, "durations": [1.0] * len(request["parts"])}

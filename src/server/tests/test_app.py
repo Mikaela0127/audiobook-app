@@ -1,6 +1,7 @@
 """API: token gate, pairing, upload validation, host and origin checks, queue."""
 
 import json
+from pathlib import Path
 from urllib.parse import quote
 
 import pytest
@@ -8,6 +9,7 @@ from fastapi.testclient import TestClient
 
 from audiobook.app import Settings, create_app
 from audiobook.auth import COOKIE_NAME
+from audiobook.library import Library, TooManyBookmarks
 
 TOKEN = "t" * 43
 HOST = "laptop.example.ts.net"
@@ -50,6 +52,11 @@ def upload(client, data=TEXT, title="我的书", headers=None):
         ("GET", "/api/session"),
         ("GET", "/api/books"),
         ("GET", "/api/books/0123456789ab"),
+        ("GET", "/api/books/0123456789ab/text"),
+        ("GET", "/api/books/0123456789ab/position"),
+        ("POST", "/api/books/0123456789ab/position"),
+        ("GET", "/api/books/0123456789ab/bookmarks"),
+        ("POST", "/api/books/0123456789ab/bookmarks"),
         ("GET", "/api/queue"),
         ("POST", "/api/queue"),
         ("POST", "/api/books"),
@@ -294,6 +301,341 @@ def test_cross_site_fetch_metadata_rejected(client):
 @pytest.mark.parametrize("book_id", ["../_server", "ABCDEF012345", "0123456789a", "..", "%2e%2e"])
 def test_bad_book_ids_are_404(client, book_id):
     assert client.get(f"/api/books/{book_id}").status_code == 404
+
+
+# --- text and position ---------------------------------------------------------------
+
+PREFACED = "作者的话\n第一章 开端\n他走进房间。\n“谁？”她问。\n第二章 转折\n雨下了一夜。\n".encode("utf-8")
+
+
+def test_text_has_every_chapter_with_the_heading_first(client):
+    book_id = upload(client, PREFACED).json()["id"]
+    r = client.get(f"/api/books/{book_id}/text")
+    assert r.status_code == 200 and r.headers["cache-control"] == "no-store"
+    data = r.json()
+    assert len(data["version"]) == 16
+    assert data["chapters"] == [
+        {"index": 0, "heading": False, "paragraphs": ["作者的话"]},
+        {"index": 1, "heading": True, "paragraphs": ["第一章 开端", "他走进房间。", "“谁？”她问。"]},
+        {"index": 2, "heading": True, "paragraphs": ["第二章 转折", "雨下了一夜。"]},
+    ]
+    # Same chapters, same order as the book itself.
+    book = client.get(f"/api/books/{book_id}").json()
+    assert [c["index"] for c in book["chapters"]] == [c["index"] for c in data["chapters"]]
+
+
+def test_text_paragraph_numbers_match_the_run_keys(tmp_path):
+    # The player finds a run's paragraph by its key "p.s": p must index the same list.
+    from audiobook import attribution, render
+    from audiobook.library import Library
+
+    lib = Library(tmp_path / "books")
+    book_id = lib.create(PREFACED.decode("utf-8"), "t")
+    folder = lib.folder(book_id)
+    text = lib.text(book_id)["chapters"][1]["paragraphs"]
+    record = {"paragraphs": [
+        {"p": p, "hash": attribution.text_hash(para),
+         "segments": [{"start": 0, "end": len(para), "kind": "narration"}]}
+        for p, para in enumerate(text)]}
+    attribution.cast_dir(folder).mkdir(parents=True, exist_ok=True)
+    attribution.chapter_file(folder, 1).write_text(json.dumps(record), encoding="utf-8")
+    runs = render.plan(folder, 1, set())
+    assert [(u.key, u.text) for r in runs for u in r.units] == [
+        ("0.0", "第一章 开端"), ("1.0", "他走进房间。"), ("2.0", "谁？她问。")]
+
+
+def test_text_unchanged_when_the_phone_has_the_version(client, settings):
+    book_id = upload(client).json()["id"]
+    version = client.get(f"/api/books/{book_id}/text").json()["version"]
+    assert client.get(f"/api/books/{book_id}/text", params={"have": version}).json() == {
+        "version": version, "unchanged": True}
+    assert "chapters" in client.get(f"/api/books/{book_id}/text", params={"have": "0" * 16}).json()
+    # A new split of the same text is a new version.
+    path = settings.root / book_id / "chapters.json"
+    split = json.loads(path.read_text(encoding="utf-8"))
+    split["chapters"][0]["title"] = "序"
+    path.write_text(json.dumps(split), encoding="utf-8")
+    assert client.get(f"/api/books/{book_id}/text").json()["version"] != version
+
+
+def test_text_of_unknown_or_damaged_book_is_404(client, settings):
+    assert client.get("/api/books/0123456789ab/text").status_code == 404
+    book_id = upload(client).json()["id"]
+    path = settings.root / book_id / "chapters.json"
+    split = json.loads(path.read_text(encoding="utf-8"))
+    split["chapters"][0]["heading"] = 99  # points outside the text
+    for damaged in (json.dumps(split), "{"):
+        path.write_text(damaged, encoding="utf-8")
+        assert client.get(f"/api/books/{book_id}/text").status_code == 404
+
+
+def position(chapter=1, paragraph=3, updated=1_000, **more):
+    return {"chapter": chapter, "paragraph": paragraph, "updated": updated, **more}
+
+
+def test_position_last_write_wins(client, settings):
+    book_id = upload(client).json()["id"]
+    url = f"/api/books/{book_id}/position"
+    assert client.get(url).json() == {"position": None}
+    r = client.post(url, json=position(seconds=12.345), headers=CLIENT)
+    assert r.status_code == 200
+    stored = {"chapter": 1, "paragraph": 3, "offset": 0, "seconds": 12.35, "updated": 1_000}
+    assert r.json() == {"position": stored}
+    assert client.get(url).json() == {"position": stored}
+    # An older or equally old report loses: the answer is what the laptop keeps.
+    for updated in (999, 1_000):
+        r = client.post(url, json=position(chapter=0, paragraph=0, updated=updated), headers=CLIENT)
+        assert r.json() == {"position": stored}
+    newer = client.post(url, json=position(chapter=0, paragraph=1, offset=7, updated=2_000),
+                        headers=CLIENT).json()["position"]
+    assert newer == {"chapter": 0, "paragraph": 1, "offset": 7, "seconds": None, "updated": 2_000}
+    assert client.get(url).json() == {"position": newer}
+    assert (settings.root / book_id / "position.json").is_file()
+
+
+def test_position_from_a_clock_far_ahead_is_cut_back(tmp_path):
+    from audiobook.library import MAX_CLOCK_AHEAD_MS, Library
+
+    lib = Library(tmp_path / "books")
+    book_id = lib.create(TEXT.decode("utf-8"), "t")
+    ahead = lib.set_position(book_id, {**position(updated=10**15), "offset": 0, "seconds": None},
+                             now_ms=5_000)
+    assert ahead["updated"] == 5_000 + MAX_CLOCK_AHEAD_MS
+    later = lib.set_position(book_id, {**position(chapter=0, updated=ahead["updated"] + 1),
+                                       "offset": 0, "seconds": None}, now_ms=ahead["updated"])
+    assert later["chapter"] == 0
+
+
+def test_position_stored_in_the_laptops_future_yields(tmp_path):
+    # The laptop's clock was set back an hour: the stored time is beyond anything a
+    # client may claim now, and must not refuse every move for that hour.
+    from audiobook.library import Library
+
+    lib = Library(tmp_path / "books")
+    book_id = lib.create(TEXT.decode("utf-8"), "t")
+    hour = 3_600_000
+    more = {"offset": 0, "seconds": None}
+    lib.set_position(book_id, {**position(updated=10 * hour), **more}, now_ms=10 * hour)
+    moved = lib.set_position(book_id, {**position(chapter=0, updated=10 * hour + 5), **more},
+                             now_ms=9 * hour)
+    assert moved["chapter"] == 0 and moved["updated"] < 10 * hour
+    assert lib.position(book_id) == moved
+
+
+def test_position_that_cannot_be_read_is_an_error_not_an_empty_one(tmp_path, monkeypatch):
+    # "Cannot read" must not pass for "nothing stored": an older position would win.
+    from pathlib import Path
+
+    from audiobook import library
+    from audiobook.library import Library
+
+    lib = Library(tmp_path / "books")
+    book_id = lib.create(TEXT.decode("utf-8"), "t")
+    more = {"offset": 0, "seconds": None}
+    lib.set_position(book_id, {**position(updated=2_000), **more})
+    real, busy = Path.read_text, [2]
+
+    def read_text(self, *args, **kwargs):
+        if self.name == "position.json" and busy[0] > 0:
+            busy[0] -= 1
+            raise PermissionError("in use")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr(library.time, "sleep", lambda _s: None)
+    # Busy twice, then readable: the stored position still wins over the older one.
+    kept = lib.set_position(book_id, {**position(chapter=0, updated=1_000), **more})
+    assert kept["updated"] == 2_000
+    busy[0] = 10**6  # never readable
+    with pytest.raises(PermissionError):
+        lib.set_position(book_id, {**position(chapter=0, updated=1_000), **more})
+    busy[0] = 0
+    assert lib.position(book_id)["updated"] == 2_000
+
+
+@pytest.mark.parametrize("body", [
+    {},
+    position(chapter=-1),
+    position(chapter="1"),
+    position(paragraph=1.5),
+    position(updated=-1),
+    position(seconds=-1),
+    position(seconds=float("inf")),
+    position(seconds=float("nan")),
+    position(seconds=True),
+    position(seconds="3.5"),
+    position(updated=2**53),
+    position(updated=True),
+    position(offset=-1),
+    position(extra=1),
+])
+def test_position_rejects_bad_bodies(client, body):
+    book_id = upload(client).json()["id"]
+    r = client.post(f"/api/books/{book_id}/position", content=json.dumps(body),
+                    headers={**CLIENT, "Content-Type": "application/json"})
+    assert r.status_code == 422
+    assert client.get(f"/api/books/{book_id}/position").json() == {"position": None}
+
+
+def test_position_needs_a_chapter_of_the_book_and_the_client_header(client):
+    book_id = upload(client).json()["id"]
+    url = f"/api/books/{book_id}/position"
+    r = client.post(url, json=position(chapter=2), headers=CLIENT)
+    assert (r.status_code, r.json()) == (400, {"error": "bad_chapter"})
+    assert client.post(url, json=position()).status_code == 403
+    assert client.post("/api/books/0123456789ab/position", json=position(),
+                       headers=CLIENT).status_code == 404
+    assert client.get("/api/books/0123456789ab/position").status_code == 404
+
+
+def test_damaged_position_file_reads_as_none_and_is_replaced(client, settings):
+    book_id = upload(client).json()["id"]
+    path = settings.root / book_id / "position.json"
+    for damaged in ("{", "[]", json.dumps({"chapter": 0, "paragraph": "x", "offset": 0, "updated": 5}),
+                    json.dumps({"chapter": 0, "paragraph": 0, "offset": 0, "updated": 2**60})):
+        path.write_text(damaged, encoding="utf-8")
+        assert client.get(f"/api/books/{book_id}/position").json() == {"position": None}
+    path.write_bytes(b"\xff\xfe{not utf-8")
+    assert client.get(f"/api/books/{book_id}/position").json() == {"position": None}
+    r = client.post(f"/api/books/{book_id}/position", json=position(updated=1), headers=CLIENT)
+    assert r.json()["position"]["updated"] == 1
+
+
+# --- bookmarks ---------------------------------------------------------------------
+
+
+def mark(chapter=1, paragraph=3, updated=1_000, created=None, **more):
+    return {"chapter": chapter, "paragraph": paragraph, "updated": updated,
+            "created": updated if created is None else created, **more}
+
+
+def post_marks(client, book_id, *marks):
+    return client.post(f"/api/books/{book_id}/bookmarks", json={"bookmarks": list(marks)},
+                       headers=CLIENT)
+
+
+def test_bookmarks_are_one_per_paragraph_and_the_last_change_wins(client, settings):
+    book_id = upload(client).json()["id"]
+    url = f"/api/books/{book_id}/bookmarks"
+    assert client.get(url).json() == {"bookmarks": []}
+    r = post_marks(client, book_id, mark(1, 1), mark(0, 0, updated=900))
+    assert r.status_code == 200
+    both = [{"chapter": 0, "paragraph": 0, "created": 900, "updated": 900},
+            {"chapter": 1, "paragraph": 1, "created": 1_000, "updated": 1_000}]
+    assert r.json() == {"bookmarks": both}  # in reading order, whatever order they came in
+    assert client.get(url).json() == {"bookmarks": both}
+    # Removed on one device: gone, and an older or equally old "set" from another device,
+    # arriving later, does not bring it back. A later one does.
+    assert post_marks(client, book_id, mark(1, 1, updated=2_000, deleted=True)).json() == {
+        "bookmarks": both[:1]}
+    for updated in (1_500, 2_000):
+        assert post_marks(client, book_id, mark(1, 1, updated=updated)).json() == {"bookmarks": both[:1]}
+    again = post_marks(client, book_id, mark(1, 1, updated=3_000, created=2_500)).json()["bookmarks"]
+    assert again == [both[0], {"chapter": 1, "paragraph": 1, "created": 2_500, "updated": 3_000}]
+    # Nothing to take in: the answer is what is kept, and no file is rewritten.
+    stamp = (settings.root / book_id / "bookmarks.json").stat().st_mtime_ns
+    assert post_marks(client, book_id).json() == {"bookmarks": again}
+    assert post_marks(client, book_id, mark(0, 0, updated=1, deleted=True)).json() == {"bookmarks": again}
+    assert (settings.root / book_id / "bookmarks.json").stat().st_mtime_ns == stamp
+
+
+def test_bookmark_times_from_a_clock_far_ahead_are_cut_back(tmp_path):
+    library = Library(tmp_path)
+    book_id = library.create("第一章 开端\n他走进房间。\n", "t")
+    ahead = 1_000_000 + 24 * 3600 * 1000
+    kept = library.merge_bookmarks(book_id, [mark(0, 1, updated=ahead, deleted=False)], now_ms=1_000_000)
+    latest = 1_000_000 + 5 * 60 * 1000
+    assert kept == [{"chapter": 0, "paragraph": 1, "created": latest, "updated": latest}]
+    # So a removal made a little later on a right clock still wins.
+    assert library.merge_bookmarks(book_id, [mark(0, 1, updated=latest + 1, deleted=True)],
+                                   now_ms=1_000_000 + 60_000) == []
+    assert library.bookmarks(book_id) == []
+
+
+def test_bookmarks_only_in_chapters_of_the_book_but_any_can_be_removed(client, settings):
+    book_id = upload(client).json()["id"]
+    r = post_marks(client, book_id, mark(2, 0), mark(1, 0))
+    assert r.json() == {"bookmarks": [{"chapter": 1, "paragraph": 0, "created": 1_000, "updated": 1_000}]}
+    assert post_marks(client, book_id, mark(2, 0, updated=5_000, deleted=True)).status_code == 200
+    url = f"/api/books/{book_id}/bookmarks"
+    assert client.post(url, json={"bookmarks": [mark()]}).status_code == 403  # no client header
+    assert client.get("/api/books/0123456789ab/bookmarks").status_code == 404
+    assert post_marks(client, "0123456789ab", mark()).status_code == 404
+
+
+@pytest.mark.parametrize("body", [
+    {},
+    {"bookmarks": {}},
+    {"bookmarks": [mark(updated=True)]},
+    {"bookmarks": [mark(paragraph=-1)]},
+    {"bookmarks": [mark(deleted="yes")]},
+    {"bookmarks": [mark(extra=1)]},
+    {"bookmarks": [{"chapter": 0, "paragraph": 0, "updated": 1}]},
+    {"bookmarks": [mark(0, n) for n in range(101)]},
+    {"bookmarks": [], "extra": 1},
+])
+def test_bookmarks_reject_bad_bodies(client, body):
+    book_id = upload(client).json()["id"]
+    r = client.post(f"/api/books/{book_id}/bookmarks", content=json.dumps(body),
+                    headers={**CLIENT, "Content-Type": "application/json"})
+    assert r.status_code == 422
+    assert client.get(f"/api/books/{book_id}/bookmarks").json() == {"bookmarks": []}
+
+
+def test_a_full_batch_of_bookmarks_fits_in_one_request(client):
+    book_id = upload(client).json()["id"]
+    r = post_marks(client, book_id, *[mark(1, n, updated=1_797_000_000_000 + n) for n in range(100)])
+    assert r.status_code == 200 and len(r.json()["bookmarks"]) == 100
+
+
+def test_damaged_bookmarks_are_left_out_and_the_file_is_replaced(client, settings):
+    book_id = upload(client).json()["id"]
+    path = settings.root / book_id / "bookmarks.json"
+    good = {"chapter": 0, "paragraph": 1, "created": 5, "updated": 5, "deleted": False}
+    for damaged in ("{", "[]", json.dumps({"bookmarks": "x"})):
+        path.write_text(damaged, encoding="utf-8")
+        assert client.get(f"/api/books/{book_id}/bookmarks").json() == {"bookmarks": []}
+    path.write_text(json.dumps({"bookmarks": [good, {**good, "paragraph": "x"}, {**good, "deleted": 1}, 7]}),
+                    encoding="utf-8")
+    assert client.get(f"/api/books/{book_id}/bookmarks").json() == {
+        "bookmarks": [{"chapter": 0, "paragraph": 1, "created": 5, "updated": 5}]}
+    post_marks(client, book_id, mark(1, 0))
+    assert [b["chapter"] for b in json.loads(path.read_text(encoding="utf-8"))["bookmarks"]] == [0, 1]
+
+
+def test_bookmarks_that_cannot_be_read_are_an_error_not_an_empty_list(tmp_path, monkeypatch):
+    library = Library(tmp_path)
+    book_id = library.create("第一章 开端\n他走进房间。\n", "t")
+    library.merge_bookmarks(book_id, [mark(0, 1, deleted=False)])
+    real = Path.read_text
+
+    def locked(self, *args, **kwargs):
+        if self.name == "bookmarks.json":
+            raise PermissionError("in use")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", locked)
+    monkeypatch.setattr("audiobook.library.time.sleep", lambda s: None)
+    with pytest.raises(PermissionError):
+        library.bookmarks(book_id)
+    with pytest.raises(PermissionError):  # and nothing is written over the unread file
+        library.merge_bookmarks(book_id, [mark(0, 0, updated=9_000, deleted=False)])
+    monkeypatch.undo()
+    assert [b["paragraph"] for b in library.bookmarks(book_id)] == [1]
+
+
+def test_bookmarks_have_a_limit_and_old_removals_make_room(tmp_path, monkeypatch):
+    monkeypatch.setattr("audiobook.library.MAX_BOOKMARKS", 3)
+    library = Library(tmp_path)
+    book_id = library.create("第一章 开端\n他走进房间。\n", "t")
+    library.merge_bookmarks(book_id, [mark(0, n, updated=10 + n, deleted=n < 3) for n in range(5)])
+    stored = json.loads((tmp_path / book_id / "bookmarks.json").read_text(encoding="utf-8"))["bookmarks"]
+    # Two set, three removed: only the newest removal still has room.
+    assert [(b["paragraph"], b["deleted"]) for b in stored] == [(2, True), (3, False), (4, False)]
+    library.merge_bookmarks(book_id, [mark(0, 5, updated=50, deleted=False)])
+    with pytest.raises(TooManyBookmarks):
+        library.merge_bookmarks(book_id, [mark(0, 6, updated=60, deleted=False)])
+    assert [b["paragraph"] for b in library.bookmarks(book_id)] == [3, 4, 5]  # nothing was stored
 
 
 # --- queue -------------------------------------------------------------------------

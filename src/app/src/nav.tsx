@@ -1,7 +1,7 @@
 // Navigation: three tabs (Books, Playing, Settings), and a stack inside Books
-// (library -> book -> cast / voices). The Android back button pops the stack, then
-// returns to Books, then leaves the app.
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+// (library -> book -> cast / voices / reader). The Android back button pops the stack,
+// then returns to Books, then leaves the app.
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { BackHandler } from "react-native";
 
@@ -10,7 +10,7 @@ import { hasKey, translate } from "./i18n";
 import type { Lang } from "./strings";
 
 export type Tab = "books" | "playing" | "settings";
-export type Route = { name: "library" } | { name: "book" | "cast" | "voices"; id: string };
+export type Route = { name: "library" } | { name: "book" | "cast" | "voices" | "reader"; id: string };
 
 type Nav = {
   tab: Tab;
@@ -18,6 +18,8 @@ type Nav = {
   route: Route;
   push: (route: Route) => void;
   pop: () => void;
+  /** Opens a book's reader from any tab, on top of that book's page: "back" leads there. */
+  openReader: (id: string) => void;
   /** The pairing was refused (401): back to the pairing screen. */
   unpaired: () => void;
 };
@@ -32,23 +34,38 @@ export function NavProvider({ children, onUnpaired }: { children: ReactNode; onU
     setStack((s) => [...s, route]);
   }, []);
   const pop = useCallback(() => setStack((s) => (s.length > 1 ? s.slice(0, -1) : s)), []);
+  const openReader = useCallback((id: string) => {
+    setTab("books");
+    setStack((s) => {
+      const top = s[s.length - 1];
+      if (top.name === "reader" && top.id === id) return s;
+      // Above the book's page if the stack has it, else the stack becomes library -> book.
+      const at = s.findIndex((r) => r.name === "book" && r.id === id);
+      const below: Route[] = at >= 0 ? s.slice(0, at + 1) : [s[0], { name: "book", id }];
+      return [...below, { name: "reader", id }];
+    });
+  }, []);
+  const shown = useRef({ tab, stack });
+  shown.current = { tab, stack };
   useEffect(() => {
+    // Added once and never again: listeners are asked last-added first, so one that a
+    // screen adds later (the reader closes its menu or a sheet) is asked before this one.
     const sub = BackHandler.addEventListener("hardwareBackPress", () => {
-      if (tab !== "books") {
+      if (shown.current.tab !== "books") {
         setTab("books");
         return true;
       }
-      if (stack.length > 1) {
+      if (shown.current.stack.length > 1) {
         pop();
         return true;
       }
       return false;
     });
     return () => sub.remove();
-  }, [tab, stack, pop]);
+  }, [pop]);
   const value = useMemo<Nav>(
-    () => ({ tab, setTab, route: stack[stack.length - 1], push, pop, unpaired: onUnpaired }),
-    [tab, stack, push, pop, onUnpaired],
+    () => ({ tab, setTab, route: stack[stack.length - 1], push, pop, openReader, unpaired: onUnpaired }),
+    [tab, stack, push, pop, openReader, onUnpaired],
   );
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

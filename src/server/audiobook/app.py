@@ -22,7 +22,7 @@ from urllib.parse import unquote
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
@@ -32,8 +32,8 @@ from .gpuworker import KIND as VOICES, RENDER, GpuWorker
 from .auth import COOKIE_MAX_AGE, COOKIE_NAME, MIN_TOKEN_CHARS, token_matches
 from .guard import PairLimiter, RequestGuard
 from .jobqueue import JobQueue
-from .library import BookNotFound, Library
-from .textio import TextError, clean_title, decode_upload
+from .library import MAX_UPDATED_MS, BookNotFound, Library, TooManyBookmarks, _dump
+from .textio import MAX_PARAGRAPHS, TextError, clean_title, decode_upload
 from .worker import KIND as ATTRIBUTE, AttributionWorker, default_client
 
 MiB = 1024 * 1024
@@ -82,6 +82,15 @@ class AttributionIn(BaseModel):
     action: Literal["start", "stop"]
 
 
+class AttributionControl(BaseModel):
+    # A misspelt field must not quietly mean "all chapters at peak prices".
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["start", "stop"]
+    # On start: the chapters to attribute (None: all) and whether to wait for off-peak.
+    chapters: list[StrictInt] | None = Field(default=None, min_length=1, max_length=100_000)
+    offpeak: StrictBool = False
+
+
 class DescribeIn(BaseModel):
     character: str = Field(min_length=1, max_length=300)
     description: str = Field(min_length=1, max_length=2000)
@@ -94,6 +103,37 @@ class RenderIn(BaseModel):
 class FlagIn(BaseModel):
     unit: str = Field(min_length=3, max_length=12, pattern=r"^\d{1,6}\.\d{1,4}$")
     speaker: str | None = Field(default=None, min_length=1, max_length=300)
+
+
+class PositionIn(BaseModel):
+    """Where the user is: a paragraph of a chapter (numbered as in the cast files), a
+    character offset in it, and for listening the time in the chapter's audio."""
+    model_config = ConfigDict(extra="forbid")
+    chapter: StrictInt = Field(ge=0, le=999_999)
+    paragraph: StrictInt = Field(ge=0, le=MAX_PARAGRAPHS)
+    offset: StrictInt = Field(default=0, ge=0, le=1_000_000)
+    seconds: StrictFloat | StrictInt | None = Field(default=None, ge=0, le=1_000_000,
+                                                    allow_inf_nan=False)
+    updated: StrictInt = Field(ge=0, le=MAX_UPDATED_MS)  # the client's clock, ms since 1970
+
+
+MAX_BOOKMARK_CHANGES = 100  # per request: a small body (see guard.MAX_SMALL_BODY)
+
+
+class BookmarkIn(BaseModel):
+    """A bookmark, named by the paragraph it marks (numbered as in the book's text);
+    `deleted` takes it away."""
+    model_config = ConfigDict(extra="forbid")
+    chapter: StrictInt = Field(ge=0, le=999_999)
+    paragraph: StrictInt = Field(ge=0, le=MAX_PARAGRAPHS)
+    created: StrictInt = Field(ge=0, le=MAX_UPDATED_MS)
+    updated: StrictInt = Field(ge=0, le=MAX_UPDATED_MS)  # the client's clock, ms since 1970
+    deleted: StrictBool = False
+
+
+class BookmarksIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    bookmarks: list[BookmarkIn] = Field(max_length=MAX_BOOKMARK_CHANGES)
 
 
 class PickIn(BaseModel):
@@ -209,13 +249,12 @@ def create_app(settings: Settings, token: str):
         except BookNotFound:
             raise HTTPException(status_code=404, detail="no such book") from None
 
-    def attribution_state(book_id: str, folder: Path, chars: int) -> dict:
+    def attribution_state(book_id: str, folder: Path, chapters: list[dict]) -> dict:
         job = queue.latest(ATTRIBUTE, book_id)
-        return {
-            "state": job["state"] if job else "none",
-            "error": job["error"] if job else None,
-            **attribution.summary(folder, chars),
-        }
+        state = job["state"] if job else "none"
+        info = attribution.summary(folder, chapters)
+        info["waiting_offpeak"] = info["waiting_offpeak"] and state == "running"
+        return {"state": state, "error": job["error"] if job else None, **info}
 
     def book_info(book_id: str) -> dict:
         try:
@@ -230,7 +269,7 @@ def create_app(settings: Settings, token: str):
         done = attribution.done_chapters(folder)
         for chapter in book["chapters"]:
             chapter["attributed"] = chapter["index"] in done
-        book["attribution"] = attribution_state(book_id, folder, book["chars"])
+        book["attribution"] = attribution_state(book_id, folder, book["chapters"])
         audio = render.chapter_audio_info(folder)
         for chapter in book["chapters"]:
             info = audio.get(chapter["index"])
@@ -238,6 +277,55 @@ def create_app(settings: Settings, token: str):
             chapter["audio_stale"] = bool(info and info["stale"])
         book["render"] = render_state(book_id, folder, book["chapters"])
         return book
+
+    # --- text and position (kept on the phone for use without the laptop) -------------
+
+    @api.get("/books/{book_id}/text")
+    def book_text(book_id: str, have: str | None = None) -> Response:
+        try:
+            data = library.text(book_id, have)
+        except BookNotFound:
+            raise HTTPException(status_code=404, detail="no such book") from None
+        # Dumped here: a whole book is too much for the default encoder to walk.
+        return Response(_dump(data), media_type="application/json")
+
+    @api.get("/books/{book_id}/position")
+    def get_position(book_id: str) -> dict:
+        try:
+            return {"position": library.position(book_id)}
+        except BookNotFound:
+            raise HTTPException(status_code=404, detail="no such book") from None
+
+    @api.post("/books/{book_id}/position", dependencies=[Depends(require_same_origin)])
+    def set_position(book_id: str, body: PositionIn):
+        if body.chapter not in chapter_indexes(book_id):
+            return _error(400, "bad_chapter")
+        position = body.model_dump()
+        if position["seconds"] is not None:
+            position["seconds"] = round(position["seconds"], 2)
+        try:
+            return {"position": library.set_position(book_id, position)}
+        except BookNotFound:
+            raise HTTPException(status_code=404, detail="no such book") from None
+
+    @api.get("/books/{book_id}/bookmarks")
+    def get_bookmarks(book_id: str) -> dict:
+        try:
+            return {"bookmarks": library.bookmarks(book_id)}
+        except BookNotFound:
+            raise HTTPException(status_code=404, detail="no such book") from None
+
+    @api.post("/books/{book_id}/bookmarks", dependencies=[Depends(require_same_origin)])
+    def merge_bookmarks(book_id: str, body: BookmarksIn):
+        # A bookmark is set only in a chapter of the book; removing is always possible.
+        known = set(chapter_indexes(book_id))
+        changes = [b.model_dump() for b in body.bookmarks if b.deleted or b.chapter in known]
+        try:
+            return {"bookmarks": library.merge_bookmarks(book_id, changes)}
+        except TooManyBookmarks:
+            return _error(400, "too_many_bookmarks")
+        except BookNotFound:
+            raise HTTPException(status_code=404, detail="no such book") from None
 
     # --- chapter audio ----------------------------------------------------------------
 
@@ -252,7 +340,8 @@ def create_app(settings: Settings, token: str):
         if running and progress.get("job") == running["id"]:
             job.update(done=progress["done"], total=progress["total"])
         return {"job": job, "approved": bool(render.read_book_state(folder).get("approved")),
-                "first": render.first_chapter(chapters) if chapters else None}
+                "first": render.first_chapter(chapters, attribution.done_chapters(folder))
+                if chapters else None}
 
     def chapter_indexes(book_id: str) -> list[int]:
         return [c["index"] for c in book_info(book_id)["chapters"]]
@@ -266,8 +355,8 @@ def create_app(settings: Settings, token: str):
             return render_state(book_id, folder, chapters)
         if not chapters:
             return _error(409, "no_cast")
-        first = render.first_chapter(chapters)
         done = attribution.done_chapters(folder)
+        first = render.first_chapter(chapters, done)
         if first not in done:
             return _error(409, "no_cast")
         with voices.STATE_LOCK:
@@ -315,6 +404,10 @@ def create_app(settings: Settings, token: str):
         if (data is None or not data["runs"]
                 or not render.chapter_mp3(folder, index, data["signature"]).is_file()):
             raise HTTPException(status_code=404, detail="not rendered")
+        # The chapter's text and where each unit lies in it, so the player can show the
+        # whole chapter and mark what is being read. Not stored in the index: chapters
+        # rendered before this existed get it too.
+        render.add_text(folder, index, data)
         cast = attribution.cast(folder)
         data["names"] = {c["id"]: c["name"] for c in cast["characters"]}
         data["speakers"] = [c["id"] for c in cast["characters"]]
@@ -341,14 +434,18 @@ def create_app(settings: Settings, token: str):
         return {"queued": True}
 
     @api.post("/books/{book_id}/attribution", dependencies=[Depends(require_same_origin)])
-    def control_attribution(book_id: str, body: AttributionIn) -> dict:
+    def control_attribution(book_id: str, body: AttributionControl) -> dict:
         folder = book_folder(book_id)
+        chapters = book_info(book_id)["chapters"]
         if body.action == "start":
+            if body.chapters is not None and not set(body.chapters) <= {c["index"] for c in chapters}:
+                raise HTTPException(status_code=400, detail="bad_chapters")
+            attribution.write_options(folder, body.chapters, body.offpeak)
             queue.enqueue(ATTRIBUTE, book_id)
             worker.wake()
         else:
             queue.cancel(ATTRIBUTE, book_id)
-        return attribution_state(book_id, folder, book_info(book_id)["chars"])
+        return attribution_state(book_id, folder, chapters)
 
     # --- voices ---------------------------------------------------------------------
 

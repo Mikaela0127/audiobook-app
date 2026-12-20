@@ -49,6 +49,12 @@ export function neighbours<C extends Pick<Chapter, "index" | "audio_seconds">>(
   };
 }
 
+/** The chapter right before (-1) or after (1) `index` in the book, with or without audio. */
+export function beside<C extends Pick<Chapter, "index">>(chapters: C[], index: number, step: 1 | -1): C | null {
+  const pos = chapters.findIndex((c) => c.index === index);
+  return pos < 0 ? null : (chapters[pos + step] ?? null);
+}
+
 export function bytes(n: number, lang: string): string {
   const units = ["B", "KB", "MB", "GB"];
   let v = n;
