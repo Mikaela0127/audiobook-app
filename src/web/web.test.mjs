@@ -449,3 +449,22 @@ test("emptying in batches: a busy book (409) does not stop the later requests; o
   );
   assert.deepEqual(tried, [["a", "b"]]);
 });
+
+test("jumpTarget: the Nth chapter's row, not counting the text before the first heading", () => {
+  const thirty = Array(30).fill("chapter");
+  assert.equal(L.jumpTarget("1", thirty), 0);
+  assert.equal(L.jumpTarget(" 30 ", thirty), 29);
+  assert.equal(L.jumpTarget("０１２", thirty), 11); // full-width digits
+  assert.equal(L.jumpTarget("007", thirty), 6);
+  for (const bad of ["", " ", "0", "31", "-1", "1.5", "1e1", "abc", "第3章", "3 4", "1234567"]) {
+    assert.equal(L.jumpTarget(bad, thirty), null, bad);
+  }
+  const front = ["preamble", ...thirty];
+  assert.equal(L.jumpCount(front), 30);
+  assert.equal(L.jumpTarget("1", front), 1); // chapter 1 is the second row
+  assert.equal(L.jumpTarget("30", front), 30);
+  assert.equal(L.jumpTarget("31", front), null);
+  assert.equal(L.jumpTarget("1", ["whole"]), 0); // a book without headings is one chapter
+  assert.equal(L.jumpTarget("1", []), null);
+  assert.equal(L.jumpTarget("1", ["preamble"]), null);
+});

@@ -138,6 +138,10 @@
     </div>
     <p id="book-split" class="muted" hidden data-i18n="noHeadings"></p>
     <ol id="chapters" class="list chapters"></ol>
+    <div class="shortcuts">
+      <button type="button" id="prod-jump" class="plain" data-i18n="jumpChapter" hidden></button>
+      <button type="button" id="prod-top" class="plain" data-i18n="toTopArrow" hidden></button>
+    </div>
   </section>
 
   <section id="view-cast" class="view" hidden>
@@ -463,6 +467,18 @@
     <label class="field"><span data-i18n="shelfAuthorField"></span><input id="names-author" maxlength="100" autocomplete="off"></label>
     <button type="submit" data-i18n="shelfSave"></button>
     <p id="names-msg" class="msg" role="status"></p>
+  </form>
+</dialog>
+
+<dialog id="jump-box" class="sheet">
+  <form id="jump-form" method="dialog">
+    <div class="card-head">
+      <strong data-i18n="jumpTitle"></strong>
+      <button type="button" class="plain" data-close data-i18n="cancel"></button>
+    </div>
+    <label class="field"><input id="jump-input" inputmode="numeric" maxlength="6" autocomplete="off" enterkeyhint="go"></label>
+    <button type="submit" data-i18n="jumpGo"></button>
+    <p id="jump-msg" class="msg" role="status"></p>
   </form>
 </dialog>
 

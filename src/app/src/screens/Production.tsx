@@ -3,8 +3,9 @@
 // Without the laptop it shows the last state kept on the phone and starts nothing.
 // A chapter tapped opens the book's reader listening from it; the trial chapter has a
 // small preview player of its own (preview.ts) that moves neither of the book's places.
-import { useEffect, useState } from "react";
-import { RefreshControl, ScrollView, StyleSheet, TextInput, View } from "react-native";
+// A long chapter list has two floating shortcuts: go to chapter N, and back to the top.
+import { useEffect, useRef, useState } from "react";
+import { Modal, Pressable, RefreshControl, ScrollView, type ScrollViewInstance, StyleSheet, Text, TextInput, View } from "react-native";
 
 import { api } from "../api";
 import { localFullBook, localIndexes, onLocalChange, saveBook } from "../downloads";
@@ -13,7 +14,7 @@ import { hasKey, useI18n } from "../i18n";
 import { errorText, isNetwork, isUnauthorised, useNav } from "../nav";
 import { listen } from "../player";
 import { chapterKey, seekPreview, stopPreview, toggleChapterPreview, usePreview } from "../preview";
-import { bookStage } from "../studio";
+import { bookStage, jumpCount, jumpTarget } from "../studio";
 import { base, color, font, radius, space } from "../theme";
 import type { Book, Chapter, Queue } from "../types";
 import { Body, Button, Card, CardHead, Link, Loading, Muted, Progress, Row, Segmented, Title, Warn } from "../ui";
@@ -31,6 +32,10 @@ const NO_QUEUE: Queue = { paused: false, jobs: { queued: 0, running: 0 } };
 type ChapterPick = { id: string; scope: "all" | "pick"; chosen: Set<number>; offpeak: boolean; cached?: boolean };
 
 const active = (state: string) => state === "queued" || state === "running";
+// The shortcuts: "go to chapter" from this many chapters, "top" once scrolled this far.
+const JUMP_FROM = 8;
+const TOP_AFTER = 600;
+const FLASH_MS = 1600;
 
 export function ProductionScreen({ id }: { id: string }) {
   const { t, fmt, lang } = useI18n();
@@ -73,6 +78,18 @@ export function ProductionScreen({ id }: { id: string }) {
     refresh();
     return onLocalChange(refresh);
   }, [id]);
+  // Where the chapter list and each row (by position) sit in the scrolled content.
+  const scroller = useRef<ScrollViewInstance | null>(null);
+  const listY = useRef(0);
+  const rowY = useRef(new Map<number, number>());
+  const [far, setFar] = useState(false);
+  const [jumping, setJumping] = useState(false);
+  const [flash, setFlash] = useState<number | null>(null); // the row just jumped to
+  useEffect(() => {
+    if (flash === null) return;
+    const timer = setTimeout(() => setFlash(null), FLASH_MS);
+    return () => clearTimeout(timer);
+  }, [flash]);
 
   if (remote.loading && !remote.data) return <Loading />;
   if (!remote.data) return <ErrorBox error={remote.error} reload={remote.reload} />;
@@ -93,11 +110,21 @@ export function ProductionScreen({ id }: { id: string }) {
     }
   }
   const canPlay = (c: Chapter) => (live ? playable(c) : have.has(c.index));
+  function goTo(pos: number) {
+    const y = rowY.current.get(pos);
+    if (y === undefined) return;
+    scroller.current?.scrollTo({ y: Math.max(0, listY.current + y - 8), animated: true });
+    setFlash(pos);
+  }
 
   return (
+    <View style={styles.flex}>
     <ScrollView
+      ref={scroller}
       contentContainerStyle={styles.page}
       refreshControl={<RefreshControl refreshing={false} onRefresh={remote.reload} />}
+      scrollEventThrottle={100}
+      onScroll={(e) => setFar(e.nativeEvent.contentOffset.y > TOP_AFTER)}
     >
       <Link label={t("back")} onPress={nav.pop} />
       <Title meta={`${stageText(bookStage(book))} · ${t("chapterCount", { n: fmt(book.chapter_count) })}`}>
@@ -126,7 +153,7 @@ export function ProductionScreen({ id }: { id: string }) {
       {book.split === "none" ? <Muted>{t("noHeadings")}</Muted> : null}
       {playError ? <Warn>{playError}</Warn> : null}
       {nextError ? <Warn>{nextError}</Warn> : null}
-      <View style={styles.list}>
+      <View style={styles.list} onLayout={(e) => (listY.current = e.nativeEvent.layout.y)}>
         {book.chapters.map((c, pos) => {
           const picking = live && pick?.scope === "pick" && !active(book.attribution.state);
           const toggle = () =>
@@ -138,8 +165,10 @@ export function ProductionScreen({ id }: { id: string }) {
               return { ...p, chosen };
             });
           return (
-          <Row key={c.index} onPress={picking ? toggle : canPlay(c) ? () => play(book, c) : undefined}
-               style={[styles.chapter, pick?.scope === "pick" && pick.chosen.has(c.index) && styles.chosen]}>
+          <View key={c.index} onLayout={(e) => rowY.current.set(pos, e.nativeEvent.layout.y)}>
+          <Row onPress={picking ? toggle : canPlay(c) ? () => play(book, c) : undefined}
+               style={[styles.chapter, flash === pos && styles.flash,
+                       pick?.scope === "pick" && pick.chosen.has(c.index) && styles.chosen]}>
             {pick?.scope === "pick" ? (
               <Muted style={[styles.num, pick.chosen.has(c.index) && styles.chosenNum]}>{String(pos + 1)}</Muted>
             ) : null}
@@ -155,10 +184,84 @@ export function ProductionScreen({ id }: { id: string }) {
               <RenderNextCell book={book} chapter={c} reload={remote.reload} onError={setNextError} />
             ) : null}
           </Row>
+          </View>
           );
         })}
       </View>
     </ScrollView>
+    <View style={styles.shortcuts} pointerEvents="box-none">
+      {jumpCount(book.chapters.map((c) => c.kind)) >= JUMP_FROM ? (
+        <Shortcut label={t("jumpChapter")} onPress={() => setJumping(true)} />
+      ) : null}
+      {far ? (
+        <Shortcut label={`↑ ${t("toTop")}`} onPress={() => scroller.current?.scrollTo({ y: 0, animated: true })} />
+      ) : null}
+    </View>
+    {jumping ? (
+      <JumpDialog
+        kinds={book.chapters.map((c) => c.kind)}
+        onClose={() => setJumping(false)}
+        onGo={(pos) => {
+          setJumping(false);
+          goTo(pos);
+        }}
+      />
+    ) : null}
+    </View>
+  );
+}
+
+/** A small floating button over the chapter list. */
+function Shortcut({ label, onPress }: { label: string; onPress: () => void }) {
+  return (
+    <Pressable accessibilityRole="button" onPress={onPress}
+               style={({ pressed }) => [styles.shortcut, pressed && styles.shortcutPressed]}>
+      <Text style={[base.body, styles.shortcutText]}>{label}</Text>
+    </Pressable>
+  );
+}
+
+/** Asks for a chapter number (see jumpTarget) and hands back its row's 0-based position. */
+function JumpDialog({ kinds, onGo, onClose }: { kinds: string[]; onGo: (pos: number) => void; onClose: () => void }) {
+  const { t, fmt } = useI18n();
+  const count = jumpCount(kinds);
+  const [text, setText] = useState("");
+  const [bad, setBad] = useState(false);
+  const go = () => {
+    const pos = jumpTarget(text, kinds);
+    if (pos === null) setBad(true);
+    else onGo(pos);
+  };
+  return (
+    <Modal transparent animationType="fade" visible onRequestClose={onClose}>
+      <Pressable style={styles.dialogBack} onPress={onClose} accessibilityLabel={t("cancel")} />
+      <View style={styles.dialogWrap} pointerEvents="box-none">
+        <View style={styles.dialog}>
+          <Text style={base.h3} accessibilityRole="header">{t("jumpTitle")}</Text>
+          <TextInput
+            value={text}
+            onChangeText={(v) => {
+              setText(v);
+              setBad(false);
+            }}
+            onSubmitEditing={go}
+            autoFocus
+            keyboardType="number-pad"
+            returnKeyType="go"
+            maxLength={6}
+            placeholder={t("jumpHint", { n: fmt(count) })}
+            placeholderTextColor={color.muted}
+            accessibilityLabel={t("jumpHint", { n: fmt(count) })}
+            style={styles.rangeInput}
+          />
+          {bad ? <Warn>{t("jumpBad", { n: fmt(count) })}</Warn> : null}
+          <View style={styles.dialogButtons}>
+            <Button label={t("cancel")} onPress={onClose} />
+            <Button label={t("jumpGo")} kind="primary" onPress={go} />
+          </View>
+        </View>
+      </View>
+    </Modal>
   );
 }
 
@@ -438,4 +541,25 @@ const styles = StyleSheet.create({
   },
   flex: { flex: 1 },
   listen: { color: color.lavenderInk },
+  flash: { backgroundColor: color.lavender },
+  shortcuts: { position: "absolute", right: space.page, bottom: 16, alignItems: "flex-end", gap: 10 },
+  shortcut: {
+    paddingVertical: 9,
+    paddingHorizontal: 16,
+    borderRadius: 999,
+    backgroundColor: color.surface,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: color.border,
+    elevation: 3,
+    shadowColor: color.shadow,
+    shadowOpacity: 1,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 2 },
+  },
+  shortcutPressed: { backgroundColor: color.control },
+  shortcutText: { color: color.lavenderInk },
+  dialogBack: { ...StyleSheet.absoluteFill, backgroundColor: "rgba(36, 34, 41, 0.28)" },
+  dialogWrap: { flex: 1, justifyContent: "center", padding: space.page },
+  dialog: { gap: 12, padding: 20, borderRadius: radius.inner * 2, backgroundColor: color.surface },
+  dialogButtons: { flexDirection: "row", justifyContent: "flex-end", gap: 10 },
 });

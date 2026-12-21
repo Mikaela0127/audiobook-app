@@ -48,7 +48,7 @@ import {
   validPrefs,
   type ShelfEntry,
 } from "./shelf.ts";
-import { bookStage, productionOf, studioBusy, studioGroup, studioStage } from "./studio.ts";
+import { bookStage, jumpCount, jumpTarget, productionOf, studioBusy, studioGroup, studioStage } from "./studio.ts";
 import type { Book, Production } from "./types.ts";
 import {
   asPosition,
@@ -1571,4 +1571,23 @@ test("shelf prefs and opened times from storage, and cover colours", () => {
   assert.equal(coverColour("同一本书"), coverColour("同一本书"));
   assert.ok(COVER_COLOURS.includes(coverColour("")));
   assert.ok(new Set(["一", "二", "三", "四", "五", "六", "七", "八"].map(coverColour)).size > 2);
+});
+
+test("jumpTarget: the Nth chapter's row, not counting the text before the first heading", () => {
+  const thirty = Array(30).fill("chapter");
+  assert.equal(jumpTarget("1", thirty), 0);
+  assert.equal(jumpTarget(" 30 ", thirty), 29);
+  assert.equal(jumpTarget("０１２", thirty), 11); // full-width digits
+  assert.equal(jumpTarget("007", thirty), 6);
+  for (const bad of ["", " ", "0", "31", "-1", "1.5", "1e1", "abc", "第3章", "3 4", "1234567"]) {
+    assert.equal(jumpTarget(bad, thirty), null, bad);
+  }
+  const front = ["preamble", ...thirty];
+  assert.equal(jumpCount(front), 30);
+  assert.equal(jumpTarget("1", front), 1); // chapter 1 is the second row
+  assert.equal(jumpTarget("30", front), 30);
+  assert.equal(jumpTarget("31", front), null);
+  assert.equal(jumpTarget("1", ["whole"]), 0); // a book without headings is one chapter
+  assert.equal(jumpTarget("1", []), null);
+  assert.equal(jumpTarget("1", ["preamble"]), null);
 });

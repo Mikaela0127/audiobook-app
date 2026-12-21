@@ -83,6 +83,13 @@ button:disabled { opacity: .5; }
 .chapters .done::before { content: "✓ "; color: var(--accent); }
 .chapters li span.pick { display: flex; gap: .6rem; align-items: baseline; min-width: 0; }
 .chapters li.pickable { cursor: pointer; user-select: none; }
+/* The row just jumped to, tinted for a moment; rows stop clear of the sticky top bar. */
+.chapters li { scroll-margin-top: 4.5rem; transition: background-color .4s; }
+.chapters li.flash { background: color-mix(in srgb, var(--accent) 16%, var(--card)); }
+/* Floating shortcuts over a long chapter list, above the tab bar and the mini player. */
+.shortcuts { position: fixed; right: max(1rem, calc(50% - 19rem)); bottom: calc(var(--tabs-h) + 1rem + env(safe-area-inset-bottom)); z-index: 2; display: flex; flex-direction: column; align-items: flex-end; gap: .6rem; pointer-events: none; }
+body.has-mini .shortcuts { bottom: calc(var(--tabs-h) + var(--mini-h) + 1rem + env(safe-area-inset-bottom)); }
+.shortcuts button { pointer-events: auto; padding: .5rem 1rem; border-radius: 999px; border: 1px solid var(--line); background: var(--card); color: var(--accent); box-shadow: 0 2px 8px rgba(0, 0, 0, .12); }
 .chapters li.chosen { background: color-mix(in srgb, var(--accent) 16%, var(--card));
   box-shadow: inset 4px 0 0 var(--accent); }
 .chapters li.chosen .num { color: var(--accent); font-weight: 600; }

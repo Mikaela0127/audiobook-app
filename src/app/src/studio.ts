@@ -62,3 +62,24 @@ export function studioGroup(stage: StudioStage): StudioGroup {
 /** Whether the laptop is working on the book: worth asking again soon. */
 export const studioBusy = (stage: StudioStage) =>
   stage.key === "analysing" || stage.key === "queued" || stage.key === "rendering";
+
+/** How many chapters "go to chapter" numbers: all but the text before the first heading. */
+export const jumpCount = (kinds: readonly string[]) => kinds.filter((k) => k !== "preamble").length;
+
+/**
+ * The row a "go to chapter" entry points at, given the chapters' kinds in order: the
+ * 0-based position of the Nth chapter, not counting the text before the first heading
+ * (so "10" finds the tenth chapter even with that text listed first), or null for
+ * anything but a whole number from 1 to jumpCount. Full-width digits (from a Chinese
+ * keyboard) count as digits; spaces around the number are ignored.
+ */
+export function jumpTarget(text: string, kinds: readonly string[]): number | null {
+  const ascii = text.trim().replace(/[０-９]/g, (d) => String(d.charCodeAt(0) - 0xff10));
+  if (!/^[0-9]{1,6}$/.test(ascii)) return null;
+  const n = Number(ascii);
+  let seen = 0;
+  for (let pos = 0; pos < kinds.length; pos++) {
+    if (kinds[pos] !== "preamble" && ++seen === n) return pos;
+  }
+  return null;
+}

@@ -371,6 +371,25 @@ const Logic = (() => {
   const studioGroup = (stage) => (stage.key === "idle" ? "idle" : stage.key === "done" ? "done" : "active");
   const studioBusy = (stage) => stage.key === "analysing" || stage.key === "queued" || stage.key === "rendering";
 
+  // How many chapters "go to chapter" numbers: all but the text before the first heading.
+  const jumpCount = (kinds) => kinds.filter((k) => k !== "preamble").length;
+
+  // The row a "go to chapter" entry points at, given the chapters' kinds in order: the
+  // 0-based position of the Nth chapter, not counting the text before the first heading
+  // (so "10" finds the tenth chapter even with that text listed first), or null for
+  // anything but a whole number from 1 to jumpCount. Full-width digits (from a Chinese
+  // keyboard) count as digits; spaces around the number are ignored.
+  function jumpTarget(text, kinds) {
+    const ascii = String(text).trim().replace(/[０-９]/g, (d) => String(d.charCodeAt(0) - 0xff10));
+    if (!/^[0-9]{1,6}$/.test(ascii)) return null;
+    const n = Number(ascii);
+    let seen = 0;
+    for (let pos = 0; pos < kinds.length; pos++) {
+      if (kinds[pos] !== "preamble" && ++seen === n) return pos;
+    }
+    return null;
+  }
+
   // "Render this next" for a chapter of an approved book with a cast and no current audio:
   // {state: rendering|next|queued|none, offer}. null otherwise.
   function renderNext(render, c) {
@@ -1092,6 +1111,8 @@ const Logic = (() => {
     studioGroup,
     studioBusy,
     renderNext,
+    jumpTarget,
+    jumpCount,
     utf16At,
     codePointAt,
     sentenceStarts,
@@ -1201,6 +1222,8 @@ function startPage() {
     studioGroup,
     studioBusy,
     renderNext,
+    jumpTarget,
+    jumpCount,
     listenModel,
     runAt,
     markAt,
@@ -2319,7 +2342,8 @@ function startPage() {
 
   // Attribution and its cost, cast, voices, the trial chapter with a small player of its
   // own (it never moves the book's places), approval, rendering, and "render this next"
-  // per chapter.
+  // per chapter. A long chapter list has two floating shortcuts: go to chapter N, and
+  // back to the top.
   async function showProduction(id) {
     stopPolling();
     const seq = ++viewSeq;
@@ -2335,6 +2359,8 @@ function startPage() {
     $("#prod-read").href = "#/read/" + id;
     const sel = pickState(id, book);
     $("#chapters").replaceChildren(...book.chapters.map((ch, pos) => chapterRow(id, book, ch, pos, sel)));
+    jumpKinds = book.chapters.map((ch) => ch.kind);
+    $("#prod-jump").hidden = jumpCount(jumpKinds) < JUMP_FROM;
     renderAttribution(id, book);
     renderRender(id, book);
     show("production", book.title, ["#/studio", "backStudio"]);
@@ -2342,6 +2368,53 @@ function startPage() {
     const r = book.render.job;
     if (a.state === "queued" || a.state === "running" || r.state === "queued" || r.state === "running") schedulePoll(id);
   }
+
+  // The shortcuts: "go to chapter" from this many chapters, "top" once scrolled this far.
+  const JUMP_FROM = 8;
+  const TOP_AFTER = 600;
+  const FLASH_MS = 1600;
+  const jumpBox = $("#jump-box");
+  let jumpKinds = []; // the shown book's chapter kinds, in the order of the rows
+  let flashTimer = 0;
+  closeOnTapOutside(jumpBox);
+
+  function showTopShortcut() {
+    $("#prod-top").hidden = window.scrollY <= TOP_AFTER;
+  }
+  window.addEventListener("scroll", showTopShortcut, { passive: true });
+
+  $("#prod-top").addEventListener("click", () => window.scrollTo({ top: 0, behavior: "smooth" }));
+
+  $("#prod-jump").addEventListener("click", () => {
+    const hint = t("jumpHint", { n: fmt(jumpCount(jumpKinds)) });
+    const input = $("#jump-input");
+    input.value = "";
+    input.placeholder = hint;
+    input.setAttribute("aria-label", hint);
+    $("#jump-msg").textContent = "";
+    jumpBox.showModal();
+    input.focus();
+  });
+
+  $("#jump-input").addEventListener("input", () => {
+    $("#jump-msg").textContent = "";
+  });
+
+  $("#jump-form").addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const pos = jumpTarget($("#jump-input").value, jumpKinds);
+    const row = pos === null ? null : $("#chapters").children[pos];
+    if (!row) {
+      $("#jump-msg").textContent = t("jumpBad", { n: fmt(jumpCount(jumpKinds)) });
+      return;
+    }
+    jumpBox.close();
+    row.scrollIntoView({ block: "start", behavior: "smooth" });
+    for (const old of document.querySelectorAll("#chapters li.flash")) old.classList.remove("flash");
+    row.classList.add("flash");
+    clearTimeout(flashTimer);
+    flashTimer = setTimeout(() => row.classList.remove("flash"), FLASH_MS);
+  });
 
   function chapterRow(id, book, ch, pos, sel) {
     const li = el("li");
