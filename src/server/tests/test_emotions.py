@@ -1,14 +1,17 @@
 """The batched emotion model wrapper (src/server/gpu/emotions.py), with stand-ins that
 are called the way IndexTTS's QwenEmotion calls its tokenizer and LLM."""
 
+import importlib.util
 import json
-import sys
 from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "gpu"))
-import emotions  # noqa: E402
+# Loaded from its file, so the gpu folder never joins sys.path for the other tests.
+_spec = importlib.util.spec_from_file_location(
+    "gpu_emotions", Path(__file__).resolve().parents[1] / "gpu" / "emotions.py")
+emotions = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(emotions)
 
 PAD, THINK_END, EOS = 0, 1, 2
 SYSTEM = "rate the feelings in the line"

@@ -1,9 +1,1257 @@
-// Phone UI: pairing, Library, Book, Cast, Voices, Player, Reader. Plain DOM, no framework, no
-// build step. All server text (titles, chapter names, book text) is inserted with
-// textContent, never as HTML.
+// Phone-browser UI: bottom tabs Shelf / Studio / Me, the reader with listening inside it,
+// and pairing. Plain DOM, no framework, no build step. All server text (titles, chapter
+// names, book text) is inserted with textContent, never as HTML.
+//
+// The file has two parts. `Logic` holds the pure rules (no DOM, no storage, no network):
+// the same rules the app follows (src/app/src/offline.ts, shelf.ts, shelfdata.ts,
+// studio.ts, renderorder.ts, listen.ts, follow.ts, reader.ts), so a place, a bookmark or
+// a shelf order means the same on both clients. In Node (no `document`) the file only
+// exports Logic, which src/web/web.test.mjs tests:
+//   node --test src/web/web.test.mjs
+// In the browser it runs the page (startPage, at the end).
 "use strict";
 
-(() => {
+const Logic = (() => {
+  const count = (v, max) => Number.isInteger(v) && v >= 0 && v <= max;
+  const lastOf = (list) => list[list.length - 1];
+
+  // --- places: two per book (reading and listening), as offline.ts ---------------------
+
+  function validPosition(data) {
+    if (!data || typeof data !== "object") return null;
+    const seconds = data.seconds ?? null;
+    if (seconds !== null && !(typeof seconds === "number" && seconds >= 0 && seconds < 1e7)) return null;
+    if (!count(data.chapter, 999999) || !count(data.paragraph, 1e6) || !count(data.offset, 1e6)) return null;
+    if (!count(data.updated, Number.MAX_SAFE_INTEGER)) return null;
+    return { chapter: data.chapter, paragraph: data.paragraph, offset: data.offset, seconds, updated: data.updated };
+  }
+
+  function validLocalPosition(data) {
+    const pos = validPosition(data);
+    return pos ? { ...pos, synced: data.synced === true } : null;
+  }
+
+  // A new place set here. Its time is always later than the one it replaces, so it also
+  // wins over a place taken from the laptop when this clock is behind.
+  function moved(prev, place, now) {
+    return {
+      chapter: place.chapter,
+      paragraph: place.paragraph,
+      offset: Math.min(Math.max(0, Math.floor(place.offset ?? 0)), 1e6),
+      seconds: place.seconds === null || place.seconds === undefined ? null : Math.round(place.seconds * 100) / 100,
+      updated: Math.max(Math.floor(now), ((prev && prev.updated) || 0) + 1),
+      synced: false,
+    };
+  }
+
+  // The place after an exchange: `sent` what was held when the request went out,
+  // `current` what is held now, `server` the laptop's answer (null: it has none).
+  const placeAt = (p) => (p ? p.updated : -1);
+
+  function reconcile(sent, current, server) {
+    const at = placeAt;
+    if (at(current) !== at(sent)) return current; // moved meanwhile: newer than the answer
+    if (!server) return current;
+    const same =
+      current !== null &&
+      current.synced &&
+      current.chapter === server.chapter &&
+      current.paragraph === server.paragraph &&
+      current.offset === server.offset &&
+      current.seconds === server.seconds &&
+      current.updated === server.updated;
+    return same ? current : { ...server, synced: true };
+  }
+
+  const PLACE_NAMES = ["reading", "listening"];
+  const NO_PLACES = { reading: null, listening: null };
+
+  // The places as stored. `old`: the one position of a page version that kept one place
+  // per book ("bookpos:<id>"), which becomes both.
+  function storedPlaces(data, old = null) {
+    if (data && typeof data === "object")
+      return { reading: validLocalPosition(data.reading), listening: validLocalPosition(data.listening) };
+    const one = validLocalPosition(old);
+    return { reading: one, listening: one };
+  }
+
+  // which: "reading", "listening", or "both" while the reader follows the voice.
+  function movedPlaces(prev, which, place, now) {
+    if (which !== "both") return { ...prev, [which]: moved(prev[which], place, now) };
+    const later = Math.max(prev.reading ? prev.reading.updated : 0, prev.listening ? prev.listening.updated : 0);
+    const next = moved({ updated: later }, place, now);
+    return { reading: next, listening: next };
+  }
+
+  // A move in the reader. `early`: made before the laptop's places came (the reader opened
+  // at what this device held, or at the first chapter): it is stamped just after the place
+  // it replaces, not with the time it was made, so a newer place the laptop holds from
+  // another device wins over it instead of being overwritten.
+  const readerMovedPlaces = (prev, place, now, early) =>
+    movedPlaces(prev, "reading", { ...place, seconds: null }, early ? 0 : now);
+
+  // What a POST to /places carries: the places the laptop has not seen. null: nothing.
+  function placesToSend(places, only = PLACE_NAMES) {
+    const out = {};
+    for (const name of only) {
+      const p = places[name];
+      if (p && !p.synced) {
+        const { chapter, paragraph, offset, seconds, updated } = p;
+        out[name] = { chapter, paragraph, offset, seconds, updated };
+      }
+    }
+    return Object.keys(out).length > 0 ? out : null;
+  }
+
+  function reconcilePlaces(sent, current, answer, only = PLACE_NAMES) {
+    const data = answer && typeof answer === "object" ? answer : {};
+    const next = { ...current };
+    let changed = false;
+    for (const name of only) {
+      const kept = reconcile(sent[name], current[name], validPosition(data[name]));
+      if (kept !== current[name]) {
+        next[name] = kept;
+        changed = true;
+      }
+    }
+    return changed ? next : current;
+  }
+
+  // Whether an exchange's answer was weighed for place `name`: it was not moved while the
+  // request was out, so what is held now is the laptop's (or newer than it).
+  const answeredFor = (sent, current, name) => placeAt(sent[name]) === placeAt(current[name]);
+
+  // The laptop refused the places sent (the book was split anew): they stop being sent.
+  function refusedPlaces(sent, current, only = PLACE_NAMES) {
+    const next = { ...current };
+    let changed = false;
+    for (const name of only) {
+      const c = current[name];
+      if (c && c === sent[name] && !c.synced) {
+        next[name] = { ...c, synced: true };
+        changed = true;
+      }
+    }
+    return changed ? next : current;
+  }
+
+  const allSynced = (p) => PLACE_NAMES.every((n) => !p[n] || p[n].synced);
+
+  function paragraphOf(key) {
+    const p = Number.parseInt(String(key ?? "").split(".")[0], 10);
+    return Number.isInteger(p) && p >= 0 ? p : 0;
+  }
+
+  // --- the shelf, as shelf.ts and shelfdata.ts ---------------------------------------
+
+  const SHELF_SORTS = ["read", "added", "audio", "title", "manual"];
+  const SHELF_VIEWS = ["list", "grid"];
+  const BOOK_ID_RE = /^[0-9a-f]{12}$/;
+  const GROUP_ID_RE = /^[0-9a-f]{8}$/;
+  const COVER_VERSION_RE = /^[0-9a-f]{16}$/;
+  const MAX_GROUP_NAME = 40;
+  const MAX_AUTHOR = 100;
+  const MAX_COVER_BYTES = 2 * 1024 * 1024;
+
+  function validPrefs(data) {
+    const d = data && typeof data === "object" ? data : {};
+    return {
+      view: SHELF_VIEWS.includes(d.view) ? d.view : "list",
+      sort: SHELF_SORTS.includes(d.sort) ? d.sort : "read",
+    };
+  }
+
+  // When each book was last opened in this browser (ms); junk is dropped.
+  function validOpened(data) {
+    const out = {};
+    if (!data || typeof data !== "object" || Array.isArray(data)) return out;
+    for (const [id, at] of Object.entries(data))
+      if (BOOK_ID_RE.test(id) && typeof at === "number" && Number.isFinite(at) && at > 0) out[id] = at;
+    return out;
+  }
+
+  // An entry: {summary, chapters: [{index, chars}] | null, position: {chapter, updated} |
+  // null, opened: ms | null}. The share of the book before the reading place, by chapter
+  // sizes; null: never read, or the sizes are not known here.
+  function progressOf(e) {
+    if (!e.position || !e.chapters || e.chapters.length === 0) return null;
+    const total = e.chapters.reduce((n, c) => n + Math.max(0, c.chars), 0);
+    const at = e.chapters.findIndex((c) => c.index === e.position.chapter);
+    if (total <= 0 || at < 0) return null;
+    const before = e.chapters.slice(0, at).reduce((n, c) => n + Math.max(0, c.chars), 0);
+    return before / total;
+  }
+
+  // A whole percent, never 100 before the end: "0%" means started.
+  const percent = (fraction) => Math.min(99, Math.floor(fraction * 100)) + "%";
+
+  const lastRead = (e) => Math.max(e.opened ?? 0, e.position ? e.position.updated : 0);
+
+  const time = (iso) => {
+    const t = iso ? Date.parse(iso) : NaN;
+    return Number.isFinite(t) ? t : 0;
+  };
+
+  // Chapters rendered since the book was last opened here.
+  function newAudio(e) {
+    const at = time(e.summary.production && e.summary.production.audio_updated);
+    return at > 0 && e.opened !== null && at > e.opened;
+  }
+
+  const isNew = (e) => e.opened === null && e.position === null;
+
+  // Pinned first, then the chosen order. Manual: books never placed (new uploads) first,
+  // newest first, then by their place.
+  function sortEntries(entries, sort, lang) {
+    const key = {
+      read: lastRead,
+      added: (e) => time(e.summary.created),
+      audio: (e) => time(e.summary.production && e.summary.production.audio_updated),
+      title: () => 0,
+    };
+    const byTitle = (a, b) => a.summary.title.localeCompare(b.summary.title, lang);
+    const place = (e) => (typeof e.summary.order === "number" ? e.summary.order : -1);
+    const added = (e) => time(e.summary.created);
+    const order = (a, b) =>
+      sort === "title"
+        ? byTitle(a, b)
+        : sort === "manual"
+          ? place(a) - place(b) || added(b) - added(a) || byTitle(a, b)
+          : key[sort](b) - key[sort](a) || byTitle(a, b);
+    const pinned = (e) => (e.summary.pinned ? 0 : 1);
+    return [...entries].sort((a, b) => pinned(a) - pinned(b) || order(a, b));
+  }
+
+  // Books whose title and author hold every word of the query, case ignored.
+  function searchEntries(entries, query) {
+    const words = String(query ?? "").toLocaleLowerCase().split(/\s+/).filter(Boolean);
+    if (words.length === 0) return entries;
+    return entries.filter((e) => {
+      const text = (e.summary.title + "\n" + (e.summary.author ?? "")).toLocaleLowerCase();
+      return words.every((w) => text.includes(w));
+    });
+  }
+
+  function continueEntry(entries) {
+    let best = null;
+    for (const e of entries) if (lastRead(e) > 0 && (!best || lastRead(e) > lastRead(best))) best = e;
+    return best;
+  }
+
+  const COVER_COLOURS = ["#e7dcf7", "#dcebf7", "#dff2e4", "#f7eedc", "#f7dfdc", "#e4e1f0", "#dcf3f1", "#efe6d8"];
+
+  function coverColour(title) {
+    let h = 2166136261;
+    for (const ch of String(title)) {
+      h ^= ch.codePointAt(0);
+      h = Math.imul(h, 16777619) >>> 0;
+    }
+    return COVER_COLOURS[h % COVER_COLOURS.length];
+  }
+
+  function validGroups(data) {
+    if (!Array.isArray(data)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const g of data) {
+      if (!g || typeof g !== "object") continue;
+      const { id, name, order } = g;
+      if (typeof id !== "string" || !GROUP_ID_RE.test(id) || seen.has(id)) continue;
+      if (typeof name !== "string" || !name.trim()) continue;
+      seen.add(id);
+      out.push({ id, name, order: Number.isInteger(order) ? order : out.length });
+    }
+    return out.sort((a, b) => a.order - b.order);
+  }
+
+  function validTrash(data) {
+    const books = data && typeof data === "object" ? data.books : null;
+    if (!Array.isArray(books)) return [];
+    return books.flatMap((b) => {
+      if (!b || typeof b !== "object") return [];
+      const { id, title, deleted, size } = b;
+      if (typeof id !== "string" || !BOOK_ID_RE.test(id)) return [];
+      return [
+        {
+          id,
+          title: typeof title === "string" ? title : "",
+          deleted: typeof deleted === "string" ? deleted : null,
+          size: typeof size === "number" && Number.isFinite(size) && size >= 0 ? size : 0,
+        },
+      ];
+    });
+  }
+
+  const groupTabs = (groups) => ["all", ...groups.map((g) => g.id), "none"];
+  const validTab = (tab, groups) => (tab === "all" || tab === "none" || groups.some((g) => g.id === tab) ? tab : "all");
+
+  function groupOf(e, groups) {
+    const g = e.summary.group;
+    return g && groups.some((x) => x.id === g) ? g : null;
+  }
+
+  function inTab(entries, tab, groups) {
+    if (tab === "all") return entries;
+    return entries.filter((e) => (tab === "none" ? groupOf(e, groups) === null : groupOf(e, groups) === tab));
+  }
+
+  // The manual order after moving a book up (-1) or down (+1) past its neighbour in the
+  // shown list: `all` is every book in manual order. null: no neighbour, or it is across
+  // the pinned books.
+  function moveInOrder(shown, all, id, delta) {
+    const i = shown.findIndex((e) => e.summary.id === id);
+    const other = i < 0 ? undefined : shown[i + delta];
+    if (!other || Boolean(other.summary.pinned) !== Boolean(shown[i].summary.pinned)) return null;
+    const ids = all.map((e) => e.summary.id);
+    const a = ids.indexOf(id);
+    const b = ids.indexOf(other.summary.id);
+    if (a < 0 || b < 0) return null;
+    [ids[a], ids[b]] = [ids[b], ids[a]];
+    return ids;
+  }
+
+  // A name typed into a form: one line, spaces squeezed, capped; "" clears.
+  function cleanName(text, cap) {
+    return Array.from(String(text ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim())
+      .slice(0, cap)
+      .join("");
+  }
+
+  // What a rename form sends: only what differs; "" asks for the uploaded title again.
+  function titleChanges(book, form) {
+    const out = {};
+    const title = cleanName(form.title, 1000);
+    const original = book.original_title ?? book.title;
+    if (title !== book.title) out.title = title === original ? "" : title;
+    const author = cleanName(form.author, MAX_AUTHOR);
+    if (author !== (book.author ?? "")) out.author = author;
+    return out;
+  }
+
+  const coverVersion = (summary) =>
+    typeof summary.cover === "string" && COVER_VERSION_RE.test(summary.cover) ? summary.cover : null;
+
+  // A picture's first bytes: PNG, JPEG or WebP, the kinds the laptop keeps.
+  function isImage(head) {
+    const at = (i, ...bytes) => bytes.every((b, k) => head[i + k] === b);
+    if (at(0, 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)) return true;
+    if (at(0, 0xff, 0xd8, 0xff)) return true;
+    return head.length >= 12 && at(0, 0x52, 0x49, 0x46, 0x46) && at(8, 0x57, 0x45, 0x42, 0x50);
+  }
+
+  // --- Studio, as studio.ts and renderorder.ts ------------------------------------------
+
+  const activeJob = (state) => state === "queued" || state === "running";
+  const hasAudio = (c) => c.audio_seconds !== null && c.audio_seconds !== undefined;
+  const currentAudio = (c) => hasAudio(c) && !c.audio_stale;
+
+  function productionOf(book) {
+    return {
+      analysed: book.chapters.filter((c) => c.attributed).length,
+      audio: book.chapters.filter(currentAudio).length,
+      audio_updated: null,
+      attribution: book.attribution.state,
+      render: book.render.job,
+      approved: book.render.approved,
+    };
+  }
+
+  // Where a book stands in making its audiobook: {key, done?, total?}.
+  function studioStage(p, chapters) {
+    const job = p.render || { state: "none" };
+    if (activeJob(p.attribution)) return { key: "analysing", done: p.analysed, total: chapters };
+    if (job.state === "running" && job.total) return { key: "rendering", done: job.done ?? 0, total: job.total };
+    if (activeJob(job.state)) return { key: "queued" };
+    if (p.attribution === "failed" || job.state === "failed") return { key: "failed" };
+    if (p.analysed === 0 && p.audio === 0) return { key: "idle" };
+    if (!p.approved) return p.audio > 0 ? { key: "approval" } : { key: "voices" };
+    return p.audio >= chapters ? { key: "done" } : { key: "rendered", done: p.audio, total: chapters };
+  }
+
+  const studioGroup = (stage) => (stage.key === "idle" ? "idle" : stage.key === "done" ? "done" : "active");
+  const studioBusy = (stage) => stage.key === "analysing" || stage.key === "queued" || stage.key === "rendering";
+
+  // "Render this next" for a chapter of an approved book with a cast and no current audio:
+  // {state: rendering|next|queued|none, offer}. null otherwise.
+  function renderNext(render, c) {
+    if (!render.approved || !c.attributed) return null;
+    if (currentAudio(c)) return null;
+    const slot = (render.order ?? []).find((s) => s.chapter === c.index);
+    if (slot && slot.state === "running") return { state: "rendering", offer: false };
+    if (slot && slot.raised) return { state: "next", offer: false };
+    return { state: slot ? "queued" : "none", offer: true };
+  }
+
+  // --- listening inside the reader, as listen.ts and follow.ts ---------------------------
+  //
+  // Character spans in the lines count Unicode code points; the reader's offsets are
+  // UTF-16 indexes. Everything that leaves this part is UTF-16.
+
+  const isHigh = (code) => code >= 0xd800 && code <= 0xdbff;
+  const isLow = (code) => code >= 0xdc00 && code <= 0xdfff;
+
+  function utf16At(text, cp) {
+    let u = 0;
+    for (let c = 0; c < cp && u < text.length; c++) {
+      u += isHigh(text.charCodeAt(u)) && u + 1 < text.length && isLow(text.charCodeAt(u + 1)) ? 2 : 1;
+    }
+    return u;
+  }
+
+  function codePointAt(text, u) {
+    let c = 0;
+    const end = Math.min(Math.max(0, u), text.length);
+    for (let i = 0; i < end; c++) {
+      i += isHigh(text.charCodeAt(i)) && i + 1 < text.length && isLow(text.charCodeAt(i + 1)) ? 2 : 1;
+    }
+    return c;
+  }
+
+  const END = /[。！？!?；;…]/;
+  const CLOSE = /[”’」』）)】》〉"'』]/;
+
+  // Where the sentences of text[from, to) start, the first at `from`.
+  function sentenceStarts(text, from, to) {
+    const out = [from];
+    let i = from;
+    while (i < to) {
+      if (!END.test(text[i])) {
+        i++;
+        continue;
+      }
+      let j = i + 1;
+      while (j < to && (END.test(text[j]) || CLOSE.test(text[j]))) j++;
+      if (j < to) out.push(j);
+      i = j;
+    }
+    return out;
+  }
+
+  const unitsOf = (run) => (Array.isArray(run.units) ? run.units.filter(Boolean) : []);
+  const compareSpots = (a, b) => a.paragraph - b.paragraph || a.offset - b.offset;
+
+  // Where every run of a chapter lies in its text: {runs: [{start, segments, exact,
+  // speakers, sentences}], cuts: Map(paragraph -> sorted UTF-16 cut points)}. A run whose
+  // units all carry spans is exact; any other run reads its whole paragraphs.
+  function listenModel(runs, paragraphs) {
+    const cuts = new Map();
+    const cut = (p, at) => {
+      if (!cuts.has(p)) cuts.set(p, new Set());
+      cuts.get(p).add(at);
+    };
+    const out = runs.map((run) => {
+      const units = unitsOf(run);
+      const spans = [];
+      let exact = units.length > 0;
+      for (const u of units) {
+        const p = paragraphOf(u.key);
+        const text = paragraphs[p];
+        const ok =
+          typeof text === "string" &&
+          Number.isInteger(u.start) &&
+          Number.isInteger(u.end) &&
+          u.start >= 0 &&
+          u.start <= u.end &&
+          u.end <= codePointAt(text, text.length);
+        if (!ok) {
+          exact = false;
+          break;
+        }
+        const from = utf16At(text, u.start);
+        const to = utf16At(text, u.end);
+        if (to > from) spans.push({ paragraph: p, from, to, speaker: String(u.speaker ?? run.voice ?? "") });
+      }
+      if (exact && spans.length > 0) {
+        const sentences = [];
+        for (const s of spans) {
+          const starts = sentenceStarts(paragraphs[s.paragraph], s.from, s.to);
+          starts.forEach((at, k) => {
+            sentences.push({ paragraph: s.paragraph, from: at, to: starts[k + 1] ?? s.to });
+            cut(s.paragraph, at);
+          });
+          cut(s.paragraph, s.to);
+        }
+        return {
+          start: { paragraph: spans[0].paragraph, offset: spans[0].from },
+          segments: spans.map(({ paragraph, from, to }) => ({ paragraph, from, to })),
+          exact: true,
+          speakers: spans.map((s) => s.speaker),
+          sentences,
+        };
+      }
+      const numbers = [...new Set(units.length > 0 ? units.map((u) => paragraphOf(u.key)) : [paragraphOf(run.key)])];
+      const segments = numbers.map((p) => ({ paragraph: p, from: 0, to: String(paragraphs[p] ?? "").length }));
+      const speaker = String((units[0] && units[0].speaker) ?? run.voice ?? "");
+      return { start: { paragraph: numbers[0], offset: 0 }, segments, exact: false, speakers: segments.map(() => speaker), sentences: [] };
+    });
+    const sorted = new Map();
+    for (const [p, set] of cuts) {
+      const len = String(paragraphs[p] ?? "").length;
+      set.add(0);
+      set.add(len);
+      sorted.set(p, [...set].filter((x) => x >= 0 && x <= len).sort((a, b) => a - b));
+    }
+    return { runs: out, cuts: sorted };
+  }
+
+  // The run being read at `time`: the last one that has started; -1 before the first.
+  function runAt(runs, time) {
+    let lo = 0;
+    let hi = runs.length - 1;
+    let found = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (runs[mid].start <= time) {
+        found = mid;
+        lo = mid + 1;
+      } else hi = mid - 1;
+    }
+    return found;
+  }
+
+  const spanLength = (s) => Math.max(0, s.to - s.from);
+
+  // What is marked at `time`: {run, line, sentence, point, speaker}. The sentence inside a
+  // long line is found by sharing the line's time out over its sentences by length
+  // (decision 2). null before the first line.
+  function markAt(model, runs, time) {
+    const i = runAt(runs, time);
+    const place = model.runs[i];
+    if (i < 0 || !place) return null;
+    const run = runs[i];
+    const length = run.end - run.start;
+    const share = length > 0 ? Math.min(1, Math.max(0, (time - run.start) / length)) : 0;
+    const parts = place.exact ? place.sentences : place.segments;
+    const total = parts.reduce((n, s) => n + spanLength(s), 0);
+    let at = share * total;
+    let k = 0;
+    while (k < parts.length - 1 && at >= spanLength(parts[k])) {
+      at -= spanLength(parts[k]);
+      k++;
+    }
+    const part = parts[k] ?? place.segments[0];
+    const point = part ? { paragraph: part.paragraph, offset: Math.min(part.to, part.from + Math.floor(at)) } : place.start;
+    const sentence = place.exact && place.sentences.length > 1 ? place.sentences[k] : null;
+    const seg = Math.max(
+      0,
+      place.segments.findIndex((s) => s.paragraph === point.paragraph && point.offset >= s.from && point.offset <= s.to),
+    );
+    return { run: i, line: place.segments, sentence, point, speaker: place.speakers[seg] ?? "" };
+  }
+
+  // Changes only when what is marked changes.
+  function markKey(mark) {
+    if (!mark) return "";
+    const s = mark.sentence;
+    return mark.run + "|" + (s ? s.paragraph + ":" + s.from : "");
+  }
+
+  // A paragraph's pieces between its fixed cuts: {from, to, lit} with lit 0 (not marked),
+  // 1 (the line being read) or 2 (what is read now: the sentence, or the line).
+  function piecesOf(cuts, length, mark, paragraph) {
+    const points = cuts && cuts.length >= 2 ? cuts : [0, length];
+    const inside = (span, from, to) => span.paragraph === paragraph && from >= span.from && to <= span.to;
+    const out = [];
+    for (let k = 0; k + 1 < points.length; k++) {
+      const from = points[k];
+      const to = points[k + 1];
+      if (to <= from) continue;
+      let lit = 0;
+      if (mark) {
+        if (mark.sentence && inside(mark.sentence, from, to)) lit = 2;
+        else if (mark.line.some((s) => inside(s, from, to))) lit = mark.sentence ? 1 : 2;
+      }
+      out.push({ from, to, lit });
+    }
+    return out;
+  }
+
+  const markedParagraphs = (mark) => new Set(mark ? mark.line.map((s) => s.paragraph) : []);
+
+  // Where a run starts in its chapter's text (the place stored while listening).
+  function runSpot(run, paragraphs) {
+    const u = unitsOf(run)[0];
+    const paragraph = paragraphOf(u ? u.key : run.key);
+    const text = paragraphs ? paragraphs[paragraph] : undefined;
+    const ok = typeof text === "string" && u && Number.isInteger(u.start) && u.start >= 0;
+    return { paragraph, offset: ok ? utf16At(text, u.start) : 0 };
+  }
+
+  const LINE_NUDGE = 0.01; // a seek lands a hair early; this far into a line starts it
+
+  const firstRunFrom = (model, from) => model.runs.findIndex((r) => compareSpots(r.start, from) >= 0);
+
+  // range: {chapter, from: spot, to: spot | null}, the text on screen.
+  function inRange(range, chapter, spot) {
+    if (chapter !== range.chapter) return false;
+    return compareSpots(spot, range.from) >= 0 && (range.to === null || compareSpots(spot, range.to) < 0);
+  }
+
+  // Where the headphone button plays from: "resume" the listening place when it is on
+  // screen; "page" the first line that starts on this page; "next" none starts here.
+  function startFrom(model, runs, range, heard) {
+    if (heard && heard.seconds !== null && heard.seconds !== undefined && inRange(range, heard.chapter, heard))
+      return { how: "resume", at: heard.seconds };
+    const i = firstRunFrom(model, range.from);
+    return i >= 0 && runs[i] ? { how: "page", at: runs[i].start + LINE_NUDGE } : { how: "next" };
+  }
+
+  // Scroll mode: where to scroll so the marked line stays in a band in the upper third
+  // of the view; null: it is in the band already.
+  const BAND_TOP = 0.12;
+  const BAND_BOTTOM = 0.36;
+  const BAND_AT = 0.2;
+  function bandScroll(lineTop, scrollY, viewHeight) {
+    if (!(viewHeight > 0)) return null;
+    const top = lineTop - scrollY;
+    if (top >= viewHeight * BAND_TOP && top <= viewHeight * BAND_BOTTOM) return null;
+    return Math.max(0, lineTop - viewHeight * BAND_AT);
+  }
+
+  // Following the voice: {mode: "following"} or {mode: "away", float: "open"|"bubble",
+  // since}. Events: listen, move (a reading move), shrink (time passed), bubble (tapped).
+  const FLOAT_OPEN_MS = 5000;
+  function followAfter(state, event, now) {
+    switch (event) {
+      case "listen":
+        return { mode: "following" };
+      case "move":
+        if (!state || state.mode === "following") return { mode: "away", float: "open", since: now };
+        return state.float === "open" ? { ...state, since: now } : state;
+      case "shrink":
+        return state && state.mode === "away" && state.float === "open" && now - state.since >= FLOAT_OPEN_MS
+          ? { ...state, float: "bubble" }
+          : state;
+      case "bubble":
+        return state && state.mode === "away" ? { mode: "away", float: "open", since: now } : state;
+      default:
+        return state;
+    }
+  }
+
+  const floatLeft = (state, now) =>
+    state && state.mode === "away" && state.float === "open" ? Math.max(0, state.since + FLOAT_OPEN_MS - now) : 0;
+
+  // What playing a chapter can do: {kind: play|empty|rendering|queued|analysing|
+  // unanalysed|approval|unrendered, offer?}. `book`: its details when known.
+  function audioState(book, c) {
+    if (c.audio_seconds === 0) return { kind: "empty" };
+    if ((c.audio_seconds ?? 0) > 0) return { kind: "play" };
+    const order = book && book.render && book.render.order;
+    const slot = order ? order.find((s) => s.chapter === c.index) : undefined;
+    if (slot && slot.state === "running") return { kind: "rendering" };
+    if (slot && slot.state === "queued") return { kind: "queued" };
+    if (!c.attributed) {
+      const a = book && book.attribution && book.attribution.state;
+      return activeJob(a) ? { kind: "analysing" } : { kind: "unanalysed" };
+    }
+    if (book && book.render && !book.render.approved) return { kind: "approval" };
+    const next = book && book.render ? renderNext(book.render, c) : null;
+    return { kind: "unrendered", offer: Boolean(next && next.offer) };
+  }
+
+  const waitsByItself = (s) => s.kind === "rendering" || s.kind === "queued";
+
+  // The chapter beside `index` (step 1 or -1), passing over chapters rendered with
+  // nothing to read. It may have no audio: playing then stops there and says why.
+  function chapterBeside(chapters, index, step) {
+    let pos = chapters.findIndex((c) => c.index === index);
+    if (pos < 0) return null;
+    for (pos += step; pos >= 0 && pos < chapters.length; pos += step) {
+      if (chapters[pos].audio_seconds !== 0) return chapters[pos];
+    }
+    return null;
+  }
+
+  function analysisCost(book) {
+    const chars = book.chapters.filter((c) => !c.attributed).reduce((n, c) => n + c.chars, 0);
+    const peak = (chars / 1000) * book.attribution.cny_per_1k_chars_peak;
+    return { peak, offpeak: peak / 2 };
+  }
+
+  const RATE_MIN = 0.75;
+  const RATE_MAX = 2;
+  const RATE_STEP = 0.05;
+
+  // A speed in range, on a 0.05 step; anything that is not a number: 1.
+  function validRate(value) {
+    const n = typeof value === "number" && Number.isFinite(value) ? value : 1;
+    const stepped = Math.round(Math.min(RATE_MAX, Math.max(RATE_MIN, n)) / RATE_STEP) * RATE_STEP;
+    return Math.round(stepped * 100) / 100;
+  }
+
+  // Where a restored listening place starts once the audio's metadata is in: clamped to
+  // just before the end, by the audio's length, else the lines' length; not clamped when
+  // neither is known. Always a finite number.
+  function restoreTarget(at, duration, linesSeconds) {
+    const from = Number.isFinite(at) ? Math.max(0, at) : 0;
+    const length =
+      Number.isFinite(duration) && duration > 0 ? duration : Number.isFinite(linesSeconds) && linesSeconds > 0 ? linesSeconds : 0;
+    return length > 0 ? Math.min(from, Math.max(0, length - 0.5)) : from;
+  }
+
+  const rateText = (rate) => Number(validRate(rate).toFixed(2)) + "×";
+
+  const RESTART_AFTER = 2; // seconds into a line after which "previous" restarts it
+
+  function lineBefore(runs, time) {
+    const i = runAt(runs, time);
+    if (i < 0) return null;
+    return i === 0 || time - runs[i].start > RESTART_AFTER ? i : i - 1;
+  }
+
+  function lineAfter(runs, time) {
+    const i = runAt(runs, time) + 1;
+    return i < runs.length ? i : null;
+  }
+
+  // A speaker's colour, the same as the app's (FNV-1a over the id).
+  const TAG_COLOURS = [
+    { ink: "#8a2f4f", wash: "#fbe4ec" },
+    { ink: "#7a4a12", wash: "#fbecd2" },
+    { ink: "#3f6212", wash: "#e7f3d4" },
+    { ink: "#0f5e57", wash: "#d5f1ec" },
+    { ink: "#1f4e8c", wash: "#dfeafb" },
+    { ink: "#8a3a1c", wash: "#fde5d8" },
+    { ink: "#3d4a5c", wash: "#e3e8ee" },
+    { ink: "#7a2d6e", wash: "#f6e1f1" },
+  ];
+  function tagColour(id) {
+    let h = 2166136261;
+    for (let i = 0; i < id.length; i++) {
+      h ^= id.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return TAG_COLOURS[(h >>> 0) % TAG_COLOURS.length];
+  }
+
+  // A time as h:mm:ss or m:ss.
+  function clock(seconds) {
+    const s = Math.max(0, Math.round(Number.isFinite(seconds) ? seconds : 0));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const pad = (n) => String(n).padStart(2, "0");
+    return (h ? h + ":" + pad(m) : String(m)) + ":" + pad(s % 60);
+  }
+
+  // Seconds as m:ss, the minutes not folded into hours (60:00).
+  function minSec(seconds) {
+    const s = Math.max(0, Math.round(seconds));
+    return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
+  }
+
+  // --- the reader's settings, as reader.ts (what makes sense in a browser) -------------
+
+  const SIZE_MIN = 14;
+  const SIZE_MAX = 40;
+  const LINE_SPACINGS = { tight: 1.5, normal: 1.8, loose: 2.1 };
+  const PARAGRAPH_SPACINGS = { none: 0, tight: 0.2, normal: 0.4, loose: 0.8 };
+  const MARGINS = { narrow: 12, normal: 22, wide: 36 }; // px each side
+  const READER_THEMES = {
+    light: { background: "#f7f7fa", text: "#23232b" },
+    sepia: { background: "#f4ecd8", text: "#5b4636" },
+    green: { background: "#cfe6cf", text: "#253826" },
+    grey: { background: "#d8d8dc", text: "#26262b" },
+    dark: { background: "#16161a", text: "#c9c9d1" },
+    black: { background: "#000000", text: "#a7a7b0" },
+  };
+  const FONTS = ["sans", "serif"];
+  const DEFAULT_SETTINGS = {
+    mode: "pages",
+    size: 20,
+    spacing: "normal",
+    paragraph: "normal",
+    margin: "normal",
+    indent: true,
+    font: "sans",
+    theme: "light",
+    night: false,
+    followSystem: true, // the web UI followed the system's dark mode before it had a switch
+    tap: "thirds",
+    awake: false, // keep the screen on (the browser's wake lock)
+    showTitle: true,
+    showClock: true,
+    speakerColours: false,
+  };
+
+  // Settings from whatever was kept: each field that is not an allowed value gets its
+  // default, a size out of range the nearest end. The older page's settings load too.
+  function validSettings(data) {
+    const d = data && typeof data === "object" ? data : {};
+    const D = DEFAULT_SETTINGS;
+    const pick = (allowed, value, fallback) => (allowed.includes(value) ? value : fallback);
+    const bool = (value, fallback) => (typeof value === "boolean" ? value : fallback);
+    const theme = pick(Object.keys(READER_THEMES), d.theme, D.theme);
+    return {
+      mode: pick(["pages", "scroll"], d.mode, D.mode),
+      size: typeof d.size === "number" && Number.isFinite(d.size) ? Math.round(Math.min(SIZE_MAX, Math.max(SIZE_MIN, d.size))) : D.size,
+      spacing: pick(Object.keys(LINE_SPACINGS), d.spacing, D.spacing),
+      paragraph: pick(Object.keys(PARAGRAPH_SPACINGS), d.paragraph, D.paragraph),
+      margin: pick(Object.keys(MARGINS), d.margin, D.margin),
+      indent: bool(d.indent, D.indent),
+      font: pick(FONTS, d.font, D.font),
+      theme,
+      night: bool(d.night, D.night),
+      // A theme chosen on the older page stopped following the system.
+      followSystem: bool(d.followSystem, typeof d.theme === "string" ? false : D.followSystem),
+      tap: pick(["thirds", "anywhere"], d.tap, D.tap),
+      awake: bool(d.awake, D.awake),
+      showTitle: bool(d.showTitle, D.showTitle),
+      showClock: bool(d.showClock, D.showClock),
+      speakerColours: bool(d.speakerColours, D.speakerColours),
+    };
+  }
+
+  const LAYOUT_SETTINGS = ["mode", "size", "spacing", "paragraph", "margin", "indent", "font"];
+  const changesLayout = (change) => LAYOUT_SETTINGS.some((k) => k in change);
+
+  function luminance(hex) {
+    const n = Number.parseInt(hex.slice(1), 16);
+    const lin = (c) => {
+      const s = c / 255;
+      return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    };
+    return 0.2126 * lin((n >> 16) & 255) + 0.7152 * lin((n >> 8) & 255) + 0.0722 * lin(n & 255);
+  }
+
+  // The page's colours: by day the chosen theme; at night the theme if it is dark
+  // already, else "dark". {name, background, text, dark, night}.
+  function coloursOf(settings, systemDark) {
+    const night = settings.followSystem ? systemDark : settings.night;
+    const chosen = READER_THEMES[settings.theme] || READER_THEMES.light;
+    const dark = luminance(chosen.background) < 0.18;
+    const name = night && !dark ? "dark" : settings.theme;
+    const { background, text } = READER_THEMES[name];
+    return { name, background, text, dark: night || dark, night };
+  }
+
+  // --- the book's text: places, progress, search, bookmarks, as reader.ts --------------
+
+  const PART_PARAGRAPHS = 400; // the most paragraphs laid out at once
+  const SEARCH_MAX = 200;
+  const SNIPPET_BEFORE = 12;
+  const SNIPPET_AFTER = 24;
+  const MARK_BATCH = 100;
+  const MARK_SAMPLE = 40;
+
+  function textSizes(chapters) {
+    const starts = [];
+    let total = 0;
+    for (const chapter of chapters) {
+      starts.push(total);
+      for (const paragraph of chapter.paragraphs) total += paragraph.length;
+    }
+    return { starts, total };
+  }
+
+  // The laptop's text answer with its sizes added; null when it is not one.
+  function bookText(data) {
+    if (!data || !/^[0-9a-f]{16}$/.test(String(data.version)) || !Array.isArray(data.chapters)) return null;
+    const chapters = [];
+    for (const c of data.chapters) {
+      if (!c || !Number.isInteger(c.index) || !Array.isArray(c.paragraphs)) return null;
+      chapters.push({ index: c.index, heading: c.heading === true, paragraphs: c.paragraphs.map((p) => String(p ?? "")) });
+    }
+    return { version: String(data.version), chapters, sizes: textSizes(chapters) };
+  }
+
+  // A place {chapter, paragraph, offset} pulled into the text; `at`: the chapter's place
+  // in the list.
+  function pullIn(chapters, place) {
+    const whole = (v) => (Number.isFinite(v) ? Math.max(0, Math.floor(v)) : 0);
+    const at = Math.max(0, chapters.findIndex((c) => c.index === place.chapter));
+    const chapter = chapters[at];
+    if (!chapter) return { at: 0, chapter: 0, paragraph: 0, offset: 0 };
+    const paragraph = Math.min(whole(place.paragraph), Math.max(0, chapter.paragraphs.length - 1));
+    const length = (chapter.paragraphs[paragraph] || "").length;
+    return { at, chapter: chapter.index, paragraph, offset: Math.min(whole(place.offset), length) };
+  }
+
+  function charsBefore(chapters, sizes, place) {
+    const { at, paragraph, offset } = pullIn(chapters, place);
+    if (!chapters[at]) return 0;
+    let before = sizes.starts[at];
+    for (let p = 0; p < paragraph; p++) before += chapters[at].paragraphs[p].length;
+    return before + offset;
+  }
+
+  const bookFraction = (chapters, sizes, place) => (sizes.total > 0 ? charsBefore(chapters, sizes, place) / sizes.total : 0);
+
+  const percentOf = (fraction) => Math.min(100, Math.max(0, (Number.isFinite(fraction) ? fraction : 0) * 100)).toFixed(1);
+
+  function placeAtFraction(chapters, sizes, fraction) {
+    const f = Math.min(1, Math.max(0, Number.isFinite(fraction) ? fraction : 0));
+    const target = Math.min(sizes.total, Math.floor(f * sizes.total + 1e-6));
+    let at = -1;
+    chapters.forEach((c, n) => {
+      if (c.paragraphs.length > 0 && (at < 0 || sizes.starts[n] <= target)) at = n;
+    });
+    if (at < 0) return { chapter: chapters.length > 0 ? chapters[0].index : 0, paragraph: 0, offset: 0 };
+    const paragraphs = chapters[at].paragraphs;
+    let rest = target - sizes.starts[at];
+    let paragraph = 0;
+    while (paragraph < paragraphs.length - 1 && rest >= paragraphs[paragraph].length) {
+      rest -= paragraphs[paragraph].length;
+      paragraph++;
+    }
+    return { chapter: chapters[at].index, paragraph, offset: Math.min(rest, paragraphs[paragraph].length) };
+  }
+
+  function partSize(n) {
+    const parts = Math.max(1, Math.ceil(n / PART_PARAGRAPHS));
+    return Math.max(1, Math.ceil(n / parts));
+  }
+  const partCount = (n) => Math.max(1, Math.ceil(n / partSize(n)));
+
+  function searchBook(chapters, query, max = SEARCH_MAX) {
+    const hits = [];
+    const asTyped = String(query ?? "").trim();
+    if (!asTyped) return { hits, more: false };
+    const lowered = asTyped.toLowerCase();
+    for (const chapter of chapters) {
+      for (let p = 0; p < chapter.paragraphs.length; p++) {
+        const paragraph = chapter.paragraphs[p];
+        const lower = paragraph.toLowerCase();
+        const folded = lower.length === paragraph.length;
+        const hay = folded ? lower : paragraph;
+        const needle = folded ? lowered : asTyped;
+        for (let i = hay.indexOf(needle); i >= 0; i = hay.indexOf(needle, i + needle.length)) {
+          if (hits.length >= max) return { hits, more: true };
+          const end = i + needle.length;
+          let from = Math.max(0, i - SNIPPET_BEFORE);
+          if (from > 0 && from < i && isLow(paragraph.charCodeAt(from))) from++;
+          let to = Math.min(paragraph.length, end + SNIPPET_AFTER);
+          if (to < paragraph.length && to > end && isHigh(paragraph.charCodeAt(to - 1))) to--;
+          hits.push({
+            chapter: chapter.index,
+            paragraph: p,
+            offset: i,
+            before: paragraph.slice(from, i),
+            match: paragraph.slice(i, end),
+            after: paragraph.slice(end, to),
+          });
+        }
+      }
+    }
+    return { hits, more: false };
+  }
+
+  const bookmarkKey = (m) => m.chapter + ":" + m.paragraph;
+
+  function validMark(data) {
+    if (!data || typeof data !== "object") return null;
+    if (!count(data.chapter, 999999) || !count(data.paragraph, 1e6)) return null;
+    if (!count(data.created, Number.MAX_SAFE_INTEGER) || !count(data.updated, Number.MAX_SAFE_INTEGER)) return null;
+    return { chapter: data.chapter, paragraph: data.paragraph, created: data.created, updated: data.updated };
+  }
+
+  function onePerParagraph(entries) {
+    const byKey = new Map();
+    for (const entry of entries) {
+      const held = byKey.get(bookmarkKey(entry));
+      if (!held || entry.updated > held.updated) byKey.set(bookmarkKey(entry), entry);
+    }
+    return [...byKey.values()];
+  }
+
+  function deviceMarks(data) {
+    if (!Array.isArray(data)) return [];
+    const entries = [];
+    for (const item of data) {
+      const mark = validMark(item);
+      if (mark && typeof item.deleted === "boolean") entries.push({ ...mark, deleted: item.deleted, synced: item.synced === true });
+    }
+    return onePerParagraph(entries);
+  }
+
+  function serverMarks(answer) {
+    const list = answer && typeof answer === "object" ? answer.bookmarks : null;
+    if (!Array.isArray(list)) return null;
+    const entries = [];
+    for (const item of list) {
+      const mark = validMark(item);
+      if (!mark) return null;
+      if (item.deleted !== true) entries.push(mark);
+    }
+    return onePerParagraph(entries);
+  }
+
+  function setMark(list, chapter, paragraph, now) {
+    const old = list.find((m) => m.chapter === chapter && m.paragraph === paragraph);
+    if (old && !old.deleted) return list;
+    const updated = Math.max(now, old ? old.updated + 1 : 0);
+    return [...list.filter((m) => m !== old), { chapter, paragraph, created: now, updated, deleted: false, synced: false }];
+  }
+
+  function removeMark(list, chapter, paragraph, now) {
+    const old = list.find((m) => m.chapter === chapter && m.paragraph === paragraph);
+    if (!old || old.deleted) return list;
+    const gone = { ...old, updated: Math.max(now, old.updated + 1), deleted: true, synced: false };
+    return list.map((m) => (m === old ? gone : m));
+  }
+
+  function marksToSend(list) {
+    return list
+      .filter((m) => !m.synced)
+      .slice(0, MARK_BATCH)
+      .map(({ chapter, paragraph, created, updated, deleted }) => ({ chapter, paragraph, created, updated, deleted }));
+  }
+
+  function mergeMarks(sent, current, server) {
+    const sentAt = new Map(sent.map((m) => [bookmarkKey(m), m.updated]));
+    const next = new Map(server.map((m) => [bookmarkKey(m), { ...m, deleted: false, synced: true }]));
+    for (const entry of current) {
+      if (entry.synced) continue;
+      if (sentAt.get(bookmarkKey(entry)) === entry.updated) continue;
+      next.set(bookmarkKey(entry), entry);
+    }
+    return [...next.values()];
+  }
+
+  function shownMarks(list, chapters) {
+    const at = new Map(chapters.map((c, n) => [c.index, n]));
+    const known = (m) => at.has(m.chapter) && m.paragraph < chapters[at.get(m.chapter)].paragraphs.length;
+    return list
+      .filter((m) => !m.deleted && known(m))
+      .sort((x, y) => at.get(x.chapter) - at.get(y.chapter) || x.paragraph - y.paragraph);
+  }
+
+  // Books per request, as the laptop takes them (MAX_ORDERED_BOOKS in app.py).
+  const MAX_PER_REQUEST = 900;
+
+  // Sends `ids` in requests of at most `size` books each, one after another. A request
+  // that fails with an error `keepGoing` accepts (some books still in use: the others of
+  // that request went) does not stop the rest; the first such error is thrown once every
+  // request was sent. Any other error stops at once.
+  async function inBatches(ids, size, send, keepGoing) {
+    let kept = null;
+    for (let at = 0; at < ids.length; at += size) {
+      try {
+        await send(ids.slice(at, at + size));
+      } catch (err) {
+        if (!keepGoing(err)) throw err;
+        kept = kept || { err };
+      }
+    }
+    if (kept) throw kept.err;
+  }
+
+  function excerpt(paragraph, max = MARK_SAMPLE) {
+    const cut = paragraph.slice(0, max);
+    const last = cut.charCodeAt(cut.length - 1);
+    return cut.length < paragraph.length && isHigh(last) ? cut.slice(0, -1) : cut;
+  }
+
+  return {
+    lastOf,
+    validPosition,
+    validLocalPosition,
+    moved,
+    reconcile,
+    PLACE_NAMES,
+    NO_PLACES,
+    storedPlaces,
+    movedPlaces,
+    readerMovedPlaces,
+    placesToSend,
+    reconcilePlaces,
+    answeredFor,
+    refusedPlaces,
+    allSynced,
+    paragraphOf,
+    SHELF_SORTS,
+    SHELF_VIEWS,
+    BOOK_ID_RE,
+    MAX_GROUP_NAME,
+    MAX_AUTHOR,
+    MAX_COVER_BYTES,
+    validPrefs,
+    validOpened,
+    progressOf,
+    percent,
+    lastRead,
+    newAudio,
+    isNew,
+    sortEntries,
+    searchEntries,
+    continueEntry,
+    coverColour,
+    validGroups,
+    validTrash,
+    groupTabs,
+    validTab,
+    groupOf,
+    inTab,
+    moveInOrder,
+    cleanName,
+    titleChanges,
+    coverVersion,
+    isImage,
+    productionOf,
+    studioStage,
+    studioGroup,
+    studioBusy,
+    renderNext,
+    utf16At,
+    codePointAt,
+    sentenceStarts,
+    listenModel,
+    runAt,
+    markAt,
+    markKey,
+    piecesOf,
+    markedParagraphs,
+    runSpot,
+    LINE_NUDGE,
+    compareSpots,
+    firstRunFrom,
+    inRange,
+    startFrom,
+    bandScroll,
+    FLOAT_OPEN_MS,
+    followAfter,
+    floatLeft,
+    audioState,
+    waitsByItself,
+    chapterBeside,
+    analysisCost,
+    RATE_MIN,
+    RATE_MAX,
+    RATE_STEP,
+    validRate,
+    restoreTarget,
+    rateText,
+    lineBefore,
+    lineAfter,
+    tagColour,
+    clock,
+    minSec,
+    SIZE_MIN,
+    SIZE_MAX,
+    LINE_SPACINGS,
+    PARAGRAPH_SPACINGS,
+    MARGINS,
+    READER_THEMES,
+    DEFAULT_SETTINGS,
+    validSettings,
+    changesLayout,
+    coloursOf,
+    SEARCH_MAX,
+    bookText,
+    pullIn,
+    bookFraction,
+    percentOf,
+    placeAtFraction,
+    partSize,
+    partCount,
+    searchBook,
+    deviceMarks,
+    serverMarks,
+    setMark,
+    removeMark,
+    marksToSend,
+    mergeMarks,
+    shownMarks,
+    excerpt,
+    MAX_PER_REQUEST,
+    inBatches,
+  };
+})();
+
+// ===================================================================================
+// The page
+// ===================================================================================
+
+function startPage() {
+  const {
+    lastOf,
+    PLACE_NAMES,
+    storedPlaces,
+    movedPlaces,
+    readerMovedPlaces,
+    placesToSend,
+    reconcilePlaces,
+    answeredFor,
+    refusedPlaces,
+    allSynced,
+    SHELF_SORTS,
+    MAX_GROUP_NAME,
+    MAX_COVER_BYTES,
+    validPrefs,
+    validOpened,
+    progressOf,
+    percent,
+    newAudio,
+    isNew,
+    sortEntries,
+    searchEntries,
+    continueEntry,
+    coverColour,
+    validGroups,
+    validTrash,
+    groupTabs,
+    validTab,
+    inTab,
+    moveInOrder,
+    cleanName,
+    titleChanges,
+    coverVersion,
+    isImage,
+    studioStage,
+    studioGroup,
+    studioBusy,
+    renderNext,
+    listenModel,
+    runAt,
+    markAt,
+    markKey,
+    piecesOf,
+    markedParagraphs,
+    runSpot,
+    inRange,
+    startFrom,
+    bandScroll,
+    followAfter,
+    floatLeft,
+    audioState,
+    waitsByItself,
+    chapterBeside,
+    analysisCost,
+    validRate,
+    restoreTarget,
+    rateText,
+    lineBefore,
+    lineAfter,
+    tagColour,
+    clock,
+    minSec,
+    LINE_SPACINGS,
+    PARAGRAPH_SPACINGS,
+    MARGINS,
+    validSettings,
+    changesLayout,
+    coloursOf,
+    SEARCH_MAX,
+    bookText,
+    pullIn,
+    bookFraction,
+    percentOf,
+    placeAtFraction,
+    partSize,
+    partCount,
+    searchBook,
+    deviceMarks,
+    serverMarks,
+    setMark,
+    removeMark,
+    marksToSend,
+    mergeMarks,
+    shownMarks,
+    excerpt,
+    MAX_PER_REQUEST,
+    inBatches,
+  } = Logic;
+
   // A pairing link carries the token in the fragment (#pair=...). Take it out of the
   // address bar and history before anything else runs, valid or not.
   let pairToken = null;
@@ -14,9 +1262,16 @@
   }
 
   const $ = (sel) => document.querySelector(sel);
-  const views = ["loading", "pair", "library", "book", "cast", "voices", "play", "read", "error"];
+  const VIEWS = ["loading", "pair", "error", "shelf", "studio", "production", "cast", "voices", "me", "read"];
+  // The tab each view belongs to; the reader, pairing and loading have none.
+  const TAB_OF = { shelf: "shelf", studio: "studio", production: "studio", cast: "studio", voices: "studio", me: "me", error: null };
+  const TAB_ROOT = { shelf: "#/", studio: "#/studio", me: "#/me" };
+  const BOOK_HASH = "([0-9a-f]{12})";
   let lang = pickLanguage();
   let rerender = () => {};
+  let shown = "loading"; // the view on screen
+  let viewSeq = 0; // each render gets a number; an answer for an older one is dropped
+  let pollTimer = null;
 
   // --- language ---------------------------------------------------------------------
 
@@ -35,6 +1290,9 @@
     return text.replace(/\{(\w+)\}/g, (_, k) => (k in vars ? String(vars[k]) : ""));
   }
 
+  const hasKey = (key) => key in window.I18N.en;
+  const fmt = (n) => Number(n).toLocaleString(lang);
+
   function applyStaticText() {
     document.documentElement.lang = lang;
     document.querySelectorAll("[data-i18n]").forEach((el) => {
@@ -44,6 +1302,26 @@
       el.setAttribute("aria-label", t(el.dataset.i18nLabel));
     });
     $("#lang").value = lang;
+  }
+
+  // --- storage ----------------------------------------------------------------------
+
+  // localStorage full or turned off: the value is not kept, and nothing throws.
+  function keep(key, value) {
+    try {
+      localStorage.setItem(key, value);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function readJSON(key) {
+    try {
+      return JSON.parse(localStorage.getItem(key) || "null");
+    } catch {
+      return null;
+    }
   }
 
   // --- server -----------------------------------------------------------------------
@@ -56,7 +1334,8 @@
     }
   }
 
-  // keepalive: the request outlives the page (a position sent as the page is hidden).
+  // Every write carries the same-origin client header the server asks for. keepalive:
+  // the request outlives the page (a place sent as the page is hidden).
   async function api(path, { method = "GET", body, headers = {}, keepalive = false } = {}) {
     const init = { method, headers: { ...headers }, credentials: "same-origin", cache: "no-store", keepalive };
     if (method !== "GET") init.headers["X-Audiobook-Client"] = "1";
@@ -85,22 +1364,33 @@
     return data;
   }
 
+  const bookPath = (id) => "/api/books/" + encodeURIComponent(id);
+
   function errorText(err) {
     if (err.code === "network") return t("err.network");
-    if (err.code && window.I18N.en["err." + err.code]) return t("err." + err.code);
+    if (err.code && hasKey("err." + err.code)) return t("err." + err.code);
     if (err.status === 404) return t("err.notfound");
     return t("err.generic", { status: err.status });
   }
 
-  // --- views ------------------------------------------------------------------------
+  const wait = (ms) => new Promise((done) => setTimeout(done, ms));
 
-  // back: [href, i18n key] for the back link, or null on top-level views.
-  function show(name, heading, back = null) {
+  // --- views and tabs ---------------------------------------------------------------
+
+  function stopPolling() {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+
+  // back: [href, i18n key] for the header's back link, or null on a tab's first view.
+  function show(name, heading = null, back = null) {
     // First, while its text is still on screen: the reader measures where the user is.
     if (name !== "read") leaveReader();
-    views.forEach((v) => {
+    VIEWS.forEach((v) => {
       $("#view-" + v).hidden = v !== name;
     });
+    if (shown !== name) window.scrollTo(0, 0); // another view starts at its top
+    shown = name;
     $("#heading").textContent = heading ?? t("appTitle");
     const link = $("#back");
     link.hidden = !back;
@@ -109,21 +1399,17 @@
       link.textContent = t(back[1]);
     }
     document.title = heading ?? t("appTitle");
-    document.body.classList.toggle("in-player", name === "play");
     document.body.classList.toggle("in-reader", name === "read");
-    if (name !== "book" && name !== "voices" && name !== "play") stopPolling();
-    if (name !== "voices") stopAudio();
-    if (name !== "play") leavePlayer();
-  }
-
-  // Each render gets a number; a response for an older render is dropped.
-  let viewSeq = 0;
-
-  // While attribution runs, the book view refreshes itself.
-  let pollTimer = null;
-  function stopPolling() {
-    clearTimeout(pollTimer);
-    pollTimer = null;
+    document.body.classList.toggle("no-tabs", !(name in TAB_OF));
+    const tab = TAB_OF[name];
+    for (const button of document.querySelectorAll("#tabs [data-tab]")) {
+      if (button.dataset.tab === tab) button.setAttribute("aria-current", "page");
+      else button.removeAttribute("aria-current");
+    }
+    if (name !== "studio" && name !== "production" && name !== "voices") stopPolling();
+    if (name !== "voices") stopVoiceAudio();
+    if (name !== "production") stopPreview();
+    showMini();
   }
 
   function fail(err) {
@@ -132,27 +1418,56 @@
       return;
     }
     $("#error-msg").textContent = errorText(err);
-    show("error");
+    show("error", t("appTitle"));
   }
 
-  const fmt = (n) => Number(n).toLocaleString(lang);
+  $("#error-retry").addEventListener("click", () => route());
+
+  // Each tab keeps where it was: tapping it goes back there; tapping the tab already
+  // shown goes to its first view.
+  const tabAt = { shelf: TAB_ROOT.shelf, studio: TAB_ROOT.studio, me: TAB_ROOT.me };
+
+  function tabOfHash(hash) {
+    if (hash.startsWith("#/studio")) return "studio";
+    if (hash.startsWith("#/me")) return "me";
+    if (hash.startsWith("#/read/")) return null;
+    return "shelf";
+  }
+
+  function go(hash) {
+    if (location.hash === hash || (hash === "#/" && !location.hash)) route();
+    else location.hash = hash;
+  }
+
+  for (const button of document.querySelectorAll("#tabs [data-tab]")) {
+    button.addEventListener("click", () => {
+      const tab = button.dataset.tab;
+      go(TAB_OF[shown] === tab ? TAB_ROOT[tab] : tabAt[tab]);
+    });
+  }
 
   // --- pairing ----------------------------------------------------------------------
 
   function showPair(message = "") {
     rerender = () => showPair(message);
     $("#pair-msg").textContent = message;
-    show("pair");
+    show("pair", t("appTitle"));
+  }
+
+  // Returns "" when paired, else what to say.
+  async function pairWith(token) {
+    try {
+      await api("/api/pair", { method: "POST", body: { token } });
+      return "";
+    } catch (err) {
+      return err.status === 401 ? t("pairWrong") : err.status === 429 ? t("pairWait") : t("pairFailed");
+    }
   }
 
   async function pair(token) {
-    try {
-      await api("/api/pair", { method: "POST", body: { token } });
-      return true;
-    } catch (err) {
-      showPair(err.status === 401 ? t("pairWrong") : err.status === 429 ? t("pairWait") : t("pairFailed"));
-      return false;
-    }
+    const problem = await pairWith(token);
+    if (problem) showPair(problem);
+    return !problem;
   }
 
   $("#pair-form").addEventListener("submit", async (ev) => {
@@ -163,7 +1478,7 @@
     if (token && (await pair(token))) route();
   });
 
-  // --- queue ------------------------------------------------------------------------
+  // --- the render queue -------------------------------------------------------------
 
   let queue = null;
 
@@ -172,11 +1487,9 @@
       box.hidden = !queue;
       if (!queue) return;
       const jobs = t("queueJobs", { queued: queue.jobs.queued, running: queue.jobs.running });
-      box.querySelector(".queue-state").textContent =
-        (queue.paused ? t("queuePaused") : t("queueRunning")) + jobs;
+      box.querySelector(".queue-state").textContent = (queue.paused ? t("queuePaused") : t("queueRunning")) + jobs;
       box.classList.toggle("paused", queue.paused);
-      const button = box.querySelector(".queue-toggle");
-      button.textContent = queue.paused ? t("resume") : t("pause");
+      box.querySelector(".queue-toggle").textContent = queue.paused ? t("resume") : t("pause");
     });
   }
 
@@ -200,39 +1513,489 @@
     });
   });
 
-  // --- library ----------------------------------------------------------------------
+  // --- the two places of each book ----------------------------------------------------
 
-  async function showLibrary() {
-    const [{ books }] = await Promise.all([api("/api/books"), loadQueue()]);
-    rerender = showLibrary;
-    const list = $("#books");
-    list.replaceChildren(
-      ...books.map((book) => {
-        const li = document.createElement("li");
-        const a = document.createElement("a");
-        a.href = "#/book/" + encodeURIComponent(book.id);
-        const title = document.createElement("strong");
-        title.textContent = book.title;
-        const meta = document.createElement("span");
-        meta.className = "muted";
-        meta.textContent =
-          t("chapterCount", { n: fmt(book.chapter_count) }) + " · " + t("stage." + book.stage);
-        a.append(title, meta);
-        li.append(a);
-        return li;
-      })
-    );
-    list.hidden = books.length === 0;
-    $("#books-empty").hidden = books.length > 0;
-    show("library");
+  // Where the user reads and where the user listens, kept in localStorage under
+  // "bookplaces:<id>" (a page that kept one place had it under "bookpos:<id>"), and
+  // exchanged with the laptop's /places, which keeps the newest write of each.
+  const placeCache = new Map();
+  const placeRuns = new Map(); // book id -> the exchange under way
+  const placeTimers = new Map();
+  const SEND_AFTER_MS = 2000; // the laptop hears of a move this long after the last one
+  const EARLY_MAX_MS = 15000; // a reader opened before the laptop answered waits this long for it
+
+  function getPlaces(id) {
+    if (!placeCache.has(id)) placeCache.set(id, storedPlaces(readJSON("bookplaces:" + id), readJSON("bookpos:" + id)));
+    return placeCache.get(id);
   }
 
+  function putPlaces(id, places) {
+    placeCache.set(id, places);
+    keep("bookplaces:" + id, JSON.stringify(places));
+  }
+
+  // The user is at this place now: `which` is "reading", "listening" or "both".
+  function setPlace(id, which, place) {
+    putPlaces(id, movedPlaces(getPlaces(id), which, place, Date.now()));
+  }
+
+  // One request: the places the laptop has not seen (of `only`), else a plain GET.
+  // Returns the places held when it went out.
+  async function exchangePlaces(id, only, keepalive) {
+    const sent = getPlaces(id);
+    const body = placesToSend(sent, only);
+    const path = bookPath(id) + "/places";
+    let answer;
+    try {
+      answer = body ? await api(path, { method: "POST", body, keepalive }) : await api(path);
+    } catch (err) {
+      // Refused (the book was split anew and has no such chapter): stop sending them.
+      // The laptop refuses a whole request for one bad place, so each goes alone first.
+      if (body && (err.status === 400 || err.status === 422)) {
+        const names = PLACE_NAMES.filter((name) => name in body);
+        if (names.length > 1) {
+          for (const name of names) await exchangePlaces(id, [name], keepalive);
+          return sent;
+        }
+        const current = getPlaces(id);
+        const next = refusedPlaces(sent, current, names);
+        if (next !== current) putPlaces(id, next);
+        return sent;
+      }
+      throw err;
+    }
+    const current = getPlaces(id);
+    const next = reconcilePlaces(sent, current, answer, only);
+    if (next !== current) putPlaces(id, next);
+    // A reader opened early hears of the laptop's reading place now, not when the whole
+    // run ends: a later move must not be stamped after a laptop place it never showed.
+    if (only.includes("reading") && answeredFor(sent, current, "reading") && reader && reader.id === id && reader.early)
+      readingHeard(reader, true);
+    return sent;
+  }
+
+  // Exchanges until no move made during a request is left unsent. One at a time per
+  // book. Rejects when the laptop cannot be reached; what is unsent stays for next time.
+  function syncPlaces(id, keepalive = false) {
+    let run = placeRuns.get(id);
+    if (!run) {
+      run = (async () => {
+        for (let round = 0; round < 5; round++) {
+          const sent = await exchangePlaces(id, PLACE_NAMES, keepalive);
+          const after = getPlaces(id);
+          if (allSynced(after) || after === sent) return;
+        }
+      })().finally(() => placeRuns.delete(id));
+      placeRuns.set(id, run);
+    }
+    return run;
+  }
+
+  // The laptop hears of a move a moment after the last one.
+  function syncSoon(id) {
+    clearTimeout(placeTimers.get(id));
+    placeTimers.set(
+      id,
+      setTimeout(() => {
+        placeTimers.delete(id);
+        syncPlaces(id).catch(() => {});
+      }, SEND_AFTER_MS),
+    );
+  }
+
+  // The laptop's reading place is known to reader `r` (an exchange answered for it while
+  // `r` was early, or the run under way when it opened ended; `ok` false: it failed).
+  // Once per opening: early moves end, and a newer reading place the laptop gave goes on
+  // screen, unless the user has moved since. A move made early lost to it on the laptop
+  // when the laptop's is newer than where the reader opened: the reader goes there too.
+  function readingHeard(r, ok) {
+    if (r !== reader || r.heard) return;
+    r.heard = true;
+    r.early = false;
+    if (!ok || (r.moved && !r.earlyMoved) || following()) return;
+    const p = getPlaces(r.id).reading;
+    const here = r.place;
+    if (p && (p.chapter !== here.chapter || p.paragraph !== here.paragraph || p.offset !== here.offset)) openAt(p);
+  }
+
+  // When each book was last opened in this browser, for the shelf.
+  function markOpened(id) {
+    const opened = validOpened(readJSON("shelf:opened"));
+    opened[id] = Date.now();
+    keep("shelf:opened", JSON.stringify(opened));
+  }
+
+  // Each book's chapter sizes, [[index, chars], ...], kept for the shelf's progress.
+  function rememberChapters(book) {
+    if (!book || !Array.isArray(book.chapters)) return;
+    keep("chapters:" + book.id, JSON.stringify(book.chapters.map((c) => [c.index, c.chars])));
+  }
+
+  function chapterSizes(id) {
+    const data = readJSON("chapters:" + id);
+    if (!Array.isArray(data)) return null;
+    const out = [];
+    for (const item of data) {
+      if (!Array.isArray(item) || !Number.isInteger(item[0]) || !Number.isInteger(item[1])) return null;
+      out.push({ index: item[0], chars: item[1] });
+    }
+    return out;
+  }
+
+  // --- bookmarks ----------------------------------------------------------------------
+
+  // The device's copy is in localStorage under "bookmarks:<id>", exchanged with the
+  // laptop when the reader opens, a moment after a change, and when it is left.
+  const MARK_ROUNDS = 25;
+  const markRuns = new Set();
+  const markAgain = new Set();
+  let markTimer = null;
+
+  function readMarks(id) {
+    return deviceMarks(readJSON("bookmarks:" + id) || []);
+  }
+
+  function writeMarks(id, list) {
+    return keep("bookmarks:" + id, JSON.stringify(list));
+  }
+
+  async function exchangeMarks(id, keepalive) {
+    const path = bookPath(id) + "/bookmarks";
+    for (let round = 0; round < MARK_ROUNDS; round++) {
+      const sent = marksToSend(readMarks(id));
+      let answer;
+      try {
+        answer = sent.length > 0 ? await api(path, { method: "POST", body: { bookmarks: sent }, keepalive }) : await api(path);
+      } catch {
+        return;
+      }
+      const server = serverMarks(answer);
+      if (!server) return;
+      const next = mergeMarks(sent, readMarks(id), server);
+      if (!writeMarks(id, next)) return;
+      if (reader && reader.id === id) showMarks();
+      if (marksToSend(next).length === 0) return;
+    }
+  }
+
+  function syncMarks(id, keepalive = false) {
+    if (markRuns.has(id)) {
+      markAgain.add(id);
+      return;
+    }
+    markRuns.add(id);
+    const over = () => {
+      markRuns.delete(id);
+      if (markAgain.delete(id)) syncMarks(id);
+    };
+    exchangeMarks(id, keepalive).then(over, over);
+  }
+
+  // --- small helpers for building the page -------------------------------------------
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = text;
+    return node;
+  }
+
+  function button(text, onClick, className = "") {
+    const b = el("button", className, text);
+    b.type = "button";
+    b.addEventListener("click", onClick);
+    return b;
+  }
+
+  function option(value, text) {
+    const o = document.createElement("option");
+    o.value = value;
+    o.textContent = text;
+    return o;
+  }
+
+  function chapterName(ch) {
+    return ch.kind === "preamble" ? t("preamble") : ch.kind === "whole" ? t("wholeBook") : ch.title;
+  }
+
+  function byteSize(n) {
+    const units = ["B", "KB", "MB", "GB"];
+    let v = n;
+    let u = 0;
+    while (v >= 1024 && u < units.length - 1) {
+      v /= 1024;
+      u++;
+    }
+    return (u === 0 ? String(v) : v.toFixed(v >= 10 ? 0 : 1)) + " " + units[u];
+  }
+
+  const cny = (x) => Number(x).toFixed(x >= 10 ? 1 : 2);
+  const hhmm = (iso) => new Date(iso).toLocaleTimeString(lang, { hour: "2-digit", minute: "2-digit" });
+
+  // A book's stage as a phrase.
+  const stageText = (stage) =>
+    stage.total !== undefined ? t("studio." + stage.key, { done: fmt(stage.done), total: fmt(stage.total) }) : t("studio." + stage.key);
+
+  // --- the shelf ------------------------------------------------------------------------
+
+  // The start screen: the continue card, search, five orders, a list or a grid of covers,
+  // groups as tabs, and a menu per book (its ⋯ button, a long press, or a right click)
+  // with the shelf's actions. The arrangement (title, author, group, pin, manual order,
+  // cover) is kept on the laptop, so the phone app shows the same shelf.
+  let shelf = null; // {books, groups} as the laptop listed them
+  let shelfQuery = "";
+  const placesAsked = new Set(); // books whose places were asked of the laptop this visit
+  const bookDetails = new Map(); // book id -> its details, for the continue card
+  const LONG_PRESS_MS = 550;
+
+  const shelfPrefs = () => validPrefs(readJSON("shelf:prefs"));
+  const setPrefs = (change) => keep("shelf:prefs", JSON.stringify({ ...shelfPrefs(), ...change }));
+
+  function shelfEntries() {
+    const opened = validOpened(readJSON("shelf:opened"));
+    return shelf.books.map((summary) => {
+      const { reading, listening } = getPlaces(summary.id);
+      const place = reading || listening;
+      const updated = Math.max(reading ? reading.updated : 0, listening ? listening.updated : 0);
+      return {
+        summary,
+        chapters: chapterSizes(summary.id),
+        position: place ? { chapter: place.chapter, updated } : null,
+        opened: opened[summary.id] ?? null,
+      };
+    });
+  }
+
+  async function loadShelf() {
+    const data = await api("/api/books");
+    shelf = {
+      books: Array.isArray(data && data.books) ? data.books.filter((b) => b && Logic.BOOK_ID_RE.test(b.id)) : [],
+      groups: validGroups(data && data.groups),
+    };
+  }
+
+  async function showShelf() {
+    const seq = ++viewSeq;
+    await loadShelf();
+    if (seq !== viewSeq) return;
+    rerender = renderShelf;
+    show("shelf", t("tabShelf"));
+    renderShelf();
+    askPlaces();
+  }
+
+  // The laptop holds each book's places as any client left them (the phone, too): asked
+  // for once per visit, a few at a time, then the shelf is drawn again.
+  async function askPlaces() {
+    const ids = shelf.books.map((b) => b.id).filter((id) => !placesAsked.has(id));
+    ids.forEach((id) => placesAsked.add(id));
+    if (ids.length === 0) return;
+    const next = async () => {
+      while (ids.length > 0) await syncPlaces(ids.shift()).catch(() => {});
+    };
+    await Promise.all([next(), next(), next()]);
+    if (shown === "shelf") renderShelf();
+  }
+
+  // Refreshes after a change: the list again, drawn in place.
+  async function refreshShelf(message = "") {
+    try {
+      await loadShelf();
+    } catch (err) {
+      if (err.status === 401) return fail(err);
+      $("#shelf-msg").textContent = errorText(err);
+      return;
+    }
+    if (shown === "shelf") renderShelf();
+    $("#shelf-msg").textContent = message;
+  }
+
+  function coverOf(summary, small = false) {
+    const box = el("div", "cover" + (small ? " small" : ""));
+    const made = () => {
+      box.replaceChildren(el("span", "cover-title", summary.title));
+      box.classList.add("made");
+      box.style.background = coverColour(summary.title);
+    };
+    const version = coverVersion(summary);
+    if (version) {
+      const img = document.createElement("img");
+      img.alt = "";
+      img.loading = "lazy";
+      img.decoding = "async";
+      img.src = bookPath(summary.id) + "/cover?v=" + version;
+      img.addEventListener("error", made, { once: true });
+      box.append(img);
+    } else made();
+    return box;
+  }
+
+  function entryMeta(e) {
+    const parts = [];
+    const p = progressOf(e);
+    if (p !== null) parts.push(percent(p));
+    const production = e.summary.production;
+    if (production && production.audio > 0) parts.push(t("shelfAudio", { done: fmt(production.audio), total: fmt(e.summary.chapter_count) }));
+    if (production) {
+      const stage = studioStage(production, e.summary.chapter_count);
+      if (stage.key === "approval" || stage.key === "rendering" || stage.key === "analysing") parts.push(stageText(stage));
+    }
+    return parts.join(" · ");
+  }
+
+  function shelfItem(e) {
+    const { summary } = e;
+    const li = el("li", "shelf-book");
+    li.dataset.id = summary.id;
+    const link = el("a", "shelf-open");
+    link.href = "#/read/" + summary.id;
+    const text = el("div", "shelf-text");
+    const title = el("strong", "", summary.title);
+    text.append(title);
+    if (summary.author) text.append(el("span", "author", summary.author));
+    const badges = el("span", "badges");
+    if (summary.pinned) badges.append(el("span", "badge", t("shelfPinned")));
+    if (isNew(e)) badges.append(el("span", "badge new", t("shelfNew")));
+    else if (newAudio(e)) badges.append(el("span", "badge new", t("shelfNewAudio")));
+    if (badges.childElementCount > 0) text.append(badges);
+    const meta = entryMeta(e);
+    if (meta) text.append(el("span", "muted meta", meta));
+    link.append(coverOf(summary), text);
+    const more = button("⋯", () => openBookMenu(summary.id), "plain more");
+    more.setAttribute("aria-label", t("shelfActions"));
+    li.append(link, more);
+    // A long press (or a right click) opens the book's menu instead of the book.
+    let timer = null;
+    let pressed = false;
+    link.addEventListener("pointerdown", (ev) => {
+      if (ev.button !== 0) return;
+      pressed = false;
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        pressed = true;
+        openBookMenu(summary.id);
+      }, LONG_PRESS_MS);
+    });
+    for (const type of ["pointerup", "pointercancel", "pointerleave", "pointermove"]) {
+      link.addEventListener(type, (ev) => {
+        if (type === "pointermove" && Math.abs(ev.movementX) + Math.abs(ev.movementY) < 3) return;
+        clearTimeout(timer);
+      });
+    }
+    link.addEventListener("click", (ev) => {
+      if (pressed) {
+        ev.preventDefault();
+        pressed = false;
+      }
+    });
+    link.addEventListener("contextmenu", (ev) => {
+      ev.preventDefault();
+      clearTimeout(timer);
+      openBookMenu(summary.id);
+    });
+    return li;
+  }
+
+  function renderShelf() {
+    if (!shelf) return;
+    const { books, groups } = shelf;
+    const prefs = shelfPrefs();
+    const all = shelfEntries();
+    renderContinue(continueEntry(all));
+    const sortBox = $("#shelf-sort");
+    if (sortBox.dataset.lang !== lang) {
+      sortBox.dataset.lang = lang;
+      sortBox.replaceChildren(...SHELF_SORTS.map((s) => option(s, t("shelfOrder", { sort: t("sort." + s) }))));
+    }
+    sortBox.value = prefs.sort;
+    $("#shelf-view").textContent = prefs.view === "list" ? t("shelfGrid") : t("shelfList");
+    $("#shelf-search").placeholder = t("shelfSearch");
+    // The group tabs: All, each group, Ungrouped; none while there are no groups.
+    const tab = validTab(localStorage.getItem("shelf:tab") || "all", groups);
+    const tabs = $("#shelf-tabs");
+    tabs.hidden = groups.length === 0;
+    tabs.replaceChildren(
+      ...groupTabs(groups).map((id) => {
+        const name = id === "all" ? t("shelfAll") : id === "none" ? t("shelfUngrouped") : groups.find((g) => g.id === id).name;
+        const b = button(name, () => {
+          keep("shelf:tab", id);
+          renderShelf();
+        }, "plain");
+        b.setAttribute("role", "tab");
+        b.setAttribute("aria-selected", String(id === tab));
+        return b;
+      }),
+    );
+    const shownEntries = sortEntries(searchEntries(inTab(all, tab, groups), shelfQuery), prefs.sort, lang);
+    const list = $("#shelf-books");
+    list.className = "shelf view-" + prefs.view;
+    list.replaceChildren(...shownEntries.map(shelfItem));
+    const empty = $("#shelf-empty");
+    empty.hidden = shownEntries.length > 0;
+    empty.textContent = books.length === 0 ? t("noBooks") : t("shelfNoMatch");
+  }
+
+  // The continue card: the book read or listened to last, with its chapter (from the
+  // book's details, asked for once per visit) and progress.
+  function renderContinue(e) {
+    const card = $("#continue");
+    card.hidden = !e;
+    if (!e) return;
+    const { summary } = e;
+    $("#continue-cover").replaceWith(Object.assign(coverOf(summary, true), { id: "continue-cover" }));
+    $("#continue-title").textContent = summary.title;
+    $("#continue-read").href = "#/read/" + summary.id;
+    $("#continue-listen").onclick = () => {
+      pendingListen = summary.id;
+      go("#/read/" + summary.id);
+    };
+    $("#continue-listen").hidden = !(summary.production && summary.production.audio > 0);
+    const details = bookDetails.get(summary.id);
+    const parts = [];
+    if (details && e.position) {
+      const ch = details.chapters.find((c) => c.index === e.position.chapter);
+      if (ch) parts.push(chapterName(ch));
+    }
+    const p = progressOf(e);
+    if (p !== null) parts.push(percent(p));
+    $("#continue-meta").textContent = parts.join(" · ");
+    if (!details) {
+      api(bookPath(summary.id)).then(
+        (book) => {
+          bookDetails.set(summary.id, book);
+          rememberChapters(book);
+          if (shown === "shelf") renderShelf();
+        },
+        () => {},
+      );
+    }
+  }
+
+  $("#shelf-sort").addEventListener("change", (ev) => {
+    setPrefs({ sort: ev.target.value });
+    renderShelf();
+  });
+  $("#shelf-view").addEventListener("click", () => {
+    setPrefs({ view: shelfPrefs().view === "list" ? "grid" : "list" });
+    renderShelf();
+  });
+  $("#shelf-search").addEventListener("input", (ev) => {
+    if (ev.isComposing) return; // not while an input method is putting a word together
+    shelfQuery = ev.target.value;
+    renderShelf();
+  });
+  $("#shelf-search").addEventListener("compositionend", (ev) => {
+    shelfQuery = ev.target.value;
+    renderShelf();
+  });
+
+  // Import: a TXT goes to the laptop, and the new book opens in the reader.
   $("#upload-input").addEventListener("change", async (ev) => {
     const input = ev.target;
     const file = input.files && input.files[0];
     input.value = "";
     if (!file) return;
-    const msg = $("#upload-msg");
+    const msg = $("#shelf-msg");
     const label = input.closest("label");
     label.classList.add("busy");
     input.disabled = true;
@@ -245,7 +2008,7 @@
         headers: { "X-Book-Title": encodeURIComponent(title), "Content-Type": "text/plain" },
       });
       msg.textContent = "";
-      location.hash = "#/book/" + encodeURIComponent(id);
+      go("#/read/" + id);
     } catch (err) {
       if (err.status === 401) return fail(err);
       msg.textContent = errorText(err);
@@ -255,134 +2018,418 @@
     }
   });
 
-  // --- book -------------------------------------------------------------------------
+  // --- a book's menu --------------------------------------------------------------------
 
-  async function showBook(id) {
+  const menuBox = $("#book-menu");
+  let menuId = null;
+
+  const menuSummary = () => (shelf && shelf.books.find((b) => b.id === menuId)) || null;
+
+  // Moving in the manual order needs every book in view: no search, the manual order.
+  function manualMove(id, delta) {
+    if (shelfPrefs().sort !== "manual" || shelfQuery.trim()) return null;
+    const all = shelfEntries();
+    const tab = validTab(localStorage.getItem("shelf:tab") || "all", shelf.groups);
+    const shownEntries = sortEntries(inTab(all, tab, shelf.groups), "manual", lang);
+    return moveInOrder(shownEntries, sortEntries(all, "manual", lang), id, delta);
+  }
+
+  function openBookMenu(id) {
+    menuId = id;
+    const summary = menuSummary();
+    if (!summary) return;
+    $("#menu-title").textContent = summary.title;
+    const act = (name) => menuBox.querySelector('[data-act="' + name + '"]');
+    const started = summary.production && (summary.production.analysed > 0 || summary.production.audio > 0);
+    act("studio").textContent = started ? t("menuStudio") : t("menuMake");
+    act("pin").textContent = summary.pinned ? t("shelfUnpin") : t("shelfPin");
+    const groupBox = $("#menu-group");
+    groupBox.replaceChildren(option("", t("shelfUngrouped")), ...shelf.groups.map((g) => option(g.id, g.name)));
+    groupBox.value = shelf.groups.some((g) => g.id === summary.group) ? summary.group : "";
+    groupBox.closest("label").hidden = shelf.groups.length === 0;
+    act("uncover").hidden = !coverVersion(summary);
+    const manual = shelfPrefs().sort === "manual" && !shelfQuery.trim();
+    act("up").hidden = act("down").hidden = !manual;
+    act("up").disabled = !manualMove(id, -1);
+    act("down").disabled = !manualMove(id, 1);
+    $("#menu-msg").textContent = "";
+    for (const b of menuBox.querySelectorAll("button, select, input")) if (!b.matches("[data-act=up], [data-act=down]")) b.disabled = false;
+    if (!menuBox.open) menuBox.showModal();
+  }
+
+  // A change from the menu: busy while it is under way, then the shelf is drawn again.
+  async function menuChange(work, close = true) {
+    const controls = [...menuBox.querySelectorAll("button, select, input")];
+    controls.forEach((c) => (c.disabled = true));
+    try {
+      await work();
+    } catch (err) {
+      if (err.status === 401) {
+        menuBox.close();
+        return fail(err);
+      }
+      $("#menu-msg").textContent = errorText(err);
+      controls.forEach((c) => (c.disabled = false));
+      return;
+    }
+    if (close) menuBox.close();
+    await refreshShelf();
+    if (!close && menuBox.open) openBookMenu(menuId);
+  }
+
+  const shelfPost = (id, changes) => api(bookPath(id) + "/shelf", { method: "POST", body: changes });
+
+  menuBox.addEventListener("click", async (ev) => {
+    const b = ev.target.closest("button[data-act]");
+    const summary = menuSummary();
+    if (!b || !summary) return;
+    const id = summary.id;
+    switch (b.dataset.act) {
+      case "read":
+        menuBox.close();
+        go("#/read/" + id);
+        break;
+      case "studio":
+        menuBox.close();
+        go("#/studio/" + id);
+        break;
+      case "pin":
+        await menuChange(() => shelfPost(id, { pinned: !summary.pinned }));
+        break;
+      case "names":
+        menuBox.close();
+        openNames(summary);
+        break;
+      case "uncover":
+        await menuChange(() => api(bookPath(id) + "/cover/remove", { method: "POST" }));
+        break;
+      case "up":
+      case "down": {
+        const ids = manualMove(id, b.dataset.act === "up" ? -1 : 1);
+        if (ids) await menuChange(() => api("/api/shelf/order", { method: "POST", body: { books: ids.slice(0, 900) } }), false);
+        break;
+      }
+      case "delete": {
+        // The laptop stops the book's jobs, waits for its workers to leave the book,
+        // and moves it to the trash (Me › Trash restores it).
+        if (!confirm(t("webDeleteConfirm", { title: summary.title }))) return;
+        const controls = [...menuBox.querySelectorAll("button, select, input")];
+        controls.forEach((c) => (c.disabled = true));
+        $("#menu-msg").textContent = t("shelfDeleting");
+        try {
+          await api(bookPath(id) + "/delete", { method: "POST" });
+        } catch (err) {
+          if (err.status === 401) {
+            menuBox.close();
+            return fail(err);
+          }
+          $("#menu-msg").textContent = t("shelfDeleteFailed", { n: 1, error: errorText(err) });
+          controls.forEach((c) => (c.disabled = false));
+          return;
+        }
+        if (L && L.id === id) listenStop();
+        menuBox.close();
+        await refreshShelf(t("shelfDeleted", { n: 1 }));
+        break;
+      }
+    }
+  });
+
+  $("#menu-group").addEventListener("change", async (ev) => {
+    const summary = menuSummary();
+    if (summary) await menuChange(() => shelfPost(summary.id, { group: ev.target.value || null }));
+  });
+
+  // A cover: a PNG, JPEG or WebP picture up to 2 MB, checked here before it goes.
+  $("#menu-cover").addEventListener("change", async (ev) => {
+    const input = ev.target;
+    const file = input.files && input.files[0];
+    input.value = "";
+    const summary = menuSummary();
+    if (!file || !summary) return;
+    if (file.size > MAX_COVER_BYTES) {
+      $("#menu-msg").textContent = t("shelfCoverTooLarge");
+      return;
+    }
+    const head = new Uint8Array(await file.slice(0, 16).arrayBuffer());
+    if (!isImage(head)) {
+      $("#menu-msg").textContent = t("shelfCoverKind");
+      return;
+    }
+    await menuChange(() =>
+      api(bookPath(summary.id) + "/cover", { method: "POST", body: file, headers: { "Content-Type": "application/octet-stream" } }),
+    );
+  });
+
+  // --- title and author -----------------------------------------------------------------
+
+  const namesBox = $("#names-box");
+  let namesFor = null;
+
+  function openNames(summary) {
+    namesFor = summary;
+    $("#names-title").value = summary.title;
+    $("#names-author").value = summary.author || "";
+    $("#names-msg").textContent = "";
+    namesBox.showModal();
+  }
+
+  $("#names-form").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    if (!namesFor) return;
+    const changes = titleChanges(namesFor, { title: $("#names-title").value, author: $("#names-author").value });
+    if (Object.keys(changes).length === 0) {
+      namesBox.close();
+      return;
+    }
+    try {
+      await shelfPost(namesFor.id, changes);
+    } catch (err) {
+      if (err.status === 401) {
+        namesBox.close();
+        return fail(err);
+      }
+      $("#names-msg").textContent = errorText(err);
+      return;
+    }
+    namesBox.close();
+    await refreshShelf();
+  });
+
+  // --- groups -----------------------------------------------------------------------------
+
+  const groupsBox = $("#groups-box");
+
+  function renderGroups() {
+    const groups = shelf ? shelf.groups : [];
+    $("#groups-none").hidden = groups.length > 0;
+    $("#groups-list").replaceChildren(
+      ...groups.map((g) => {
+        const li = el("li", "group-row");
+        const name = el("input");
+        name.value = g.name;
+        name.maxLength = MAX_GROUP_NAME;
+        name.setAttribute("aria-label", t("shelfGroupName"));
+        const save = button(t("shelfRename"), () => {
+          const text = cleanName(name.value, MAX_GROUP_NAME);
+          if (text && text !== g.name) groupChange(() => api("/api/shelf/groups/" + g.id, { method: "POST", body: { name: text } }));
+        }, "plain");
+        const drop = button(t("shelfGroupDelete"), () => {
+          if (confirm(t("shelfGroupDeleteConfirm", { name: g.name })))
+            groupChange(() => api("/api/shelf/groups/" + g.id + "/delete", { method: "POST" }));
+        }, "plain danger");
+        li.append(name, save, drop);
+        return li;
+      }),
+    );
+  }
+
+  async function groupChange(work) {
+    $("#groups-msg").textContent = "";
+    try {
+      const answer = await work();
+      if (shelf && answer) shelf.groups = validGroups(answer.groups);
+    } catch (err) {
+      if (err.status === 401) {
+        groupsBox.close();
+        return fail(err);
+      }
+      $("#groups-msg").textContent = errorText(err);
+    }
+    renderGroups();
+    await refreshShelf();
+  }
+
+  $("#shelf-groups").addEventListener("click", () => {
+    renderGroups();
+    $("#groups-msg").textContent = "";
+    groupsBox.showModal();
+  });
+
+  $("#group-form").addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const input = $("#group-name");
+    const name = cleanName(input.value, MAX_GROUP_NAME);
+    input.value = "";
+    if (name) groupChange(() => api("/api/shelf/groups", { method: "POST", body: { name } }));
+  });
+
+  // Sheets outside the reader close by their Close button or a tap beside them.
+  for (const box of [menuBox, namesBox, groupsBox]) closeOnTapOutside(box);
+
+  function closeOnTapOutside(box) {
+    box.addEventListener("click", (ev) => {
+      const edge = box.getBoundingClientRect();
+      const inside = ev.clientX >= edge.left && ev.clientX < edge.right && ev.clientY >= edge.top && ev.clientY < edge.bottom;
+      if ((ev.target === box && !inside) || ev.target.closest("[data-close]")) box.close();
+    });
+  }
+
+  // --- Studio -----------------------------------------------------------------------------
+
+  // Making audiobooks: the queue and its pause, then the books by where they stand. The
+  // book list carries each book's production summary, so one request covers all,
+  // repeated while the laptop works.
+  const STUDIO_GROUPS = [
+    ["active", "studioActive"],
+    ["done", "studioDone"],
+    ["idle", "studioIdle"],
+  ];
+
+  async function showStudio() {
     stopPolling();
     const seq = ++viewSeq;
-    const [book, , server, late] = await withPosition(id, [
-      api("/api/books/" + encodeURIComponent(id)),
-      loadQueue(),
-    ]);
-    if (seq !== viewSeq || location.hash !== "#/book/" + id) return; // the user moved on
-    rerender = () => showBook(id);
-    renderContinue(id, book, newestPosition(id, server));
-    // Not in time, and this browser has no position to send and hear the laptop's by:
-    // the link is drawn when the answer does come.
-    if (server === undefined && !readMirror(id)) {
-      late.then((pos) => {
-        if (pos && seq === viewSeq && location.hash === "#/book/" + id) renderContinue(id, book, newestPosition(id, pos));
-      });
-    }
-    // One the laptop has not heard of yet goes to it. The answer may be a newer one set
-    // on the phone, when the laptop's own position did not come in time for the link:
-    // then it is asked by sending the mirror again, also when it has had it before.
-    if (server === undefined) told.delete(id);
-    pushPosition(id).then((newer) => {
-      if (newer && seq === viewSeq && location.hash === "#/book/" + id) renderContinue(id, book, newer);
+    const [data] = await Promise.all([api("/api/books"), loadQueue()]);
+    if (seq !== viewSeq || location.hash !== "#/studio") return;
+    rerender = showStudio;
+    const books = Array.isArray(data && data.books) ? data.books : [];
+    const placed = books.map((summary) => {
+      const stage = summary.production ? studioStage(summary.production, summary.chapter_count) : { key: "idle" };
+      return { summary, stage, group: studioGroup(stage) };
     });
-    $("#book-stage").textContent = t("stage." + book.stage);
+    $("#studio-groups").replaceChildren(
+      ...STUDIO_GROUPS.flatMap(([group, label]) => {
+        const members = placed.filter((p) => p.group === group);
+        if (members.length === 0) return [];
+        const list = el("ul", "list studio-list");
+        list.append(
+          ...members.map(({ summary, stage }) => {
+            const li = el("li");
+            const a = el("a");
+            a.href = "#/studio/" + summary.id;
+            a.append(el("strong", "", summary.title), el("span", "muted", stageText(stage)));
+            li.append(a);
+            return li;
+          }),
+        );
+        return [el("h2", "group-head", t(label)), list];
+      }),
+    );
+    $("#studio-empty").hidden = books.length > 0;
+    show("studio", t("tabStudio"));
+    const busy = (queue && queue.jobs.running + queue.jobs.queued > 0) || placed.some((p) => studioBusy(p.stage));
+    if (busy) {
+      pollTimer = setTimeout(() => {
+        if (location.hash === "#/studio") showStudio().catch((err) => err.status === 401 && fail(err));
+      }, 5000);
+    }
+  }
+
+  // --- a book's production page -------------------------------------------------------------
+
+  // Attribution and its cost, cast, voices, the trial chapter with a small player of its
+  // own (it never moves the book's places), approval, rendering, and "render this next"
+  // per chapter.
+  async function showProduction(id) {
+    stopPolling();
+    const seq = ++viewSeq;
+    const hash = "#/studio/" + id;
+    const [book] = await Promise.all([api(bookPath(id)), loadQueue()]);
+    if (seq !== viewSeq || location.hash !== hash) return;
+    rerender = () => showProduction(id);
+    rememberChapters(book);
+    $("#prod-stage").textContent = stageText(studioStage(Logic.productionOf(book), book.chapters.length));
     $("#book-count").textContent = fmt(book.chapter_count);
     $("#book-chars").textContent = fmt(book.chars);
     $("#book-split").hidden = book.split !== "none";
+    $("#prod-read").href = "#/read/" + id;
     const sel = pickState(id, book);
-    $("#chapters").replaceChildren(
-      ...book.chapters.map((ch, pos) => {
-        const li = document.createElement("li");
-        let name = document.createElement("span");
-        name.textContent =
-          ch.kind === "preamble" ? t("preamble") : ch.kind === "whole" ? t("wholeBook") : ch.title;
-        name.classList.toggle("done", ch.attributed);
-        if (sel.scope === "pick") {
-          // Choosing chapters to analyse: the whole row is the switch, coloured when chosen.
-          const chosen = sel.chosen.has(ch.index);
-          li.classList.add("pickable");
-          li.classList.toggle("chosen", chosen);
-          li.tabIndex = 0;
-          li.setAttribute("role", "checkbox");
-          li.setAttribute("aria-checked", String(chosen));
-          const toggle = () => {
-            if (sel.chosen.has(ch.index)) sel.chosen.delete(ch.index);
-            else sel.chosen.add(ch.index);
-            const now = sel.chosen.has(ch.index);
-            li.classList.toggle("chosen", now);
-            li.setAttribute("aria-checked", String(now));
-            renderAttribution(id, book);
-          };
-          li.addEventListener("click", (ev) => {
-            if (!ev.target.closest("a")) toggle();
-          });
-          li.addEventListener("keydown", (ev) => {
-            if (ev.key === " " || ev.key === "Enter") {
-              ev.preventDefault();
-              toggle();
-            }
-          });
-          const wrap = document.createElement("span");
-          wrap.className = "pick";
-          const num = document.createElement("span");
-          num.className = "num";
-          num.textContent = String(pos + 1);
-          wrap.append(num, name);
-          name = wrap;
-        }
-        const size = document.createElement("span");
-        size.className = "muted";
-        size.textContent = t("charCount", { n: fmt(ch.chars) });
-        if (ch.audio_seconds > 0) {
-          const listen = document.createElement("a");
-          listen.className = "listen";
-          listen.href = "#/book/" + id + "/play/" + ch.index;
-          listen.textContent = "▶ " + clock(ch.audio_seconds);
-          li.append(name, listen);
-        } else {
-          li.append(name, size);
-        }
-        return li;
-      })
-    );
+    $("#chapters").replaceChildren(...book.chapters.map((ch, pos) => chapterRow(id, book, ch, pos, sel)));
     renderAttribution(id, book);
     renderRender(id, book);
-    show("book", book.title, ["#/", "back"]);
+    show("production", book.title, ["#/studio", "backStudio"]);
     const a = book.attribution;
     const r = book.render.job;
-    if (a.state === "queued" || a.state === "running" || r.state === "queued" || r.state === "running")
-      schedulePoll(id);
+    if (a.state === "queued" || a.state === "running" || r.state === "queued" || r.state === "running") schedulePoll(id);
   }
 
-  // A failed poll (the phone lost the network for a moment) tries again later instead
-  // of replacing the page with an error.
+  function chapterRow(id, book, ch, pos, sel) {
+    const li = el("li");
+    let name = el("span", "", chapterName(ch));
+    name.classList.toggle("done", ch.attributed);
+    if (sel.scope === "pick") {
+      // Choosing chapters to analyse: the whole row is the switch, coloured when chosen.
+      const chosen = sel.chosen.has(ch.index);
+      li.classList.add("pickable");
+      li.classList.toggle("chosen", chosen);
+      li.tabIndex = 0;
+      li.setAttribute("role", "checkbox");
+      li.setAttribute("aria-checked", String(chosen));
+      const toggle = () => {
+        if (sel.chosen.has(ch.index)) sel.chosen.delete(ch.index);
+        else sel.chosen.add(ch.index);
+        const now = sel.chosen.has(ch.index);
+        li.classList.toggle("chosen", now);
+        li.setAttribute("aria-checked", String(now));
+        renderAttribution(id, book);
+      };
+      li.addEventListener("click", (ev) => {
+        if (!ev.target.closest("a, button")) toggle();
+      });
+      li.addEventListener("keydown", (ev) => {
+        if (ev.key === " " || ev.key === "Enter") {
+          ev.preventDefault();
+          toggle();
+        }
+      });
+      const wrap = el("span", "pick");
+      wrap.append(el("span", "num", String(pos + 1)), name);
+      name = wrap;
+    }
+    const side = el("span", "side");
+    if (ch.audio_seconds > 0) side.append(el("span", "muted", "♪ " + clock(ch.audio_seconds) + (ch.audio_stale ? " *" : "")));
+    else side.append(el("span", "muted", t("charCount", { n: fmt(ch.chars) })));
+    // "Render this next" (decision 6): only where it would change something.
+    const next = renderNext(book.render, ch);
+    if (next) {
+      if (next.state !== "none")
+        side.append(el("span", "next-state", t(next.state === "rendering" ? "renderNextRunning" : next.state === "next" ? "renderNextUp" : "renderNextQueued")));
+      if (next.offer) {
+        side.append(
+          button(t("renderNext"), async (ev) => {
+            ev.target.disabled = true;
+            try {
+              await api(bookPath(id) + "/chapters/" + ch.index + "/render-next", { method: "POST" });
+              await showProduction(id);
+            } catch (err) {
+              if (err.status === 401) return fail(err);
+              ev.target.disabled = false;
+              ev.target.textContent = errorText(err);
+            }
+          }, "plain small"),
+        );
+      }
+    }
+    li.append(name, side);
+    return li;
+  }
+
+  // A failed poll (the network went for a moment) tries again later instead of replacing
+  // the page with an error.
   function schedulePoll(id) {
     stopPolling();
+    const hash = "#/studio/" + id;
     pollTimer = setTimeout(() => {
-      if (location.hash !== "#/book/" + id) return;
-      showBook(id).catch((err) => {
+      if (location.hash !== hash) return;
+      showProduction(id).catch((err) => {
         if (err.status === 401) fail(err);
-        else if (location.hash === "#/book/" + id) schedulePoll(id);
+        else if (location.hash === hash) schedulePoll(id);
       });
     }, 4000);
   }
-
-  const cny = (x) => Number(x).toFixed(x >= 10 ? 1 : 2);
-  const hhmm = (iso) => new Date(iso).toLocaleTimeString(lang, { hour: "2-digit", minute: "2-digit" });
 
   // Which chapters the user is choosing for analysis, kept across the page's refreshes.
   let pick = null;
   function pickState(id, book) {
     if (!pick || pick.id !== id) {
       const chosen = book.attribution.selection;
-      pick = {
-        id,
-        scope: chosen ? "pick" : "all",
-        chosen: new Set(chosen || []),
-        offpeak: book.attribution.offpeak,
-      };
+      pick = { id, scope: chosen ? "pick" : "all", chosen: new Set(chosen || []), offpeak: book.attribution.offpeak };
     }
     return pick;
   }
 
   async function startAttribution(id, sel) {
-    await api("/api/books/" + encodeURIComponent(id) + "/attribution", {
+    await api(bookPath(id) + "/attribution", {
       method: "POST",
       body: {
         action: "start",
@@ -390,11 +2437,11 @@
         offpeak: sel.offpeak,
       },
     });
-    await showBook(id);
+    await showProduction(id);
   }
 
   function attribError(code) {
-    return code && window.I18N.en["aerr." + code] ? t("aerr." + code) : t("aerr.internal");
+    return code && hasKey("aerr." + code) ? t("aerr." + code) : t("aerr.internal");
   }
 
   function renderAttribution(id, book) {
@@ -424,9 +2471,7 @@
     }
 
     // The estimate covers what the current choice would still analyse.
-    const left = book.chapters.filter(
-      (c) => !c.attributed && (sel.scope === "all" || sel.chosen.has(c.index))
-    );
+    const left = book.chapters.filter((c) => !c.attributed && (sel.scope === "all" || sel.chosen.has(c.index)));
     const chars = left.reduce((n, c) => n + c.chars, 0);
     const peak = (chars / 1000) * a.cny_per_1k_chars_peak;
     const parts = [];
@@ -438,17 +2483,15 @@
     offpeak.checked = sel.offpeak;
     offpeak.onchange = async () => {
       sel.offpeak = offpeak.checked;
-      if (active) await startAttribution(id, sel); // a running job reads it before each request
+      if (active) await startAttribution(id, sel).catch(fail); // a running job reads it before each request
     };
-    $("#attrib-peak").textContent = a.peak_now
-      ? t("peakNow", { time: hhmm(a.peak_ends) })
-      : t("offpeakNow");
+    $("#attrib-peak").textContent = a.peak_now ? t("peakNow", { time: hhmm(a.peak_ends) }) : t("offpeakNow");
     const scope = $("#attrib-scope");
     scope.value = sel.scope;
     scope.disabled = active;
     scope.onchange = () => {
       sel.scope = scope.value;
-      rerender();
+      Promise.resolve(rerender()).catch(fail);
     };
     const range = $("#attrib-range");
     range.hidden = sel.scope !== "pick" || active;
@@ -458,102 +2501,133 @@
       const from = Math.max(1, Math.min(n, Number($("#attrib-from").value) || 1));
       const to = Math.max(from, Math.min(n, Number($("#attrib-to").value) || n));
       for (let pos = from - 1; pos < to; pos++) sel.chosen.add(book.chapters[pos].index);
-      rerender();
+      Promise.resolve(rerender()).catch(fail);
     };
     $("#attrib-clear").onclick = () => {
       sel.chosen.clear();
-      rerender();
+      Promise.resolve(rerender()).catch(fail);
     };
     const picked = $("#attrib-picked");
     picked.hidden = sel.scope !== "pick";
     picked.textContent = t("attribPicked", { n: fmt(sel.chosen.size) });
 
-    const button = $("#attrib-toggle");
+    const toggle = $("#attrib-toggle");
     const nothingChosen = sel.scope === "pick" && sel.chosen.size === 0;
-    button.hidden = !active && left.length === 0 && !nothingChosen;
-    button.disabled = !active && sel.scope === "pick" && sel.chosen.size === 0;
-    button.textContent = active
-      ? t("attribStop")
-      : a.chapters_done > 0 || a.failed.length > 0
-        ? t("attribContinue")
-        : t("attribStart");
-    button.onclick = async () => {
-      button.disabled = true;
+    toggle.hidden = !active && left.length === 0 && !nothingChosen;
+    toggle.disabled = !active && nothingChosen;
+    toggle.textContent = active ? t("attribStop") : a.chapters_done > 0 || a.failed.length > 0 ? t("attribContinue") : t("attribStart");
+    toggle.onclick = async () => {
+      toggle.disabled = true;
       try {
         if (active) {
-          await api("/api/books/" + encodeURIComponent(id) + "/attribution", {
-            method: "POST",
-            body: { action: "stop" },
-          });
-          await showBook(id);
-        } else {
-          await startAttribution(id, sel);
-        }
+          await api(bookPath(id) + "/attribution", { method: "POST", body: { action: "stop" } });
+          await showProduction(id);
+        } else await startAttribution(id, sel);
       } catch (err) {
         fail(err);
       } finally {
-        button.disabled = false;
+        toggle.disabled = false;
       }
     };
 
     const link = $("#cast-link");
     link.hidden = a.chapters_done === 0;
-    link.href = "#/book/" + id + "/cast";
+    link.href = "#/studio/" + id + "/cast";
     link.textContent = t("castLink");
     const voicesLink = $("#voices-link");
     voicesLink.hidden = a.chapters_done === 0;
-    voicesLink.href = "#/book/" + id + "/voices";
+    voicesLink.href = "#/studio/" + id + "/voices";
     voicesLink.textContent = t("voicesLink");
   }
 
-  // --- cast -------------------------------------------------------------------------
+  // The trial chapter's own small player, inside Studio.
+  const previewAudio = $("#preview-audio");
+  function stopPreview() {
+    if (!previewAudio.paused) previewAudio.pause();
+  }
+  previewAudio.addEventListener("play", () => {
+    if (!audio.paused) listenPause(); // one voice at a time
+  });
+
+  function renderRender(id, book) {
+    const r = book.render;
+    const card = $("#render-card");
+    card.hidden = book.attribution.chapters_done === 0;
+    if (card.hidden) return;
+    const job = r.job;
+    const active = job.state === "queued" || job.state === "running";
+    const first = book.chapters.find((c) => c.index === r.first);
+    const has = (c) => c.audio_seconds !== null && c.audio_seconds !== undefined;
+    const firstReady = Boolean(first && has(first));
+    const ready = book.chapters.filter(has).length;
+    const verr = (code) => (code && hasKey("verr." + code) ? t("verr." + code) : t("verr.tts_error"));
+    const state = $("#render-state");
+    if (job.state === "failed") state.textContent = t("render.failed", { error: verr(job.error) });
+    else if (job.state === "queued" && queue && queue.paused) state.textContent = t("voices.paused");
+    else if (job.state === "running" && job.total) state.textContent = t("render.running", { done: fmt(job.done || 0), total: fmt(job.total) });
+    else if (active) state.textContent = t("render.queued");
+    else if (r.approved) state.textContent = t("renderBook", { done: fmt(ready), total: fmt(book.chapters.length) });
+    else state.textContent = firstReady ? t("render.first", { name: chapterName(first) }) : t("render.none");
+    state.classList.toggle("warn", job.state === "failed");
+    const bar = $("#render-progress");
+    bar.hidden = !(job.state === "running" && job.total);
+    bar.max = Math.max(job.total || 0, 1);
+    bar.value = job.done || 0;
+    $("#render-help").textContent = r.approved ? t("renderHelpAhead") : t("renderHelp", { name: first ? chapterName(first) : "" });
+    // The trial chapter can be heard here before it is approved (and after, too).
+    const preview = $("#preview");
+    preview.hidden = !(firstReady && first.audio_seconds > 0);
+    if (!preview.hidden) {
+      $("#preview-name").textContent = chapterName(first);
+      const src = bookPath(id) + "/chapters/" + first.index + "/audio?s=" + first.audio_seconds;
+      if (previewAudio.getAttribute("src") !== src) previewAudio.src = src; // a poll keeps it playing
+    }
+    const toggle = $("#render-toggle");
+    // Missing: not rendered yet, or rendered before a voice was picked anew.
+    const behind = (c) => c.attributed && (!has(c) || c.audio_stale);
+    const missing = r.approved ? book.chapters.some(behind) : !firstReady || first.audio_stale;
+    toggle.hidden = !active && !missing;
+    toggle.textContent = active ? t("voicesStop") : r.approved ? t("voicesContinue") : firstReady ? t("renderAgain") : t("renderStart");
+    const post = async (control, action) => {
+      control.disabled = true;
+      try {
+        await api(bookPath(id) + "/render", { method: "POST", body: { action } });
+        await showProduction(id);
+      } catch (err) {
+        fail(err);
+      } finally {
+        control.disabled = false;
+      }
+    };
+    toggle.onclick = () => post(toggle, active ? "stop" : r.approved ? "approve" : "start");
+    const approve = $("#render-approve");
+    approve.hidden = !firstReady || r.approved;
+    approve.textContent = t("renderApprove");
+    approve.onclick = () => post(approve, "approve");
+  }
+
+  // --- cast -----------------------------------------------------------------------------
+
+  const MAIN_CAST = 15;
+  let castShown = null;
 
   function castItem(c) {
-    const li = document.createElement("li");
-    const who = document.createElement("div");
-    who.className = "who";
-    const name = document.createElement("strong");
-    name.textContent = c.name;
-    const lines = document.createElement("span");
-    lines.className = "muted";
-    lines.textContent = t("castLines", { n: fmt(c.lines) });
-    who.append(name, lines);
+    const li = el("li");
+    const who = el("div", "who");
+    who.append(el("strong", "", c.name), el("span", "muted", t("castLines", { n: fmt(c.lines) })));
     li.append(who);
-    if (c.aliases.length) {
-      const aliases = document.createElement("div");
-      aliases.className = "aliases";
-      aliases.textContent = c.aliases.join(t("listSep"));
-      li.append(aliases);
-    }
-    const traits = [c.gender, c.age_band]
-      .filter((x) => x && x !== "unknown")
-      .map((x) => t("trait." + x));
-    if (traits.length) {
-      const el = document.createElement("div");
-      el.className = "traits";
-      el.textContent = traits.join(" · ");
-      li.append(el);
-    }
-    if (c.voice) {
-      const voice = document.createElement("div");
-      voice.className = "voice";
-      voice.textContent = c.voice;
-      li.append(voice);
-    }
+    if (c.aliases.length) li.append(el("div", "aliases", c.aliases.join(t("listSep"))));
+    const traits = [c.gender, c.age_band].filter((x) => x && x !== "unknown").map((x) => t("trait." + x));
+    if (traits.length) li.append(el("div", "traits", traits.join(" · ")));
+    if (c.voice) li.append(el("div", "voice", c.voice));
     return li;
   }
 
-  const MAIN_CAST = 15;
-
-  let castShown = null;
-
   async function showCast(id) {
     const seq = ++viewSeq;
-    const [book, cast] = await Promise.all([
-      api("/api/books/" + encodeURIComponent(id)),
-      api("/api/books/" + encodeURIComponent(id) + "/cast"),
-    ]);
-    if (seq !== viewSeq || location.hash !== "#/book/" + id + "/cast") return;
+    const hash = "#/studio/" + id + "/cast";
+    const [book, cast] = await Promise.all([api(bookPath(id)), api(bookPath(id) + "/cast")]);
+    if (seq !== viewSeq || location.hash !== hash) return;
     rerender = () => showCast(id);
     if (castShown !== id) $("#cast-minor-box").open = false;
     castShown = id;
@@ -576,149 +2650,125 @@
     joint.textContent = t("castJoint", {
       list: cast.joint.map((j) => j.names.join("+") + " (" + fmt(j.lines) + ")").join(t("listSep")),
     });
-    show("cast", t("castTitle") + " · " + book.title, ["#/book/" + id, "backBook"]);
+    show("cast", t("castTitle") + " · " + book.title, ["#/studio/" + id, "backBook"]);
   }
 
-  // --- voices -----------------------------------------------------------------------
+  // --- voices ---------------------------------------------------------------------------
 
-  const player = new Audio();
-  let playing = null; // the play button whose clip is playing
-  function stopAudio() {
-    player.pause();
-    if (playing) playing.textContent = playing.dataset.label;
-    playing = null;
+  const voicePlayer = new Audio();
+  let playingButton = null; // the play button whose clip is playing
+  function stopVoiceAudio() {
+    voicePlayer.pause();
+    if (playingButton) playingButton.textContent = playingButton.dataset.label;
+    playingButton = null;
   }
-  player.addEventListener("ended", () => {
-    stopAudio();
+  voicePlayer.addEventListener("ended", () => {
+    stopVoiceAudio();
     refreshIfStale();
   });
-  player.addEventListener("error", () => {
-    if (playing) playing.textContent = t("voicePlayFailed");
-    playing = null;
+  voicePlayer.addEventListener("error", () => {
+    if (playingButton) playingButton.textContent = t("voicePlayFailed");
+    playingButton = null;
     refreshIfStale();
+  });
+  voicePlayer.addEventListener("play", () => {
+    if (!audio.paused) listenPause();
   });
 
   function voiceError(code) {
-    return code && window.I18N.en["verr." + code] ? t("verr." + code) : t("verr.tts_error");
+    return code && hasKey("verr." + code) ? t("verr." + code) : t("verr.tts_error");
   }
 
   function scheduleVoicePoll(id) {
     stopPolling();
+    const hash = "#/studio/" + id + "/voices";
     pollTimer = setTimeout(() => {
-      if (location.hash !== "#/book/" + id + "/voices") return;
+      if (location.hash !== hash) return;
       showVoices(id).catch((err) => {
         if (err.status === 401) fail(err);
-        else if (location.hash === "#/book/" + id + "/voices") scheduleVoicePoll(id);
+        else if (location.hash === hash) scheduleVoicePoll(id);
       });
     }, 4000);
   }
 
-  async function voicePost(id, path, body) {
-    return api("/api/books/" + encodeURIComponent(id) + "/voices" + path, { method: "POST", body });
-  }
+  const voicePost = (id, path, body) => api(bookPath(id) + "/voices" + path, { method: "POST", body });
 
   function candidateBox(id, member, round, c) {
-    const box = document.createElement("div");
-    box.className = "cand";
+    const box = el("div", "cand");
     const chosen = member.chosen && member.chosen.round === round.round && member.chosen.n === c.n;
     box.classList.toggle("chosen", Boolean(chosen));
-    const play = document.createElement("button");
+    const play = el("button");
     play.type = "button";
     play.dataset.label = "▶ " + c.n;
     play.textContent = play.dataset.label;
-    const pick = document.createElement("button");
-    pick.type = "button";
-    pick.className = "pick";
-    pick.textContent = chosen ? t("voiceChosen") : t("voicePick");
+    const choose = el("button", "pick", chosen ? t("voiceChosen") : t("voicePick"));
+    choose.type = "button";
     if (!c.ready) {
-      play.disabled = pick.disabled = true;
-      const note = document.createElement("span");
-      note.className = "muted";
-      note.textContent = c.failed ? voiceError(c.failed) : t("voiceWaiting");
-      box.append(play, note);
+      play.disabled = choose.disabled = true;
+      box.append(play, el("span", "muted", c.failed ? voiceError(c.failed) : t("voiceWaiting")));
       return box;
     }
-    const base = "/api/books/" + encodeURIComponent(id) + "/voices/" + member.slot + "/" + round.round + "/" + c.n;
+    const base = bookPath(id) + "/voices/" + member.slot + "/" + round.round + "/" + c.n;
     play.onclick = () => {
-      const again = playing === play;
-      stopAudio();
+      const again = playingButton === play;
+      stopVoiceAudio();
       if (again) {
         refreshIfStale();
         return;
       }
-      playing = play;
+      playingButton = play;
       play.textContent = "■ " + c.n;
-      player.src = base + "/line.wav";
-      player.play().catch(() => {
-        if (playing === play) {
+      voicePlayer.src = base + "/line.wav";
+      voicePlayer.play().catch(() => {
+        if (playingButton === play) {
           play.textContent = t("voicePlayFailed");
-          playing = null;
+          playingButton = null;
           refreshIfStale();
         }
       });
     };
-    pick.onclick = async () => {
-      pick.disabled = true;
+    choose.onclick = async () => {
+      choose.disabled = true;
       try {
         await voicePost(id, "/pick", { character: member.id, round: round.round, n: c.n });
         await showVoices(id, true);
       } catch (err) {
-        pick.disabled = false;
+        choose.disabled = false;
         fail(err);
       }
     };
-    box.append(play, pick);
+    box.append(play, choose);
     return box;
   }
 
   function voiceItem(id, member) {
-    const li = document.createElement("li");
-    const who = document.createElement("div");
-    who.className = "who";
-    const name = document.createElement("strong");
-    name.textContent = member.narrator ? t("narrator") : member.name;
-    who.append(name);
-    if (member.chosen) {
-      const tag = document.createElement("span");
-      tag.className = "chosen-tag";
-      tag.textContent = t("voiceChosenTag", { round: member.chosen.round, n: member.chosen.n });
-      who.append(tag);
-    }
+    const li = el("li");
+    const who = el("div", "who");
+    who.append(el("strong", "", member.narrator ? t("narrator") : member.name));
+    if (member.chosen) who.append(el("span", "chosen-tag", t("voiceChosenTag", { round: member.chosen.round, n: member.chosen.n })));
     li.append(who);
-    if (member.voice) {
-      const desc = document.createElement("div");
-      desc.className = "desc";
-      desc.textContent = member.voice;
-      li.append(desc);
-    }
+    if (member.voice) li.append(el("div", "desc", member.voice));
     for (const round of member.rounds) {
-      const box = document.createElement("div");
-      box.className = "round";
-      const label = document.createElement("div");
-      label.className = "round-label";
-      label.textContent = round.description
-        ? t("voiceRoundOwn", { round: round.round, text: round.description })
-        : t("voiceRound", { round: round.round });
-      const cands = document.createElement("div");
-      cands.className = "cands";
+      const box = el("div", "round");
+      const label = el(
+        "div",
+        "round-label",
+        round.description ? t("voiceRoundOwn", { round: round.round, text: round.description }) : t("voiceRound", { round: round.round }),
+      );
+      const cands = el("div", "cands");
       cands.append(...round.candidates.map((c) => candidateBox(id, member, round, c)));
       box.append(label, cands);
       li.append(box);
     }
     if (member.rounds.length) {
-      const more = document.createElement("details");
-      const summary = document.createElement("summary");
-      summary.textContent = t("voiceDescribe");
-      const area = document.createElement("textarea");
+      const more = el("details");
+      const area = el("textarea");
       area.maxLength = 300;
       area.placeholder = t("voiceDescribeHint");
       area.addEventListener("input", () => {
         if (!area.value.trim()) refreshIfStale();
       });
-      const send = document.createElement("button");
-      send.type = "button";
-      send.textContent = t("voiceDescribeSend");
-      send.onclick = async () => {
+      const send = button(t("voiceDescribeSend"), async () => {
         const text = area.value.trim();
         if (!text) return;
         send.disabled = true;
@@ -729,8 +2779,8 @@
           send.disabled = false;
           fail(err);
         }
-      };
-      more.append(summary, area, send);
+      });
+      more.append(el("summary", "", t("voiceDescribe")), area, send);
       li.append(more);
     }
     return li;
@@ -738,24 +2788,21 @@
 
   let voicesShown = null;
   let voicesStale = false; // a refresh skipped rebuilding the list (typing or playing)
-  let pendingForce = false; // a forced render was overtaken by a newer one
+  let pendingForce = false;
 
   function refreshIfStale() {
-    const m = /^#\/book\/([0-9a-f]{12})\/voices$/.exec(location.hash);
+    const m = /^#\/studio\/([0-9a-f]{12})\/voices$/.exec(location.hash);
     if (voicesStale && m) showVoices(m[1]).catch(fail);
   }
 
   // force: after the user's own action, rebuild the list even while typing or playing.
   async function showVoices(id, force = false) {
-    stopPolling(); // a pending poll must not overtake this render
+    stopPolling();
     if (force) pendingForce = true;
     const seq = ++viewSeq;
-    const [book, v] = await Promise.all([
-      api("/api/books/" + encodeURIComponent(id)),
-      api("/api/books/" + encodeURIComponent(id) + "/voices"),
-      loadQueue(),
-    ]);
-    if (seq !== viewSeq || location.hash !== "#/book/" + id + "/voices") return;
+    const hash = "#/studio/" + id + "/voices";
+    const [book, v] = await Promise.all([api(bookPath(id)), api(bookPath(id) + "/voices"), loadQueue()]);
+    if (seq !== viewSeq || location.hash !== hash) return;
     rerender = () => showVoices(id);
     const job = v.job;
     const active = job.state === "queued" || job.state === "running";
@@ -768,1582 +2815,129 @@
     bar.hidden = !(job.state === "running" && job.total);
     bar.max = Math.max(job.total || 0, 1);
     bar.value = job.done || 0;
-    const missing = v.characters.some(
-      (m) => !m.rounds.length || m.rounds.some((r) => r.candidates.some((c) => !c.ready && !c.failed)),
-    );
-    const button = $("#voices-toggle");
-    button.hidden = !active && !missing;
-    button.textContent = active ? t("voicesStop") : v.characters.some((m) => m.rounds.length) ? t("voicesContinue") : t("voicesStart");
-    button.onclick = async () => {
-      button.disabled = true;
+    const missing = v.characters.some((m) => !m.rounds.length || m.rounds.some((r) => r.candidates.some((c) => !c.ready && !c.failed)));
+    const toggle = $("#voices-toggle");
+    toggle.hidden = !active && !missing;
+    toggle.textContent = active ? t("voicesStop") : v.characters.some((m) => m.rounds.length) ? t("voicesContinue") : t("voicesStart");
+    toggle.onclick = async () => {
+      toggle.disabled = true;
       try {
         await voicePost(id, "", { action: active ? "stop" : "start" });
         await showVoices(id, true);
       } catch (err) {
         fail(err);
       } finally {
-        button.disabled = false;
+        toggle.disabled = false;
       }
     };
     // A refresh keeps the list while the user is typing a description or a clip plays.
     const typing = [...document.querySelectorAll("#voices-list textarea")].some((a) => a.value.trim());
     force = force || pendingForce;
-    if (force) stopAudio();
-    if (force || $("#view-voices").hidden || voicesShown !== id || (!typing && !playing)) {
+    if (force) stopVoiceAudio();
+    if (force || $("#view-voices").hidden || voicesShown !== id || (!typing && !playingButton)) {
       $("#voices-list").replaceChildren(...v.characters.map((m) => voiceItem(id, m)));
       voicesStale = false;
       pendingForce = false;
-    } else {
-      voicesStale = true;
-    }
+    } else voicesStale = true;
     voicesShown = id;
-    show("voices", t("voicesTitle") + " · " + book.title, ["#/book/" + id, "backBook"]);
+    show("voices", t("voicesTitle") + " · " + book.title, ["#/studio/" + id, "backBook"]);
     if (active) scheduleVoicePoll(id);
   }
 
-  // --- chapter audio --------------------------------------------------------------
+  // --- Me ---------------------------------------------------------------------------------
 
-  function clock(seconds) {
-    const s = Math.round(seconds);
-    const h = Math.floor(s / 3600);
-    const m = Math.floor((s % 3600) / 60);
-    const pad = (n) => String(n).padStart(2, "0");
-    return (h ? h + ":" + pad(m) : String(m)) + ":" + pad(s % 60);
+  async function showMe() {
+    rerender = showMe;
+    $("#me-paired").textContent = t("webPaired", { host: location.host });
+    $("#lang").value = lang;
+    show("me", t("tabMe"));
+    loadTrash();
   }
 
-  function chapterName(ch) {
-    return ch.kind === "preamble" ? t("preamble") : ch.kind === "whole" ? t("wholeBook") : ch.title;
-  }
-
-  const chapterTitle = (ch) =>
-    ch.kind === "preamble" ? t("preamble") : ch.kind === "whole" ? t("wholeBook") : ch.title;
-
-  function renderRender(id, book) {
-    const r = book.render;
-    const card = $("#render-card");
-    card.hidden = book.attribution.chapters_done === 0;
-    if (card.hidden) return;
-    const job = r.job;
-    const active = job.state === "queued" || job.state === "running";
-    const first = book.chapters.find((c) => c.index === r.first);
-    const has = (c) => c.audio_seconds !== null && c.audio_seconds !== undefined;
-    const firstReady = Boolean(first && has(first));
-    const ready = book.chapters.filter(has).length;
-    const state = $("#render-state");
-    if (job.state === "failed") state.textContent = t("render.failed", { error: voiceError(job.error) });
-    else if (job.state === "queued" && queue && queue.paused) state.textContent = t("voices.paused");
-    else if (job.state === "running" && job.total)
-      state.textContent = t("render.running", { done: fmt(job.done || 0), total: fmt(job.total) });
-    else if (active) state.textContent = t("render.queued");
-    else if (r.approved) state.textContent = t("renderBook", { done: fmt(ready), total: fmt(book.chapters.length) });
-    else state.textContent = firstReady ? t("render.first", { name: chapterTitle(first) }) : t("render.none");
-    state.classList.toggle("warn", job.state === "failed");
-    const bar = $("#render-progress");
-    bar.hidden = !(job.state === "running" && job.total);
-    bar.max = Math.max(job.total || 0, 1);
-    bar.value = job.done || 0;
-    $("#render-help").textContent = r.approved
-      ? t("renderHelpAhead")
-      : t("renderHelp", { name: first ? chapterTitle(first) : "" });
-    const listen = $("#render-listen");
-    listen.hidden = !(firstReady && first.audio_seconds > 0);
-    listen.href = "#/book/" + id + "/play/" + r.first;
-    listen.textContent = t("renderListen");
-    const toggle = $("#render-toggle");
-    // Missing: not rendered yet, or rendered before a voice was picked anew.
-    const behind = (c) => c.attributed && (!has(c) || c.audio_stale);
-    const missing = r.approved ? book.chapters.some(behind) : !firstReady || first.audio_stale;
-    toggle.hidden = !active && !missing;
-    toggle.textContent = active
-      ? t("voicesStop")
-      : r.approved
-        ? t("voicesContinue")
-        : firstReady
-          ? t("renderAgain")
-          : t("renderStart");
-    const post = async (button, action) => {
-      button.disabled = true;
+  async function loadTrash() {
+    const msg = $("#trash-msg");
+    let books;
+    try {
+      books = validTrash(await api("/api/trash"));
+    } catch (err) {
+      if (err.status === 401) return fail(err);
+      msg.textContent = errorText(err);
+      return;
+    }
+    if (shown !== "me") return;
+    const size = books.reduce((n, b) => n + b.size, 0);
+    $("#trash-help").textContent = books.length > 0 ? t("trashHelp", { size: byteSize(size) }) : t("trashNone");
+    $("#trash-empty").hidden = books.length === 0;
+    $("#trash-empty").onclick = async () => {
+      if (!confirm(t("trashEmptyConfirm", { n: fmt(books.length) }))) return;
+      $("#trash-empty").disabled = true;
       try {
-        await api("/api/books/" + encodeURIComponent(id) + "/render", { method: "POST", body: { action } });
-        await showBook(id);
+        // The books counted in the question, not whatever the trash holds by now (books
+        // deleted meanwhile from another device stay). All of them, at most 900 per
+        // request; a book still in use (409) does not keep the later requests from going.
+        await inBatches(
+          books.map((b) => b.id),
+          MAX_PER_REQUEST,
+          (ids) => api("/api/trash/empty", { method: "POST", body: { books: ids } }),
+          (err) => err.status === 409,
+        );
+        msg.textContent = t("trashEmptied");
       } catch (err) {
-        fail(err);
+        if (err.status === 401) return fail(err);
+        msg.textContent = errorText(err);
       } finally {
-        button.disabled = false;
+        $("#trash-empty").disabled = false;
       }
+      loadTrash();
     };
-    toggle.onclick = () => post(toggle, active ? "stop" : r.approved ? "approve" : "start");
-    const approveButton = $("#render-approve");
-    approveButton.hidden = !firstReady || r.approved;
-    approveButton.textContent = t("renderApprove");
-    approveButton.onclick = () => post(approveButton, "approve");
-  }
-
-  // --- the book's position ----------------------------------------------------------
-
-  // One position per book, shared with the phone: {chapter, paragraph, offset, seconds,
-  // updated}. The laptop keeps the one with the newest "updated" (the clock of whoever
-  // set it); localStorage holds a mirror under "bookpos:<id>" for when the laptop cannot
-  // be reached.
-  const told = new Map(); // book id -> "updated" of the position the laptop has or is being sent
-  const readingTimes = new Map(); // where a paragraph set by reading is in its chapter's audio
-  let lastPush = 0;
-
-  function validPosition(data) {
-    if (!data || typeof data !== "object") return null;
-    const count = (v, max) => Number.isInteger(v) && v >= 0 && v <= max;
-    const seconds = data.seconds ?? null;
-    if (seconds !== null && !(typeof seconds === "number" && seconds >= 0 && seconds < 1e7)) return null;
-    if (!count(data.chapter, 999999) || !count(data.paragraph, 1e6) || !count(data.offset, 1e6)) return null;
-    if (!count(data.updated, Number.MAX_SAFE_INTEGER)) return null;
-    return {
-      chapter: data.chapter,
-      paragraph: data.paragraph,
-      offset: data.offset,
-      seconds,
-      updated: data.updated,
-    };
-  }
-
-  function readMirror(id) {
-    try {
-      return validPosition(JSON.parse(localStorage.getItem("bookpos:" + id) || "null"));
-    } catch {
-      return null;
-    }
-  }
-
-  // localStorage full or turned off: the value is not kept, and nothing throws. Returns
-  // whether it was kept.
-  function keep(key, value) {
-    try {
-      localStorage.setItem(key, value);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  function writeMirror(id, pos) {
-    keep("bookpos:" + id, JSON.stringify(pos));
-  }
-
-  // The user is at this place now. Its time is later than the one it replaces, so it
-  // also wins over a position taken from the laptop when this clock is behind.
-  // sure false: a place taken without knowing the laptop's (it did not answer in time).
-  // It is only just later than the one it replaces, so any position the laptop holds
-  // that is newer than this browser's last one still wins over it.
-  // offset: how far into the paragraph, in characters. The reader knows; the player,
-  // which has the second instead, leaves it at 0.
-  function movePosition(id, chapter, paragraph, seconds, sure = true, offset = 0) {
-    const prev = readMirror(id);
-    const after = (prev ? prev.updated : 0) + 1;
-    writeMirror(id, { chapter, paragraph, offset, seconds, updated: sure ? Math.max(Date.now(), after) : after });
-  }
-
-  // A view's requests, with the laptop's position for the book asked for alongside them
-  // and added to their answers (null: it has none). The position is waited for as long
-  // as the others take, or a moment when they are quicker, and is undefined when it has
-  // not come by then: a slow laptop must not hold the page or the audio back.
-  async function withPosition(id, requests) {
-    let server;
-    const asked = api("/api/books/" + encodeURIComponent(id) + "/position").then(
-      (answer) => {
-        server = validPosition(answer && answer.position);
-      },
-      () => {},
-    );
-    const moment = new Promise((done) => setTimeout(done, 1500));
-    const answers = await Promise.all(requests);
-    await Promise.race([asked, moment]);
-    // Last: the position once it has come after all (undefined if it never does).
-    return [...answers, server, asked.then(() => server)];
-  }
-
-  // The newer of the laptop's position and the mirror, which holds it from then on.
-  function newestPosition(id, server) {
-    const mirror = readMirror(id);
-    if (!server || (mirror && mirror.updated > server.updated)) return mirror;
-    if (!mirror || server.updated > mirror.updated) writeMirror(id, server);
-    told.set(id, server.updated);
-    return server;
-  }
-
-  // Sends the mirror to the laptop unless it has it already. The laptop answers with the
-  // position it keeps. When that is a newer one, set on the phone, the mirror takes it
-  // and the caller gets it, to put right what it showed by the older one; else null.
-  async function pushPosition(id) {
-    const sent = readMirror(id);
-    if (!sent || told.get(id) === sent.updated) return null;
-    told.set(id, sent.updated);
-    lastPush = Date.now();
-    let server;
-    try {
-      const answer = await api("/api/books/" + encodeURIComponent(id) + "/position", {
-        method: "POST",
-        body: sent,
-        keepalive: true,
-      });
-      server = validPosition(answer && answer.position);
-    } catch (err) {
-      // Not reached: it goes again with the next one. Refused (the book was split anew
-      // and has no such chapter): sending it again would not help.
-      if (err.status !== 400 && err.status !== 422 && told.get(id) === sent.updated) told.delete(id);
-      return null;
-    }
-    const current = readMirror(id);
-    // The user moved while the request was under way: that is newer than the answer.
-    if (!server || !current || current.updated !== sent.updated) return null;
-    writeMirror(id, server);
-    told.set(id, server.updated);
-    return server.updated > sent.updated ? server : null;
-  }
-
-  // The paragraph a run or unit key ("p.s") points into; 0 if the key is not one.
-  function paragraphOf(key) {
-    const p = Number.parseInt(String(key ?? "").split(".")[0], 10);
-    return Number.isInteger(p) && p >= 0 ? p : 0;
-  }
-
-  // Where in a chapter's audio a paragraph starts: its first run, else the next one read.
-  function paragraphStart(runs, paragraph) {
-    const run = runs.find((r) => paragraphOf(r.key) >= paragraph);
-    return run ? run.start : 0;
-  }
-
-  // The book page's way into the reader. It opens at the book's position, so it names
-  // the chapter that is in.
-  function renderRead(id, ch) {
-    const link = $("#book-read");
-    link.href = "#/book/" + id + "/read";
-    link.textContent = ch ? t("readContinue", { name: chapterName(ch) }) : t("readOpen");
-    link.hidden = false;
-  }
-
-  // The book page's link back to where the user stopped, on this browser or on the phone.
-  function renderContinue(id, book, pos) {
-    const link = $("#book-continue");
-    const ch = pos && book.chapters.find((c) => c.index === pos.chapter);
-    renderRead(id, ch);
-    link.hidden = true;
-    if (!ch || !(ch.audio_seconds > 0)) return;
-    const offer = (seconds) => {
-      link.href = "#/book/" + id + "/play/" + ch.index;
-      link.textContent = t("continueAt", { name: chapterName(ch), time: clock(Math.floor(seconds)) });
-      link.hidden = false;
-    };
-    if (pos.seconds !== null) return offer(pos.seconds);
-    // Set by reading on the phone: the time is where that paragraph is read, looked up
-    // once in the chapter's lines.
-    const key = [id, ch.index, ch.audio_seconds, pos.paragraph].join(":");
-    if (readingTimes.has(key)) return offer(readingTimes.get(key));
-    const seq = viewSeq;
-    api("/api/books/" + encodeURIComponent(id) + "/chapters/" + ch.index + "/lines").then(
-      (lines) => {
-        readingTimes.set(key, paragraphStart(lines.runs, pos.paragraph));
-        if (seq === viewSeq && location.hash === "#/book/" + id) offer(readingTimes.get(key));
-      },
-      () => {},
-    );
-  }
-
-  // --- player -----------------------------------------------------------------------
-
-  // The player: one chapter's audio under its whole text. The line being read is
-  // highlighted and kept in view, and tapping a line plays from it. "Flag this line"
-  // offers a new take of the line or another speaker for a quote in it.
-  const chapterAudio = $("#play-audio");
-  const textBox = $("#play-lines");
-  const RATES = [0.8, 1, 1.15, 1.3, 1.5];
-  const SLEEP_MINUTES = [15, 30, 45, 60];
-  const SAVE_EVERY_MS = 3000;
-  const PUSH_EVERY_MS = 30000; // the laptop hears of the position this often while playing
-  const TAG_COLOURS = 8; // .tag-0 to .tag-7 in style.css
-  const SCROLL_KEYS = ["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "];
-  const PLAY_HASH = /^#\/book\/([0-9a-f]{12})\/play\/(\d{1,6})$/; // a chapter in the player
-  const calm = matchMedia("(prefers-reduced-motion: reduce)");
-  // {id, index, book, lines, pieces, run} of the player view. pieces: per run, the spans
-  // of text it reads. run: the number of the highlighted run, -1 for none.
-  let playing_ = null;
-  let flagRun = null;
-  let lastSave = 0;
-  // {at, play} while the audio is not loaded: from a src change until its position is
-  // restored, or with `failed` set after the audio did not come, until it is asked for again.
-  let restore = null;
-  let saved = null; // {id, index, seconds}: the place this player last recorded or resumed at
-  let following = true; // the text scrolls along with the reading
-  let ownScroll = null; // where the text is scrolling to by the player's own doing
-  let gliding = false; // ... in a smooth scroll, which the browser may take its time over
-  let settle = null;
-  let scrubbing = false; // the user holds the scrubber: the audio must not move it
-  let sleep = null; // {until, minutes} or {end: true}; not kept when the page reloads
-  let sleepTick = null;
-  let playingSince = null; // when the playing that goes on now began, null once it has stopped
-  let advancing = false; // a chapter ended, and the one after it is being opened to play on
-
-  const cents = (seconds) => Math.round(seconds * 100) / 100;
-
-  // The time the player is at; while a chapter is not loaded, the place it will start from.
-  const playTime = () => (restore ? restore.at : chapterAudio.currentTime);
-
-  // Whether it plays, or will as soon as the chapter has loaded.
-  // Audio that has played out does not play, whether or not this browser calls it paused.
-  const playsNow = () => (restore ? restore.play : !chapterAudio.paused && !chapterAudio.ended);
-
-  const onChapter = (id, index) => Boolean(playing_ && playing_.id === id && playing_.index === index);
-
-  function playLength() {
-    return Number.isFinite(chapterAudio.duration) ? chapterAudio.duration : playing_.lines.seconds || 0;
-  }
-
-  const playable = (chapter) => chapter.audio_seconds > 0;
-
-  // Where a chapter is in its book, and the nearest chapter with audio each way (a
-  // chapter with nothing to read is skipped).
-  function neighbours(book, index) {
-    const pos = book.chapters.findIndex((c) => c.index === index);
-    return {
-      pos,
-      prev: book.chapters.slice(0, pos).reverse().find(playable),
-      next: book.chapters.slice(pos + 1).find(playable),
-    };
-  }
-
-  function posKey(id, index) {
-    return "pos:" + id + ":" + index;
-  }
-
-  // The run being read at a time: the last one that has started (a gap between two runs
-  // belongs to the earlier one). -1 before the first.
-  function runIndex(lines, time) {
-    let lo = 0;
-    let hi = lines.runs.length - 1;
-    let found = -1;
-    while (lo <= hi) {
-      const mid = (lo + hi) >> 1;
-      if (lines.runs[mid].start <= time) {
-        found = mid;
-        lo = mid + 1;
-      } else hi = mid - 1;
-    }
-    return found;
-  }
-
-  function runAt(lines, time) {
-    return lines.runs[runIndex(lines, time)] || null;
-  }
-
-  function speakerName(lines, idOrNarrator) {
-    if (!idOrNarrator || idOrNarrator === "narrator") return t("narrator");
-    return idOrNarrator
-      .split("+")
-      .map((x) => lines.names[x] || x)
-      .join("+");
-  }
-
-  // how: "tick" while playing (written at most every 3 s, the laptop told at most every
-  // 30 s), "now" after a seek, "push" to tell the laptop at once.
-  function savePosition(how) {
-    if (!playing_) return;
-    // While the audio is not loaded, the place is the one it will start from.
-    if (!restore) {
-      if (chapterAudio.readyState < 1 || chapterAudio.ended) return;
-      if (chapterAudio.currentTime >= chapterAudio.duration - 0.5) return; // finished: "ended" places the book
-    }
-    if (how === "tick" && Date.now() - lastSave < SAVE_EVERY_MS) return;
-    lastSave = Date.now();
-    const { id, index, lines } = playing_;
-    const time = playTime();
-    const seconds = cents(time);
-    // Only a move is written. A chapter left paused must not come back with a later
-    // time and replace a position the phone has set since.
-    if (!saved || saved.id !== id || saved.index !== index || saved.seconds !== seconds) {
-      const run = runAt(lines, time) || lines.runs[0];
-      movePosition(id, index, paragraphOf(run && run.key), seconds);
-      saved = { id, index, seconds };
-    }
-    if (how === "push" || Date.now() - lastPush >= PUSH_EVERY_MS) pushPosition(id);
-  }
-
-  // Where a chapter being opened starts: at the book's position when that is in this
-  // chapter, else at its beginning, which then becomes the book's position.
-  function resumeAt(id, index, lines, server) {
-    const old = localStorage.getItem(posKey(id, index));
-    localStorage.removeItem(posKey(id, index));
-    const hadMirror = readMirror(id) !== null;
-    const pos = newestPosition(id, server);
-    let at;
-    if (pos && pos.chapter === index) {
-      at = pos.seconds ?? paragraphStart(lines.runs, pos.paragraph);
-    } else {
-      // A time kept per chapter by an older version of this page is used once, when
-      // this browser has no position for the book yet.
-      const kept = hadMirror ? 0 : Number(old);
-      at = kept > 0 && kept < 1e7 ? kept : 0;
-      const run = runAt(lines, at) || lines.runs[0];
-      movePosition(id, index, paragraphOf(run && run.key), cents(at), server !== undefined);
-    }
-    // The laptop's answer may be a newer position set on the phone, when its own did
-    // not come in time for the above (then the mirror is sent also when the laptop has
-    // had it before, to hear what it holds). The player goes there, unless the listener
-    // has started it meanwhile. (Once they have chosen a place themselves, none comes.)
-    if (server === undefined) told.delete(id);
-    pushPosition(id).then((newer) => {
-      if (!newer || newer.chapter !== index || !onChapter(id, index) || playsNow()) return;
-      const to = newer.seconds ?? paragraphStart(playing_.lines.runs, newer.paragraph);
-      saved = { id, index, seconds: cents(to) };
-      seekTo(to);
-    });
-    return at;
-  }
-
-  function closeFlag() {
-    $("#flag-box").hidden = true;
-    flagRun = null;
-  }
-
-  function leavePlayer() {
-    chapterAudio.onloadedmetadata = null; // no late seek or autoplay in another view
-    savePosition("push");
-    if (restore) {
-      playing_ = null; // not loaded: reopening asks for the audio again
-      restore = null;
-    }
-    if (!chapterAudio.paused) chapterAudio.pause();
-    advancing = false;
-    notePlaying();
-    closeFlag();
-    if (chaptersBox.open) chaptersBox.close();
-  }
-
-  // --- the chapter's text -----------------------------------------------------------
-
-  // One colour per speaker, the same every time: picked by hashing the id (FNV-1a, as
-  // the phone app does, so a speaker has the same colour there).
-  function tagColour(id) {
-    let hash = 2166136261;
-    for (let i = 0; i < id.length; i++) {
-      hash ^= id.charCodeAt(i);
-      hash = Math.imul(hash, 16777619);
-    }
-    return (hash >>> 0) % TAG_COLOURS;
-  }
-
-  // Builds the chapter's text, once per lines object: every paragraph in order, as plain
-  // text where nothing is read, and as pieces (spans that know their run) where a run
-  // reads it. Returns the pieces of each run.
-  function renderText(lines, heading) {
-    const pieces = lines.runs.map(() => []);
-    const read = new Map(); // paragraph -> the units read from it, in reading order
-    lines.runs.forEach((run, r) => {
-      for (const unit of run.units) {
-        const p = paragraphOf(unit.key);
-        if (!read.has(p)) read.set(p, []);
-        read.get(p).push({ r, run, unit });
-      }
-    });
-    // Without the chapter's text (an older laptop): the paragraphs the runs read from.
-    const paragraphs = Array.isArray(lines.paragraphs)
-      ? lines.paragraphs.map((text, p) => [p, String(text ?? "")])
-      : [...read.keys()].map((p) => [p, null]);
-    $("#play-paras").replaceChildren(
-      ...paragraphs.map(([p, text]) => {
-        const el = document.createElement(p === 0 && heading ? "h2" : "p");
-        const units = read.get(p) || [];
-        const chars = Array.from(text ?? ""); // unit offsets count code points, not UTF-16 units
-        let last = null; // the speaker tagged last, while their pieces follow one another
-        const piece = ({ r, run, unit }, content) => {
-          // A character's own voice reads it: say whose, once for pieces in a row.
-          const who = run.voice !== "narrator" && unit.speaker !== "narrator" ? unit.speaker : null;
-          if (who && who !== last) {
-            const tag = document.createElement("span");
-            tag.className = "tag tag-" + tagColour(who);
-            tag.dataset.run = r;
-            // The word joiner keeps the tag on the line of the text it names.
-            tag.textContent = speakerName(lines, who) + "\u2060";
-            el.append(tag);
+    $("#trash-list").hidden = books.length === 0;
+    $("#trash-list").replaceChildren(
+      ...books.map((b) => {
+        const li = el("li", "trash-row");
+        const text = el("div", "trash-text");
+        const when = b.deleted ? t("trashDeletedOn", { date: new Date(b.deleted).toLocaleDateString(lang) }) : "";
+        text.append(el("strong", "", b.title || b.id), el("span", "muted", [when, byteSize(b.size)].filter(Boolean).join(" · ")));
+        const restore = button(t("trashRestore"), async () => {
+          restore.disabled = true;
+          try {
+            await api("/api/trash/" + b.id + "/restore", { method: "POST" });
+            msg.textContent = t("trashRestored", { title: b.title || b.id });
+          } catch (err) {
+            if (err.status === 401) return fail(err);
+            msg.textContent = errorText(err);
           }
-          last = who;
-          const span = document.createElement("span");
-          span.className = "piece";
-          span.dataset.run = r;
-          span.textContent = content;
-          el.append(span);
-          return span;
-        };
-        const spans = units.every(({ unit }) => Number.isInteger(unit.start) && Number.isInteger(unit.end));
-        if (units.length > 0 && (text === null || !spans)) {
-          // The book's text changed after the analysis (or there is none), so where the
-          // units lie is not known: the paragraph is shown as its runs read it, each a
-          // piece of its own. (A run never reads from two paragraphs.)
-          const firsts = units.filter((u, n) => units.findIndex((v) => v.r === u.r) === n);
-          const said = firsts.filter((u) => u.run.text);
-          for (const u of said) pieces[u.r].push(piece(u, String(u.run.text)));
-          if (said.length === 0 && text) pieces[units[0].r].push(piece(units[0], text));
-          return el;
-        }
-        // Whatever the spans say, every character is shown once: a span is cut back to
-        // what the ones before it left, and text no unit covers stays plain.
-        let done = 0;
-        for (const part of [...units].sort((x, y) => x.unit.start - y.unit.start)) {
-          const from = Math.min(Math.max(part.unit.start, done), chars.length);
-          const to = Math.min(Math.max(part.unit.end, from), chars.length);
-          if (to <= from) continue;
-          if (from > done) el.append(chars.slice(done, from).join(""));
-          pieces[part.r].push(piece(part, chars.slice(from, to).join("")));
-          done = to;
-        }
-        if (done < chars.length) el.append(chars.slice(done).join(""));
-        return el;
-      }),
-    );
-    expectLayoutScroll();
-    return pieces;
-  }
-
-  // The player scrolls the text itself, to `top`: until it is there, scroll events are
-  // not the user's. No clock decides that: in a background tab the events come late,
-  // all at once when the page is shown again.
-  function expectScroll(top, glide = false) {
-    ownScroll = top;
-    gliding = glide && top !== null;
-    clearTimeout(settle);
-    settle = null;
-  }
-
-  function endOwnScroll() {
-    expectScroll(null);
-  }
-
-  // The text was laid out anew (its area changed size, the tags came or went): the
-  // browser may move it by itself, right away or not at all.
-  function expectLayoutScroll() {
-    expectScroll(textBox.scrollTop);
-    settle = setTimeout(endOwnScroll, 1000);
-  }
-
-  // Puts the start of the run being read a third of the way down the text area (the
-  // top of the chapter while nothing is read yet). A run with no text on the page
-  // leaves the text where it is.
-  function scrollToRun(smooth) {
-    if (!playing_) return;
-    const first = (playing_.pieces[playing_.run] || [])[0];
-    if (playing_.run >= 0 && !first) return;
-    const want = first
-      ? textBox.scrollTop +
-        first.getBoundingClientRect().top -
-        textBox.getBoundingClientRect().top -
-        textBox.clientHeight / 3
-      : 0;
-    const top = Math.round(Math.max(0, Math.min(want, textBox.scrollHeight - textBox.clientHeight)));
-    if (Math.abs(top - textBox.scrollTop) < 1) return;
-    const glide = smooth && !document.hidden && !calm.matches;
-    expectScroll(top, glide);
-    textBox.scrollTo({ top, behavior: glide ? "smooth" : "auto" });
-  }
-
-  // Within two pixels: the text may stop a fraction short of where it was sent.
-  const scrolledThere = () => ownScroll !== null && Math.abs(textBox.scrollTop - ownScroll) < 2;
-
-  textBox.addEventListener(
-    "scroll",
-    () => {
-      if (ownScroll !== null) {
-        // The player's own. It is over when the browser says the text has come to rest
-        // where it was heading ("scrollend"). Failing that, a while after it last
-        // moved: soon when it is there and this browser has no such event, else after
-        // a second (something cut it short).
-        clearTimeout(settle);
-        settle = null;
-        const there = scrolledThere();
-        // A smooth scroll that stands still on its way has not ended: the browser stops
-        // moving it while the page is not shown, and goes on afterwards. Where the
-        // browser tells when a scroll ends, only that ends it (or the user's hand, or
-        // the next line).
-        if (gliding && !there && "onscrollend" in window) return;
-        const soon = there && !("onscrollend" in window);
-        settle = setTimeout(endOwnScroll, soon ? 300 : 1000);
-      } else if (following) {
-        // The user scrolled away to read elsewhere: stay there.
-        following = false;
-        $("#play-follow").hidden = false;
-      }
-    },
-    { passive: true },
-  );
-  // An end somewhere else is not this scroll's: it may be that of the one before, told
-  // late, when the next line has already sent the text on. (A scroll that never gets
-  // there stays the player's until the next line, or the user's hand, ends it.)
-  textBox.addEventListener("scrollend", () => {
-    if (scrolledThere()) endOwnScroll();
-  });
-  // The user's hand is on the text: whatever scrolls from here on is their doing, also
-  // in the middle of one of the player's own scrolls.
-  textBox.addEventListener("wheel", endOwnScroll, { passive: true });
-  textBox.addEventListener("touchmove", endOwnScroll, { passive: true });
-  textBox.addEventListener("keydown", (ev) => {
-    if (SCROLL_KEYS.includes(ev.key)) endOwnScroll();
-  });
-  textBox.addEventListener("pointerdown", (ev) => {
-    if (ev.target === textBox && ev.offsetX >= textBox.clientWidth) endOwnScroll(); // the scrollbar
-  });
-  // A note or the flag box came or went, or the phone was turned.
-  new ResizeObserver(() => {
-    expectLayoutScroll();
-    if (following) showNow(true, false);
-  }).observe(textBox);
-
-  // Highlights the run being read and shows the time. scroll: also bring the run into
-  // view when it is still the same one.
-  function showNow(scroll = false, smooth = true) {
-    if (!playing_) return;
-    const time = playTime();
-    const run = runIndex(playing_.lines, time);
-    if (run !== playing_.run) {
-      for (const el of playing_.pieces[playing_.run] || []) el.classList.remove("now");
-      for (const el of playing_.pieces[run] || []) el.classList.add("now");
-      playing_.run = run;
-      scroll = true;
-    }
-    if (scroll && following) scrollToRun(smooth);
-    $("#play-flag").disabled = run < 0;
-    $("#play-next-line").disabled = run >= playing_.lines.runs.length - 1;
-    const seek = $("#play-seek");
-    seek.max = String(playLength());
-    $("#play-total").textContent = clock(playLength());
-    if (scrubbing) return;
-    seek.value = String(time);
-    seek.setAttribute("aria-valuetext", clock(Math.floor(time)));
-    $("#play-elapsed").textContent = clock(Math.floor(time));
-  }
-
-  // The user asked for the line being read: show it, and keep it in view from now on.
-  function follow(smooth = true) {
-    following = true;
-    $("#play-follow").hidden = true;
-    showNow(true, smooth);
-  }
-
-  // --- controls ---------------------------------------------------------------------
-
-  function showPlayState() {
-    $("#play-toggle").textContent = playsNow() ? t("playPause") : t("playPlay");
-  }
-
-  // Keeps `playingSince`. The silence before a chapter that follows another by itself,
-  // or while one that will play loads, is not a stop: the same playing goes on.
-  function notePlaying() {
-    if (!advancing && !playsNow()) playingSince = null;
-    else if (playingSince === null) playingSince = Date.now();
-  }
-
-  // Asks for the chapter's audio, to start at `at` and, with `play`, to play from there.
-  // The place is restored once the audio's length is known.
-  function loadAudio(at, play) {
-    const { id, index, lines } = playing_;
-    restore = { at, play };
-    $("#play-error").hidden = true;
-    chapterAudio.onloadedmetadata = () => {
-      chapterAudio.onloadedmetadata = null;
-      const start = restore;
-      restore = null;
-      if (location.hash !== "#/book/" + id + "/play/" + index) {
-        playing_ = null; // left meanwhile: reopening loads it again
-        return;
-      }
-      const to = Math.min(start.at, Math.max(0, chapterAudio.duration - 0.5));
-      if (to > 0) chapterAudio.currentTime = to;
-      saved = { id, index, seconds: cents(to) };
-      if (start.play) letPlay();
-      notePlaying(); // it may not have been let to play
-      showPlayState();
-      showNow();
-    };
-    chapterAudio.src =
-      "/api/books/" + encodeURIComponent(id) + "/chapters/" + index + "/audio?v=" + lines.signature;
-  }
-
-  // Plays. When the browser refuses (a page in the background may not start audio by
-  // itself), what is shown and counted follows what the audio really does.
-  function letPlay() {
-    chapterAudio.play().catch(() => {
-      notePlaying();
-      showPlayState();
-    });
-  }
-
-  function startPlaying() {
-    if (!restore) letPlay();
-    else if (restore.failed) loadAudio(restore.at, true); // the audio did not come: ask again
-    else restore.play = true;
-    notePlaying();
-    showPlayState();
-  }
-
-  function stopPlaying() {
-    if (restore) restore.play = false; // nor does a chapter still loading start
-    chapterAudio.pause();
-    notePlaying();
-    showPlayState();
-  }
-
-  function seekTo(time) {
-    if (!playing_) return;
-    const to = Math.max(0, Math.min(time, playLength() - 0.1));
-    if (restore) {
-      // Not loaded: it starts there. No "seeked" will come to record the place by.
-      restore.at = to;
-      savePosition("now");
-    } else chapterAudio.currentTime = to;
-    showNow();
-  }
-
-  function playFrom(time) {
-    seekTo(time);
-    startPlaying();
-    follow();
-  }
-
-  // One listener for the whole text: a tap on a piece, or on its speaker's tag, plays
-  // from the start of its run.
-  $("#play-paras").addEventListener("click", (ev) => {
-    const el = ev.target.closest("[data-run]");
-    const run = el && playing_ && playing_.lines.runs[Number(el.dataset.run)];
-    if (!run || !getSelection().isCollapsed) return; // the user is selecting text, not tapping
-    playFrom(run.start);
-  });
-
-  $("#play-follow").addEventListener("click", () => follow());
-
-  // "Read from here": the reader opens at the book's position, which the player records
-  // as it is left. It takes the player's place in the history: Back from the reader goes
-  // where the player was entered from, never to this chapter's player again, which would
-  // open it anew and move the book's position to its start if the reader has gone on.
-  $("#play-read").addEventListener("click", () => {
-    if (playing_) location.replace("#/book/" + playing_.id + "/read");
-  });
-
-  $("#play-toggle").addEventListener("click", () => {
-    if (!playing_) return;
-    if (playsNow()) stopPlaying();
-    else startPlaying();
-  });
-
-  $("#play-back15").addEventListener("click", () => seekTo(playTime() - 15));
-  $("#play-fwd15").addEventListener("click", () => seekTo(playTime() + 15));
-
-  $("#play-prev-line").addEventListener("click", () => {
-    if (!playing_) return;
-    const { runs } = playing_.lines;
-    const time = playTime();
-    const r = runIndex(playing_.lines, time);
-    // Well into the line: back to its start. At its start: the line before it.
-    if (r >= 0) seekTo(runs[time - runs[r].start > 2 || r === 0 ? r : r - 1].start);
-    follow();
-  });
-
-  $("#play-next-line").addEventListener("click", () => {
-    if (!playing_) return;
-    const next = playing_.lines.runs[runIndex(playing_.lines, playTime()) + 1];
-    if (next) seekTo(next.start);
-    follow();
-  });
-
-  const scrub = $("#play-seek");
-  scrub.addEventListener("input", () => {
-    scrubbing = true;
-    $("#play-elapsed").textContent = clock(Math.floor(Number(scrub.value)));
-  });
-  // The hold on the scrubber is over: the audio goes where the thumb was left, or with
-  // `drop` the thumb goes back to the audio. Whichever event says so first counts, as
-  // "change" alone cannot be waited for: none comes when the thumb is let go on the
-  // value it was picked up at.
-  function endScrub(drop) {
-    if (!scrubbing) return;
-    scrubbing = false;
-    if (drop) showNow();
-    else seekTo(Number(scrub.value));
-  }
-  for (const type of ["change", "pointerup", "touchend"]) scrub.addEventListener(type, () => endScrub(false));
-  for (const type of ["pointercancel", "touchcancel", "blur"]) scrub.addEventListener(type, () => endScrub(true));
-
-  function option(value, text) {
-    const el = document.createElement("option");
-    el.value = value;
-    el.textContent = text;
-    return el;
-  }
-
-  const rateBox = $("#play-rate");
-  rateBox.replaceChildren(...RATES.map((r) => option(String(r), r + "×")));
-  function setRate(rate) {
-    // The default too: loading the next chapter resets the rate to it.
-    chapterAudio.defaultPlaybackRate = rate;
-    chapterAudio.playbackRate = rate;
-    rateBox.value = String(rate);
-  }
-  const keptRate = Number(localStorage.getItem("rate"));
-  setRate(RATES.includes(keptRate) ? keptRate : 1);
-  rateBox.addEventListener("change", () => {
-    const rate = Number(rateBox.value);
-    if (!RATES.includes(rate)) return;
-    setRate(rate);
-    keep("rate", String(rate));
-  });
-
-  const tagsBox = $("#play-tags");
-  tagsBox.checked = localStorage.getItem("speakerTags") !== "0";
-  function showTags() {
-    textBox.classList.toggle("no-tags", !tagsBox.checked);
-    expectLayoutScroll();
-    if (following) showNow(true, false);
-  }
-  showTags();
-  tagsBox.addEventListener("change", () => {
-    keep("speakerTags", tagsBox.checked ? "1" : "0");
-    showTags();
-  });
-
-  // --- sleep timer ------------------------------------------------------------------
-
-  const sleepBox = $("#play-sleep");
-
-  function showSleepLeft() {
-    const left = $("#play-sleep-left");
-    left.hidden = !sleep;
-    if (!sleep) return;
-    if (sleep.end) {
-      left.textContent = t("sleepAtChapterEnd");
-      return;
-    }
-    // As m:ss, the minutes not folded into hours (60:00).
-    const seconds = Math.max(0, Math.ceil((sleep.until - Date.now()) / 1000));
-    const time = Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
-    left.textContent = t("sleepLeft", { time });
-  }
-
-  function showSleep() {
-    sleepBox.value = !sleep ? "off" : sleep.end ? "end" : String(sleep.minutes);
-    showSleepLeft();
-  }
-
-  // The choices are named in the page's language: built with the view, and again only
-  // when the language changes (a refresh must not close the list under the user's finger).
-  function renderSleep() {
-    if (sleepBox.dataset.lang === lang) return;
-    sleepBox.dataset.lang = lang;
-    sleepBox.replaceChildren(
-      option("off", t("sleepOff")),
-      ...SLEEP_MINUTES.map((n) => option(String(n), t("sleepMinutes", { n }))),
-      option("end", t("sleepChapterEnd")),
-    );
-    showSleep();
-  }
-
-  function setSleep(choice) {
-    clearInterval(sleepTick);
-    sleepTick = null;
-    const minutes = Number(choice);
-    if (choice === "end") sleep = { end: true };
-    else if (SLEEP_MINUTES.includes(minutes)) sleep = { until: Date.now() + minutes * 60000, minutes };
-    else sleep = null;
-    // This timer only counts down on the page. A browser slows or stops timers in a
-    // background tab, so the audio's own events check the clock as well.
-    if (sleep && sleep.until) sleepTick = setInterval(checkSleep, 1000);
-    showSleep();
-  }
-
-  // Pauses when a timed sleep is up. When nothing played at that time it is over without
-  // stopping anything, however soon the listener plays again. The page may learn of it
-  // long afterwards (a background tab is only heard from while it plays): playing that
-  // began after the time is the listener's, who had paused and has come back.
-  function checkSleep() {
-    if (!sleep || !sleep.until) return;
-    if (Date.now() < sleep.until) return showSleepLeft();
-    const stop = playingSince !== null && playingSince <= sleep.until;
-    // Between two chapters there is nothing to stop yet: it stays set, and stops the
-    // next. So it does when a chapter has just played out, for "ended" to see it.
-    if (stop && (advancing || chapterAudio.ended)) return showSleepLeft();
-    setSleep("off");
-    if (stop) stopPlaying();
-  }
-
-  sleepBox.addEventListener("change", () => setSleep(sleepBox.value));
-
-  // --- audio events -----------------------------------------------------------------
-
-  chapterAudio.addEventListener("timeupdate", () => {
-    checkSleep();
-    showNow();
-    savePosition("tick");
-  });
-  chapterAudio.addEventListener("seeked", () => {
-    showNow();
-    savePosition("now");
-  });
-  chapterAudio.addEventListener("durationchange", () => showNow());
-  chapterAudio.addEventListener("play", () => {
-    advancing = false; // whatever plays now, the wait between two chapters is over
-    notePlaying();
-    showPlayState();
-    // A timed sleep that ran out in a silence: over if the listener had paused, and if it
-    // was the wait for this chapter, the chapter does not go on.
-    checkSleep();
-  });
-  chapterAudio.addEventListener("pause", () => {
-    notePlaying();
-    showPlayState();
-    savePosition("push");
-  });
-  // The audio did not come, or broke off. The player's own controls stand in for the
-  // browser's, so they say so: the place is kept, and the next Play asks for the audio
-  // again.
-  chapterAudio.addEventListener("error", () => {
-    if (!playing_ || !chapterAudio.error) return;
-    if ($("#view-play").hidden) {
-      playing_ = null; // not on screen: reopening asks for the audio again
-      return;
-    }
-    restore = { at: playTime(), play: false, failed: true };
-    notePlaying();
-    savePosition("push");
-    $("#play-error").hidden = false;
-    showPlayState();
-    showNow();
-  });
-  chapterAudio.addEventListener("ended", async () => {
-    if (!playing_) return;
-    const { id, index, lines } = playing_;
-    const here = () => onChapter(id, index) && chapterAudio.ended; // not left or played again since
-    // A sleep timer that ends here: the next chapter is opened, and waits for the listener.
-    const rest = Boolean(sleep && (sleep.end || Date.now() >= sleep.until));
-    if (rest) setSleep("off");
-    // Going on by itself is the same playing: a timed sleep set for it still stops it.
-    advancing = !rest;
-    notePlaying();
-    // The laptop renders ahead of the listener: when the list held has no audio for the
-    // chapter right after this one, it may be behind, and the laptop is asked.
-    const after = playing_.book.chapters[neighbours(playing_.book, index).pos + 1];
-    if (after && !playable(after)) await refreshBook();
-    const next = here() && neighbours(playing_.book, index).next;
-    if (next) {
-      if (!rest) sessionStorage.setItem("autoplay", "1");
-      location.replace("#/book/" + id + "/play/" + next.index); // in place: see playerLink
-      return;
-    }
-    advancing = false;
-    notePlaying();
-    showPlayState();
-    if (!here()) return;
-    // Chapters follow that cannot be played yet (not rendered): the place is this one's
-    // last second, to go on from once the next one is there. The book's last chapter:
-    // next time it starts from its beginning.
-    const run = lines.runs[after ? lines.runs.length - 1 : 0];
-    movePosition(id, index, paragraphOf(run && run.key), after ? cents(Math.max(0, playLength() - 1)) : 0);
-    saved = null;
-    pushPosition(id);
-  });
-  window.addEventListener("pagehide", () => savePosition("push"));
-
-  // --- flagging a line --------------------------------------------------------------
-
-  function openFlag() {
-    if (!playing_) return;
-    const run = runAt(playing_.lines, playTime());
-    if (!run) return;
-    chapterAudio.pause();
-    flagRun = run;
-    $("#flag-text").textContent = run.text;
-    $("#flag-done").hidden = true;
-    $("#flag-retake").disabled = false;
-    const units = run.units.filter((u) => u.kind !== "narration" || u.fixed);
-    const lines = playing_.lines;
-    $("#flag-units").replaceChildren(
-      ...units.map((u) => {
-        const box = document.createElement("label");
-        box.className = "flag-unit";
-        const label = document.createElement("span");
-        label.textContent = t("flagSpeaker");
-        const select = document.createElement("select");
-        for (const sid of ["narrator", ...lines.speakers]) {
-          const opt = document.createElement("option");
-          opt.value = sid;
-          opt.textContent = speakerName(lines, sid);
-          opt.selected = sid === u.speaker || (sid === "narrator" && !lines.speakers.includes(u.speaker) && !u.speaker.includes("+"));
-          select.append(opt);
-        }
-        if (u.speaker.includes("+")) {
-          const opt = document.createElement("option");
-          opt.value = "";
-          opt.textContent = speakerName(lines, u.speaker);
-          opt.selected = true;
-          opt.disabled = true;
-          select.prepend(opt);
-        }
-        select.onchange = () => sendFlag({ unit: u.key, speaker: select.value }, select);
-        box.append(label, select);
-        return box;
-      }),
-    );
-    $("#flag-box").hidden = false;
-  }
-
-  async function sendFlag(body, control) {
-    const { id, index } = playing_;
-    control.disabled = true;
-    try {
-      await api("/api/books/" + encodeURIComponent(id) + "/chapters/" + index + "/flag", { method: "POST", body });
-      ++viewSeq; // an older poll answer (no re-render pending) must not land after this
-      $("#flag-done").hidden = false;
-      $("#play-pending").hidden = false;
-      schedulePlayPoll(id, index);
-    } catch (err) {
-      control.disabled = false;
-      fail(err);
-    }
-  }
-
-  $("#play-flag").addEventListener("click", openFlag);
-  $("#flag-retake").addEventListener("click", (ev) => {
-    if (flagRun) sendFlag({ unit: flagRun.key }, ev.target);
-  });
-  $("#flag-close").addEventListener("click", closeFlag);
-
-  // The player is one entry in the browser's history whatever chapter it is on, and the
-  // reader takes that same entry (see #play-read). Back from either goes where the player
-  // was entered from. An entry for another chapter left behind would, on Back, open that
-  // chapter anew, and opening a chapter the book's position is not in moves the position
-  // to its start (see resumeAt): what was read or heard since would be lost.
-  document.addEventListener("click", (e) => {
-    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-    const link = e.target instanceof Element ? e.target.closest("a[href]") : null;
-    if (!link || !PLAY_HASH.test(location.hash)) return;
-    const to = link.getAttribute("href");
-    if (!PLAY_HASH.test(to)) return;
-    e.preventDefault();
-    location.replace(to);
-  });
-
-  // --- the chapter list -------------------------------------------------------------
-
-  const chaptersBox = $("#chapters-box");
-
-  // The links to the chapters before and after, and where this one is in the book.
-  function showChapterNav() {
-    const { id, index, book } = playing_;
-    const { pos, prev, next } = neighbours(book, index);
-    const nav = (el, ch, key) => {
-      el.hidden = !ch;
-      if (ch) {
-        el.href = "#/book/" + id + "/play/" + ch.index;
-        el.textContent = t(key);
-      }
-    };
-    nav($("#play-prev"), prev, "playPrev");
-    nav($("#play-next"), next, "playNext");
-    $("#play-progress").textContent = t("playBookProgress", { n: pos + 1, total: book.chapters.length });
-  }
-
-  // Asks the laptop for the book again. It renders ahead of the listener, so chapters
-  // get their audio while the one on screen plays, and the list held from when that one
-  // was opened falls behind. False when the laptop does not answer, or the player has
-  // gone to another chapter meanwhile.
-  async function refreshBook() {
-    const { id, index } = playing_;
-    let book;
-    try {
-      book = await api("/api/books/" + encodeURIComponent(id));
-    } catch {
-      return false;
-    }
-    if (!onChapter(id, index) || !book.chapters.some((c) => c.index === index)) return false;
-    playing_.book = book;
-    showChapterNav();
-    return true;
-  }
-
-  // What the chapter list shows of a book.
-  const listed = (book) => JSON.stringify(book.chapters.map((c) => [c.index, c.kind, c.title, c.audio_seconds]));
-
-  // Every chapter of the book: one with audio opens when chosen, the others only show
-  // that they cannot be played yet. Returns the row of the chapter on screen.
-  function renderChapters() {
-    const { id, index, book } = playing_;
-    let current = null;
-    $("#chapters-list").replaceChildren(
-      ...book.chapters.map((ch) => {
-        const li = document.createElement("li");
-        const ready = playable(ch);
-        const row = document.createElement(ready ? "a" : "div");
-        if (ready) row.href = "#/book/" + id + "/play/" + ch.index;
-        const name = document.createElement("span");
-        name.textContent = chapterName(ch);
-        const state = document.createElement("span");
-        state.className = "muted";
-        state.textContent = ready ? clock(ch.audio_seconds) : t("playNotRendered");
-        row.append(name, state);
-        li.classList.toggle("off", !ready);
-        if (ch.index === index) {
-          li.classList.add("current");
-          row.setAttribute("aria-current", "true");
-          current = li;
-        }
-        li.append(row);
+          loadTrash();
+        }, "plain");
+        li.append(text, restore);
         return li;
       }),
     );
-    return current;
   }
 
-  // Opens at once with the list held, and is drawn anew if the laptop's differs: only
-  // then, so that the rows do not change under a finger for nothing.
-  function openChapters() {
-    if (!playing_) return;
-    const current = renderChapters();
-    chaptersBox.showModal();
-    if (current) current.scrollIntoView({ block: "center" });
-    const held = playing_.book;
-    refreshBook().then((fresh) => {
-      if (fresh && chaptersBox.open && listed(playing_.book) !== listed(held)) renderChapters();
-    });
-  }
-
-  $("#play-chapters").addEventListener("click", openChapters);
-  $("#chapters-close").addEventListener("click", () => chaptersBox.close());
-  chaptersBox.addEventListener("click", (ev) => {
-    // A chapter was chosen (the one being played included), or the tap fell beside the list.
-    if (ev.target === chaptersBox || ev.target.closest("a")) chaptersBox.close();
+  $("#lang").addEventListener("change", (ev) => {
+    lang = ev.target.value;
+    keep("lang", lang);
+    applyStaticText();
+    renderQueue();
+    Promise.resolve(rerender()).catch(fail);
+    showMini();
   });
 
-  function schedulePlayPoll(id, index) {
-    stopPolling();
-    pollTimer = setTimeout(() => {
-      if (location.hash !== "#/book/" + id + "/play/" + index) return;
-      showPlay(id, index).catch((err) => {
-        if (err.status === 401) fail(err);
-        else schedulePlayPoll(id, index);
-      });
-    }, 5000);
-  }
+  $("#repair-form").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const input = $("#repair-token");
+    const token = input.value.trim();
+    input.value = "";
+    if (!token) return;
+    const problem = await pairWith(token);
+    $("#repair-msg").textContent = problem || t("webPairedAgain");
+  });
 
-  async function showPlay(id, index) {
-    stopPolling();
-    const seq = ++viewSeq;
-    const autoplay = sessionStorage.getItem("autoplay") === "1";
-    sessionStorage.removeItem("autoplay");
-    const base = "/api/books/" + encodeURIComponent(id);
-    // Opening the chapter, as against refreshing the view that already shows it: the
-    // book's position says where it starts, so the laptop is asked for it as well.
-    const opening = $("#view-play").hidden || !onChapter(id, index);
-    const requests = [api(base), api(base + "/chapters/" + index + "/lines")];
-    const [book, lines, server] = await (opening ? withPosition(id, requests) : Promise.all(requests));
-    if (seq !== viewSeq || location.hash !== "#/book/" + id + "/play/" + index) {
-      if (autoplay) {
-        advancing = false; // the chapter that was to follow is not opened after all
-        notePlaying();
-      }
-      return;
-    }
-    rerender = () => showPlay(id, index);
-    const same = onChapter(id, index);
-    const changed = !same || playing_.lines.signature !== lines.signature;
-    const chapter = book.chapters.find((c) => c.index === index);
-    if (changed) {
-      if (!same) savePosition("push"); // the chapter being left (prev/next link)
-      // New audio for the chapter on screen (a flagged line was re-recorded) keeps its
-      // place and goes on playing. Anything else starts where the book's position says.
-      const swap = same && !opening && (restore !== null || chapterAudio.readyState >= 1);
-      const play = autoplay || (swap && playsNow());
-      const at = swap ? playTime() : resumeAt(id, index, lines, server);
-      const pieces = renderText(lines, chapter.kind === "chapter");
-      playing_ = { id, index, book, lines, pieces, run: -1 };
-      saved = { id, index, seconds: cents(at) };
-      loadAudio(at, play);
-      // Playing goes on with a chapter that follows by itself, and with new audio for
-      // the one being played. Any other new src stops it, without a "pause" event.
-      advancing = false;
-      notePlaying();
-      closeFlag();
-      if (chaptersBox.open) chaptersBox.close();
-    } else {
-      playing_.book = book;
-      if (opening) {
-        // Shown again with its audio still loaded: the phone may have moved the book since.
-        const at = resumeAt(id, index, playing_.lines, server);
-        saved = { id, index, seconds: cents(at) };
-        if (saved.seconds !== cents(chapterAudio.currentTime)) seekTo(at);
-      }
-      if (autoplay) startPlaying(); // "Listen from here" in the reader, on this chapter
-    }
-    $("#play-pending").hidden = !lines.pending;
-    showChapterNav();
-    renderSleep();
-    showPlayState();
-    show("play", chapterName(chapter) + " · " + book.title, ["#/book/" + id, "backBook"]);
-    // Only now is the text laid out, so only now can it scroll to the line.
-    if (opening) follow(false);
-    else showNow();
-    if (lines.pending) schedulePlayPoll(id, index);
-  }
-
-  // --- the reader's rules -----------------------------------------------------------
-
-  // Plain functions that know nothing of the page: the display settings, places in a
-  // book's text, progress through it, search, and the list of bookmarks. The phone app
-  // follows the same rules (src/app/src/reader.ts), so that a position or a bookmark set
-  // on one device means the same on the other.
-  const READ_SIZES = [16, 18, 20, 22, 24, 28, 32]; // px
-  const READ_SPACINGS = { tight: 1.5, normal: 1.8, loose: 2.1 }; // times the text size
-  const READ_THEMES = ["light", "sepia", "dark"];
-  const PART_PARAGRAPHS = 400; // the most paragraphs laid out at once
-  const SEARCH_MAX = 200;
-  const SNIPPET_BEFORE = 12;
-  const SNIPPET_AFTER = 24;
-  const MARK_BATCH = 100; // bookmark changes the laptop takes in one request
-  const MARK_SAMPLE = 40; // characters of its paragraph a bookmark is listed with
-
-  // The display settings from whatever was kept: a value that is not one of the choices
-  // gives the default. dark: the system asks for dark pages, which decides the theme
-  // until the user picks one.
-  function readerLook(kept, dark) {
-    const k = kept && typeof kept === "object" ? kept : {};
-    return {
-      mode: k.mode === "scroll" ? "scroll" : "pages",
-      size: READ_SIZES.includes(k.size) ? k.size : 20,
-      spacing: Object.keys(READ_SPACINGS).includes(k.spacing) ? k.spacing : "normal",
-      theme: READ_THEMES.includes(k.theme) ? k.theme : dark ? "dark" : "light",
-      awake: k.awake === true,
-    };
-  }
-
-  // How many characters come before each chapter, and how many the book has.
-  function textSizes(chapters) {
-    const starts = [];
-    let total = 0;
-    for (const chapter of chapters) {
-      starts.push(total);
-      for (const paragraph of chapter.paragraphs) total += paragraph.length;
-    }
-    return { starts, total };
-  }
-
-  // A book's text as the laptop gives it, {version, chapters: [{index, heading,
-  // paragraphs}]}, with its sizes added; null when the answer is not one.
-  function bookText(data) {
-    if (!data || !/^[0-9a-f]{16}$/.test(String(data.version)) || !Array.isArray(data.chapters)) return null;
-    const chapters = [];
-    for (const c of data.chapters) {
-      if (!c || !Number.isInteger(c.index) || !Array.isArray(c.paragraphs)) return null;
-      const paragraphs = c.paragraphs.map((p) => String(p ?? ""));
-      chapters.push({ index: c.index, heading: c.heading === true, paragraphs });
-    }
-    return { version: String(data.version), chapters, sizes: textSizes(chapters) };
-  }
-
-  // A place is {chapter, paragraph, offset}: a chapter's index, a paragraph's number in
-  // that chapter, and about how many characters into the paragraph. One outside the text
-  // is pulled in: a chapter the book does not have becomes the first one, a paragraph
-  // past the end the last one, an offset past the end the paragraph's end. `at` says
-  // where the chapter is in the list.
-  function pullIn(chapters, place) {
-    const whole = (v) => (Number.isFinite(v) ? Math.max(0, Math.floor(v)) : 0);
-    const at = Math.max(0, chapters.findIndex((c) => c.index === place.chapter));
-    const chapter = chapters[at];
-    if (!chapter) return { at: 0, chapter: 0, paragraph: 0, offset: 0 }; // a book without chapters
-    const paragraph = Math.min(whole(place.paragraph), Math.max(0, chapter.paragraphs.length - 1));
-    const length = (chapter.paragraphs[paragraph] || "").length;
-    return { at, chapter: chapter.index, paragraph, offset: Math.min(whole(place.offset), length) };
-  }
-
-  // The characters of the book before a place.
-  function charsBefore(chapters, sizes, place) {
-    const { at, paragraph, offset } = pullIn(chapters, place);
-    if (!chapters[at]) return 0;
-    let before = sizes.starts[at];
-    for (let p = 0; p < paragraph; p++) before += chapters[at].paragraphs[p].length;
-    return before + offset;
-  }
-
-  // How far through the book a place is, 0 to 1.
-  function bookFraction(chapters, sizes, place) {
-    return sizes.total > 0 ? charsBefore(chapters, sizes, place) / sizes.total : 0;
-  }
-
-  // A fraction as the percent shown: one decimal, never above 100.
-  function percentOf(fraction) {
-    return Math.min(100, Math.max(0, (Number.isFinite(fraction) ? fraction : 0) * 100)).toFixed(1);
-  }
-
-  // The place a fraction of the way through the book (the slider): the paragraph that
-  // holds that character, with what is left over as the offset.
-  function placeAtFraction(chapters, sizes, fraction) {
-    const f = Math.min(1, Math.max(0, Number.isFinite(fraction) ? fraction : 0));
-    // Counted in whole characters; the product may fall a hair short of one.
-    const target = Math.min(sizes.total, Math.floor(f * sizes.total + 1e-6));
-    // The last chapter that starts at or before it. One without text holds no place.
-    let at = -1;
-    chapters.forEach((c, n) => {
-      if (c.paragraphs.length > 0 && (at < 0 || sizes.starts[n] <= target)) at = n;
-    });
-    if (at < 0) return { chapter: chapters.length > 0 ? chapters[0].index : 0, paragraph: 0, offset: 0 };
-    const paragraphs = chapters[at].paragraphs;
-    let rest = target - sizes.starts[at];
-    let paragraph = 0;
-    while (paragraph < paragraphs.length - 1 && rest >= paragraphs[paragraph].length) {
-      rest -= paragraphs[paragraph].length;
-      paragraph++;
-    }
-    return { chapter: chapters[at].index, paragraph, offset: Math.min(rest, paragraphs[paragraph].length) };
-  }
-
-  // How many characters of a paragraph are above a line: they are to its length as the
-  // height above the line is to the paragraph's height.
-  function offsetAbove(length, above, height) {
-    if (!(height > 0) || !(above > 0)) return 0;
-    return Math.min(length, Math.round((length * above) / height));
-  }
-
-  // The line of a paragraph (0: its first) that holds an offset, by the same proportion.
-  // Half a character further in, so that the offset offsetAbove() rounded for a line
-  // leads back to that line and not to the one before it.
-  function lineOf(lines, length, offset) {
-    if (!(lines > 0) || !(length > 0)) return 0;
-    const o = Math.min(Math.max(0, offset), length);
-    return Math.min(lines - 1, Math.floor(((2 * o + 1) * lines) / (2 * length)));
-  }
-
-  // A chapter of more than PART_PARAGRAPHS paragraphs is laid out part by part, which
-  // keeps the layout bounded. The parts are about equal, so that the last one is never a
-  // stray paragraph or two: how many paragraphs each has, in a chapter of `count`.
-  function partSize(count) {
-    const parts = Math.max(1, Math.ceil(count / PART_PARAGRAPHS));
-    return Math.max(1, Math.ceil(count / parts));
-  }
-
-  const partCount = (count) => Math.max(1, Math.ceil(count / partSize(count)));
-
-  // Every occurrence of the query in the book, in reading order, up to `max`; `more`
-  // when there are others. Case is ignored where lowering it keeps the paragraph's
-  // length (so a place found in the lowered text is a place in the text); other
-  // paragraphs are compared as they are. A hit is a place, with the text around it.
-  function searchBook(chapters, query, max = SEARCH_MAX) {
-    const hits = [];
-    const asTyped = String(query ?? "").trim();
-    if (!asTyped) return { hits, more: false };
-    const lowered = asTyped.toLowerCase();
-    const high = (code) => code >= 0xd800 && code <= 0xdbff;
-    const low = (code) => code >= 0xdc00 && code <= 0xdfff;
-    for (const chapter of chapters) {
-      for (let p = 0; p < chapter.paragraphs.length; p++) {
-        const paragraph = chapter.paragraphs[p];
-        const lower = paragraph.toLowerCase();
-        const folded = lower.length === paragraph.length;
-        const hay = folded ? lower : paragraph;
-        const needle = folded ? lowered : asTyped;
-        // After an occurrence the search goes on behind its end: they never overlap.
-        for (let i = hay.indexOf(needle); i >= 0; i = hay.indexOf(needle, i + needle.length)) {
-          if (hits.length >= max) return { hits, more: true };
-          const end = i + needle.length;
-          // The snippet never starts or ends inside a character made of two code units.
-          let from = Math.max(0, i - SNIPPET_BEFORE);
-          if (from > 0 && from < i && low(paragraph.charCodeAt(from))) from++;
-          let to = Math.min(paragraph.length, end + SNIPPET_AFTER);
-          if (to < paragraph.length && to > end && high(paragraph.charCodeAt(to - 1))) to--;
-          hits.push({
-            chapter: chapter.index,
-            paragraph: p,
-            offset: i,
-            before: paragraph.slice(from, i),
-            match: paragraph.slice(i, end),
-            after: paragraph.slice(end, to),
-          });
-        }
-      }
-    }
-    return { hits, more: false };
-  }
-
-  const markKey = (m) => m.chapter + ":" + m.paragraph;
-
-  // A bookmark's own four values, within what the laptop takes; null when it is not one.
-  function validMark(data) {
-    if (!data || typeof data !== "object") return null;
-    const count = (v, max) => Number.isInteger(v) && v >= 0 && v <= max;
-    if (!count(data.chapter, 999999) || !count(data.paragraph, 1e6)) return null;
-    if (!count(data.created, Number.MAX_SAFE_INTEGER) || !count(data.updated, Number.MAX_SAFE_INTEGER)) return null;
-    return { chapter: data.chapter, paragraph: data.paragraph, created: data.created, updated: data.updated };
-  }
-
-  // One entry per paragraph: the one changed last.
-  function onePerParagraph(entries) {
-    const byKey = new Map();
-    for (const entry of entries) {
-      const held = byKey.get(markKey(entry));
-      if (!held || entry.updated > held.updated) byKey.set(markKey(entry), entry);
-    }
-    return [...byKey.values()];
-  }
-
-  // The device's list from what was stored: {chapter, paragraph, created, updated,
-  // deleted, synced}, one per paragraph. A removed one is kept, as `deleted`, until the
-  // laptop has taken the removal; `synced` is false until the laptop has seen the entry
-  // as it is.
-  function deviceMarks(data) {
-    if (!Array.isArray(data)) return [];
-    const entries = [];
-    for (const item of data) {
-      const mark = validMark(item);
-      if (mark && typeof item.deleted === "boolean")
-        entries.push({ ...mark, deleted: item.deleted, synced: item.synced === true });
-    }
-    return onePerParagraph(entries);
-  }
-
-  // The laptop's answer {bookmarks: [...]} as the bookmarks that are set there; null when
-  // it is not such an answer. One bad entry makes the whole answer bad: an entry left out
-  // would pass for "the laptop does not have it" and be dropped here.
-  function serverMarks(answer) {
-    const list = answer && typeof answer === "object" ? answer.bookmarks : null;
-    if (!Array.isArray(list)) return null;
-    const entries = [];
-    for (const item of list) {
-      const mark = validMark(item);
-      if (!mark) return null;
-      if (item.deleted !== true) entries.push(mark);
-    }
-    return onePerParagraph(entries);
-  }
-
-  // The list with a bookmark set on a paragraph. One that is set stays as it is (the same
-  // list comes back). The change is later than the entry it replaces (a removed one, kept
-  // for the laptop), so there it wins over that one.
-  function setMark(list, chapter, paragraph, now) {
-    const old = list.find((m) => m.chapter === chapter && m.paragraph === paragraph);
-    if (old && !old.deleted) return list;
-    const updated = Math.max(now, old ? old.updated + 1 : 0);
-    return [...list.filter((m) => m !== old), { chapter, paragraph, created: now, updated, deleted: false, synced: false }];
-  }
-
-  // The list with the bookmark on a paragraph removed; the same list if none is set there.
-  function removeMark(list, chapter, paragraph, now) {
-    const old = list.find((m) => m.chapter === chapter && m.paragraph === paragraph);
-    if (!old || old.deleted) return list;
-    const gone = { ...old, updated: Math.max(now, old.updated + 1), deleted: true, synced: false };
-    return list.map((m) => (m === old ? gone : m));
-  }
-
-  // What the next request carries: the entries the laptop has not seen, at most
-  // MARK_BATCH (the rest go in the next round). None: the exchange only asks.
-  function marksToSend(list) {
-    return list
-      .filter((m) => !m.synced)
-      .slice(0, MARK_BATCH)
-      .map(({ chapter, paragraph, created, updated, deleted }) => ({ chapter, paragraph, created, updated, deleted }));
-  }
-
-  // The device's list after an exchange. sent: what the request carried (nothing when it
-  // only asked); current: the list now; server: the laptop's answer, the bookmarks set
-  // there once it had taken the request in. The answer becomes the list, except for what
-  // the laptop has not seen: an entry changed while the request was under way, and one
-  // that did not fit into it. A sent entry missing from the answer is gone: a removal has
-  // been taken, a bookmark in a chapter the book does not have was ignored.
-  function mergeMarks(sent, current, server) {
-    const sentAt = new Map(sent.map((m) => [markKey(m), m.updated]));
-    const next = new Map(server.map((m) => [markKey(m), { ...m, deleted: false, synced: true }]));
-    for (const entry of current) {
-      if (entry.synced) continue; // the laptop gave it, and now says what became of it
-      if (sentAt.get(markKey(entry)) === entry.updated) continue; // the laptop has dealt with it
-      next.set(markKey(entry), entry);
-    }
-    return [...next.values()];
-  }
-
-  // The bookmarks to show: the ones set on a paragraph the text has, in reading order.
-  function shownMarks(list, chapters) {
-    const at = new Map(chapters.map((c, n) => [c.index, n]));
-    const known = (m) => at.has(m.chapter) && m.paragraph < chapters[at.get(m.chapter)].paragraphs.length;
-    return list
-      .filter((m) => !m.deleted && known(m))
-      .sort((x, y) => at.get(x.chapter) - at.get(y.chapter) || x.paragraph - y.paragraph);
-  }
-
-  // The start of a paragraph, as a bookmark is listed with it.
-  function excerpt(paragraph, max = MARK_SAMPLE) {
-    const cut = paragraph.slice(0, max);
-    const last = cut.charCodeAt(cut.length - 1);
-    // Not half of a character made of two code units.
-    return cut.length < paragraph.length && last >= 0xd800 && last <= 0xdbff ? cut.slice(0, -1) : cut;
-  }
-
-  // --- bookmarks --------------------------------------------------------------------
-
-  // The device's copy of a book's bookmarks is in localStorage under "bookmarks:<id>".
-  // It is exchanged with the laptop when the reader opens, a moment after a change, and
-  // when the reader is left, which is how the phone comes to have the same ones.
-  const MARK_ROUNDS = 25; // requests in one exchange, when much was changed without the laptop
-  const markRuns = new Set(); // books whose exchange is under way
-  const markAgain = new Set(); // ... and those asked for again meanwhile
-  let markTimer = null;
-
-  function readMarks(id) {
-    try {
-      return deviceMarks(JSON.parse(localStorage.getItem("bookmarks:" + id) || "[]"));
-    } catch {
-      return [];
-    }
-  }
-
-  // Storage full or turned off: the change is not kept (and so not sent); nothing throws.
-  function writeMarks(id, list) {
-    return keep("bookmarks:" + id, JSON.stringify(list));
-  }
-
-  // Sends what the laptop has not seen (or only asks), and takes its answer; in rounds,
-  // until nothing is left to send. A request that fails changes nothing: what was not
-  // taken goes with the next exchange.
-  async function exchangeMarks(id, keepalive) {
-    const path = "/api/books/" + encodeURIComponent(id) + "/bookmarks";
-    for (let round = 0; round < MARK_ROUNDS; round++) {
-      const sent = marksToSend(readMarks(id));
-      let answer;
-      try {
-        answer =
-          sent.length > 0
-            ? await api(path, { method: "POST", body: { bookmarks: sent }, keepalive })
-            : await api(path);
-      } catch {
-        return;
-      }
-      const server = serverMarks(answer);
-      if (!server) return; // not an answer: as a request that failed
-      // What was set or removed while the request was under way stays, to go next.
-      const next = mergeMarks(sent, readMarks(id), server);
-      if (!writeMarks(id, next)) return; // the next round would send the same again
-      if (reader && reader.id === id) showMarks();
-      if (marksToSend(next).length === 0) return;
-    }
-  }
-
-  // One exchange at a time per book. Asked for during one, another follows it: the list
-  // may have changed since that one read it.
-  function syncMarks(id, keepalive = false) {
-    if (markRuns.has(id)) {
-      markAgain.add(id);
-      return;
-    }
-    markRuns.add(id);
-    const over = () => {
-      markRuns.delete(id);
-      if (markAgain.delete(id)) syncMarks(id);
-    };
-    exchangeMarks(id, keepalive).then(over, over);
-  }
-
-  // --- the reader -------------------------------------------------------------------
+  // --- the reader ---------------------------------------------------------------------------
 
   // The book as text: one chapter on screen (a part of it when it is very long), as pages
-  // turned by a tap, a swipe or a key, or as one scroll. It shares the book's position
-  // with the player: "Read from here" and "Listen from here" lead to the same place.
+  // turned by a tap, a swipe or a key, or as one scroll. Listening happens here too: the
+  // line being read is marked and the pages follow it (see "listening" below).
   const readView = $("#view-read");
   const stage = $("#read-stage"); // what the text is seen through; taps land on it
   const pageBox = $("#read-text"); // the text
@@ -2352,55 +2946,43 @@
   const queryBox = $("#read-query");
   const measure = document.createRange();
   const texts = new Map(); // book id -> its text, kept for as long as the page lives
-  const SEND_AFTER_MS = 2000; // the laptop hears of a move or a bookmark this long after the last one
   const REST_MS = 400; // a scroll that has stood still this long has come to rest
-  const SEARCH_AFTER_MS = 250; // the search runs this long after the last key
+  const SEARCH_AFTER_MS = 250;
   const SWIPE_PX = 40;
   const SLIDER_STEPS = 1000;
   const MAX_LINE_EM = 40; // a wide window gets one centred column, at most this wide
-  let look = readLook();
-  // The book in the reader view, null while that is not shown: {id, book, meta, text, at,
-  // part, from, els, lines, page, pages, pitch, place, moved, menu, hit, hits}.
-  // at, part, from: the chapter laid out (where it is in the text's list), which part of
-  // it, and that part's first paragraph. els: the paragraphs laid out. lines: pages mode,
-  // the page of each line of a paragraph, kept from one layout to the next. page, pages,
-  // pitch: pages mode, the page in view, how many there are, how far apart they lie.
-  // place: where the user is. moved: whether they have gone anywhere since it opened.
-  // hit: the paragraph tinted after a search. hits: what the search found.
+  const systemDark = matchMedia("(prefers-color-scheme: dark)");
+  let look = validSettings(readJSON("reader"));
+  // The book in the reader, null while that is not shown: {id, book, meta, text, at,
+  // part, from, els, lines, page, pages, pitch, place, moved, menu, hit, hits, follow,
+  // note}. at, part, from: the chapter laid out, which part of it, that part's first
+  // paragraph. els: the paragraphs laid out. lines: pages mode, the page of each line of
+  // a paragraph. place: where the user reads. follow: following the voice of this book
+  // (see followAfter), null when it is not being heard. note: why a chapter cannot play.
   let reader = null;
-  let restTimer = null; // set while a scroll has not come to rest
-  let sendTimer = null;
+  let restTimer = null;
   let searchTimer = null;
+  let clockTimer = null;
   let ownTop = 0; // scroll mode: where the reader itself last put the text
-  let sliding = false; // the user holds the progress slider
-  let touch = null; // where a finger went down on the text
+  let sliding = false;
+  let touch = null;
   let wakeLock = null;
-  let wakeAsked = false; // the browser is being asked for it
+  let wakeAsked = false;
+  let painted = new Set(); // paragraphs of the part laid out that are cut into marked pieces
+  let pendingListen = null; // a book whose reader should start listening once open
+  let voiceWanted = null; // a book whose reader should open at the voice
 
-  const lastOf = (list) => list[list.length - 1];
   const readChapter = () => reader.text.chapters[reader.at];
 
-  function readLook() {
-    let kept = null;
-    try {
-      kept = JSON.parse(localStorage.getItem("reader") || "null");
-    } catch {
-      kept = null;
-    }
-    return readerLook(kept, matchMedia("(prefers-color-scheme: dark)").matches);
-  }
-
-  // The whole book's text. All of it is asked for once in the page's life; after that
-  // the laptop is only asked whether it has changed. Text held also serves when the
-  // laptop cannot be reached.
+  // The whole book's text, asked for once in the page's life; after that the laptop is
+  // only asked whether it has changed.
   async function loadText(id) {
-    const path = "/api/books/" + encodeURIComponent(id) + "/text";
+    const path = bookPath(id) + "/text";
     const held = texts.get(id);
     let data;
     try {
       data = await api(held ? path + "?have=" + held.version : path);
       if (held && data && data.unchanged === true && data.version === held.version) return held;
-      // "Unchanged" from a version this page does not hold: all of it, then.
       if (data && data.unchanged === true) data = await api(path);
     } catch (err) {
       if (held && err.code === "network") return held;
@@ -2412,7 +2994,6 @@
     return text;
   }
 
-  // The book as the laptop lists it: the chapters' names, and which of them have audio.
   function setReaderBook(book) {
     reader.book = book;
     reader.meta = new Map(book.chapters.map((c) => [c.index, c]));
@@ -2423,10 +3004,8 @@
     return chapter ? chapterName(chapter) : "";
   }
 
-  // --- the reader's page ------------------------------------------------------------
+  // --- the page -------------------------------------------------------------------------
 
-  // The part before (-1) or after (1) the one laid out: of the same chapter, else the
-  // nearest part of the chapter beside it. null where the book begins or ends.
   function partBeside(dir) {
     const { text, at, part } = reader;
     if (part + dir >= 0 && part + dir < partCount(text.chapters[at].paragraphs.length)) return { at, part: part + dir };
@@ -2435,50 +3014,46 @@
     return { at: at + dir, part: dir > 0 ? 0 : partCount(beside.paragraphs.length) - 1 };
   }
 
-  // Scroll mode's ways on, above and below the text: to the rest of a long chapter, else
-  // to the chapter beside it. (Pages turn by themselves from one to the next.)
   function showTurns() {
-    const set = (button, to, part, chapter) => {
-      button.hidden = !to;
-      if (to) button.textContent = t(to.at === reader.at ? part : chapter);
+    const set = (b, to, part, chapter) => {
+      b.hidden = !to;
+      if (to) b.textContent = t(to.at === reader.at ? part : chapter);
     };
-    set($("#read-prev"), partBeside(-1), "readPrevPage", "playPrev");
-    set($("#read-next"), partBeside(1), "readNextPage", "playNext");
+    set($("#read-prev"), partBeside(-1), "readPartPrev", "playPrev");
+    set($("#read-next"), partBeside(1), "readPartNext", "playNext");
   }
 
-  // Lays out a part of a chapter: its paragraphs as plain text (textContent, never HTML),
-  // the heading line as a heading.
+  // Lays out a part of a chapter: its paragraphs as plain text, the heading as a heading.
   function buildPart(at, part) {
     const chapter = reader.text.chapters[at];
     const size = partSize(chapter.paragraphs.length);
     const from = part * size;
     Object.assign(reader, { at, part, from, page: 0, hit: null });
     reader.els = chapter.paragraphs.slice(from, from + size).map((words, n) => {
-      const el = document.createElement(chapter.heading && from + n === 0 ? "h2" : "p");
-      el.textContent = words;
-      return el;
+      const node = document.createElement(chapter.heading && from + n === 0 ? "h2" : "p");
+      node.textContent = words;
+      return node;
     });
     pageBox.replaceChildren(...reader.els);
-    if (!partBeside(1)) {
-      const end = document.createElement("p");
-      end.className = "read-end";
-      end.textContent = t("readEndOfBook");
-      pageBox.append(end);
-    }
+    if (!partBeside(1)) pageBox.append(el("p", "read-end", t("readEndOfBook")));
+    painted = new Set();
     showTurns();
     layout();
+    paintMarks();
   }
 
-  // Sizes the text for the mode. Pages are columns as wide as the page (CSS
-  // multi-column), side by side in one row, and the text is moved so that one of them
-  // is in view. From one to the next it is the stage's width, which puts the columns
-  // beside the one in view outside the stage: never a part of one in sight.
+  // Sizes the text for the settings. Pages are columns as wide as the page (CSS
+  // multi-column), side by side in one row; the text is moved so that one is in view.
   function layout() {
     const paged = look.mode === "pages";
     stage.classList.toggle("pages", paged);
     stage.classList.toggle("scroll", !paged);
+    stage.style.paddingLeft = stage.style.paddingRight = MARGINS[look.margin] + "px";
     pageBox.style.fontSize = look.size + "px";
-    pageBox.style.lineHeight = String(READ_SPACINGS[look.spacing]);
+    pageBox.style.lineHeight = String(LINE_SPACINGS[look.spacing]);
+    pageBox.style.setProperty("--para", PARAGRAPH_SPACINGS[look.paragraph] + "em");
+    pageBox.style.setProperty("--indent", look.indent ? "2em" : "0");
+    pageBox.classList.toggle("serif", look.font === "serif");
     reader.lines = new Map();
     if (!paged) {
       for (const key of ["width", "height", "columnWidth", "columnGap", "transform"]) pageBox.style[key] = "";
@@ -2486,11 +3061,10 @@
       reader.pages = 1;
       return;
     }
-    stage.scrollTop = 0; // left over from scroll mode
+    stage.scrollTop = 0;
     const box = getComputedStyle(stage);
     const sides = parseFloat(box.paddingLeft) + parseFloat(box.paddingRight);
     const ends = parseFloat(box.paddingTop) + parseFloat(box.paddingBottom);
-    // In whole pixels: a fraction would add up over many pages.
     const width = Math.max(1, Math.floor(Math.min(stage.clientWidth - sides, MAX_LINE_EM * look.size)));
     const gap = Math.max(0, stage.clientWidth - width);
     pageBox.style.width = width + "px";
@@ -2498,7 +3072,6 @@
     pageBox.style.columnWidth = width + "px";
     pageBox.style.columnGap = gap + "px";
     reader.pitch = width + gap;
-    // The last thing in the text is on the last page.
     const end = pageBox.lastElementChild;
     reader.pages = end ? lastOf(linePages(end)) + 1 : 1;
     reader.page = Math.min(reader.page, reader.pages - 1);
@@ -2509,39 +3082,32 @@
     pageBox.style.transform = reader.page > 0 ? "translateX(" + -reader.page * reader.pitch + "px)" : "";
   }
 
-  // Pages mode: the page a box is on, by its left edge. A pixel of slack: a box may sit
-  // a fraction left of where its column starts.
   function pageAt(left) {
     return Math.max(0, Math.floor((left - pageBox.getBoundingClientRect().left + 1) / reader.pitch));
   }
 
-  // Pages mode: the page each line of a paragraph is on, top to bottom. A paragraph that
-  // goes on in the next column has its further lines there. Kept until the next layout.
-  function linePages(el) {
-    const kept = reader.lines.get(el);
+  // Pages mode: the page each line of a paragraph is on, top to bottom.
+  function linePages(node) {
+    const kept = reader.lines.get(node);
     if (kept) return kept;
     const pages = [];
     let top = 0;
     let bottom = 0;
-    measure.selectNodeContents(el);
+    measure.selectNodeContents(node);
     for (const box of measure.getClientRects()) {
       if (box.width === 0 || box.height === 0) continue;
       const page = pageAt(box.left);
       const middle = (box.top + box.bottom) / 2;
-      // More of the same line: a run in another script has a box of its own.
       if (pages.length > 0 && page === lastOf(pages) && middle > top && middle < bottom) continue;
       pages.push(page);
       top = box.top;
       bottom = box.bottom;
     }
-    // No text, no lines: the page the empty paragraph itself is on.
-    if (pages.length === 0) pages.push(pageAt(el.getBoundingClientRect().left));
-    reader.lines.set(el, pages);
+    if (pages.length === 0) pages.push(pageAt(node.getBoundingClientRect().left));
+    reader.lines.set(node, pages);
     return pages;
   }
 
-  // Where in `els` the first paragraph is for which `test` holds, when it holds for
-  // every one after it too; their count when it holds for none.
   function firstEl(test) {
     let lo = 0;
     let hi = reader.els.length;
@@ -2553,123 +3119,155 @@
     return lo;
   }
 
-  // Scroll mode: where on screen the top line is looked for, and put: under the stage's
-  // padding, so that it has the same air above it as a chapter's first line.
   function topLine() {
     return stage.getBoundingClientRect().top + parseFloat(getComputedStyle(stage).paddingTop);
   }
 
-  const lineHeightOf = (el) => parseFloat(getComputedStyle(el).lineHeight) || look.size * READ_SPACINGS[look.spacing];
+  const lineHeightOf = (node) => parseFloat(getComputedStyle(node).lineHeight) || look.size * LINE_SPACINGS[look.spacing];
 
-  // The first paragraph with a line on screen, as {n, above, height}: where it is in
-  // `els`, and how much of its height is above the top (in lines for a page, in pixels
-  // for a scroll: only the proportion counts). null when nothing is laid out.
-  function topParagraph() {
-    if (reader.els.length === 0) return null;
-    let found;
-    if (look.mode === "pages") {
-      const n = firstEl((el) => lastOf(linePages(el)) >= reader.page);
-      const on = n < reader.els.length ? linePages(reader.els[n]) : [];
-      found = { n, above: on.filter((page) => page < reader.page).length, height: on.length };
-    } else {
-      const top = topLine();
-      const n = firstEl((el) => el.getBoundingClientRect().bottom > top + 1);
-      const box = n < reader.els.length ? reader.els[n].getBoundingClientRect() : null;
-      found = { n, above: box ? top - box.top : 0, height: box ? box.height : 0 };
+  // The text node and offset in it of a paragraph's character (it may be cut into marked
+  // pieces); null past its end.
+  function textAt(node, offset) {
+    const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+    let left = offset;
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      if (left < n.length) return { node: n, offset: left };
+      left -= n.length;
     }
-    // Past the text (only what follows it is on screen): its end.
-    return found.n < reader.els.length ? found : { n: reader.els.length - 1, above: 1, height: 1 };
+    return null;
   }
 
-  // The place of what is on screen: the first line at the top.
-  function placeNow() {
-    const chapter = readChapter();
-    const top = topParagraph();
-    if (!top) return { chapter: chapter.index, paragraph: reader.from, offset: 0 };
-    const paragraph = reader.from + top.n;
-    const offset = offsetAbove(chapter.paragraphs[paragraph].length, top.above, top.height);
-    return { chapter: chapter.index, paragraph, offset: Math.min(offset, 1e6) }; // the most a position holds
-  }
-
-  // The paragraphs with a line on screen, as [first, last] (their numbers in the
-  // chapter); null when there is none. Pages: on the page in view. Scroll: from the top
-  // line to the bottom of what is seen.
-  function onScreen() {
-    let first;
-    let after;
-    if (look.mode === "pages") {
-      first = firstEl((el) => lastOf(linePages(el)) >= reader.page);
-      after = firstEl((el) => linePages(el)[0] > reader.page);
-    } else {
-      const top = topLine();
-      const bottom = stage.getBoundingClientRect().bottom;
-      first = firstEl((el) => el.getBoundingClientRect().bottom > top + 1);
-      after = firstEl((el) => el.getBoundingClientRect().top >= bottom - 1);
-    }
-    return after > first ? [reader.from + first, reader.from + after - 1] : null;
-  }
-
-  // Where the character at an offset of a paragraph is drawn; null when the page cannot
-  // tell.
-  function charBox(el, offset) {
-    const words = el.firstChild;
-    if (!words || words.nodeType !== Node.TEXT_NODE || offset >= words.length) return null;
-    measure.setStart(words, offset);
-    measure.setEnd(words, offset + 1);
+  // Where a paragraph's character is drawn; null when the page cannot tell.
+  function charBox(node, offset) {
+    const at = textAt(node, offset);
+    if (!at) return null;
+    measure.setStart(at.node, at.offset);
+    measure.setEnd(at.node, at.offset + 1);
     const boxes = measure.getClientRects();
     return boxes.length > 0 ? boxes[0] : null;
   }
 
-  // Shows a place: lays out the part of its chapter unless that is on screen, then
-  // brings its line to the page in view, or to the top of the scroll. An offset is only
-  // about right, so the line is taken by the proportion (see lineOf). found: the place
-  // is a search hit, whose offset is the very character: then the line is the one that
-  // character is drawn on. Showing is not moving: the caller says when the user has
-  // gone there.
-  function showPlace(place, found = false) {
+  // The first character of a paragraph for which `test(box)` holds, when it holds for
+  // every one after it too (a binary search over what is drawn); its length if none.
+  function firstChar(node, test) {
+    let lo = 0;
+    let hi = node.textContent.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      const box = charBox(node, mid);
+      if (box && test(box)) hi = mid;
+      else lo = mid + 1;
+    }
+    return lo;
+  }
+
+  // Where the text on screen starts: the paragraph with the first line in view, and the
+  // first character of that line, measured.
+  function screenStart() {
+    if (reader.els.length === 0) return { paragraph: reader.from, offset: 0 };
+    let n;
+    let offset;
+    if (look.mode === "pages") {
+      n = firstEl((node) => lastOf(linePages(node)) >= reader.page);
+      if (n >= reader.els.length) return { paragraph: reader.from + reader.els.length - 1, offset: readChapter().paragraphs[reader.from + reader.els.length - 1].length };
+      const node = reader.els[n];
+      offset = linePages(node)[0] >= reader.page ? 0 : firstChar(node, (box) => pageAt(box.left) >= reader.page);
+    } else {
+      const top = topLine();
+      n = firstEl((node) => node.getBoundingClientRect().bottom > top + 1);
+      if (n >= reader.els.length) return { paragraph: reader.from + reader.els.length - 1, offset: readChapter().paragraphs[reader.from + reader.els.length - 1].length };
+      const node = reader.els[n];
+      offset = node.getBoundingClientRect().top > top - 1 ? 0 : firstChar(node, (box) => box.bottom > top + 1);
+    }
+    const length = readChapter().paragraphs[reader.from + n].length;
+    return { paragraph: reader.from + n, offset: Math.min(offset, length, 1e6) };
+  }
+
+  // Where the text on screen ends: the first character after it; null: the chapter's end.
+  function screenEnd() {
+    const count = reader.els.length;
+    let n;
+    let offset;
+    if (look.mode === "pages") {
+      n = firstEl((node) => lastOf(linePages(node)) > reader.page);
+      if (n >= count) return partBeside(1) && partBeside(1).at === reader.at ? { paragraph: reader.from + count, offset: 0 } : null;
+      const node = reader.els[n];
+      offset = linePages(node)[0] > reader.page ? 0 : firstChar(node, (box) => pageAt(box.left) > reader.page);
+    } else {
+      const bottom = stage.getBoundingClientRect().bottom - 1;
+      n = firstEl((node) => node.getBoundingClientRect().bottom > bottom);
+      if (n >= count) return partBeside(1) && partBeside(1).at === reader.at ? { paragraph: reader.from + count, offset: 0 } : null;
+      const node = reader.els[n];
+      offset = node.getBoundingClientRect().top >= bottom ? 0 : firstChar(node, (box) => box.top >= bottom);
+    }
+    return { paragraph: reader.from + n, offset };
+  }
+
+  // The place of what is on screen: the first character at the top.
+  function placeNow() {
+    const start = screenStart();
+    return { chapter: readChapter().index, paragraph: start.paragraph, offset: start.offset };
+  }
+
+  // The text on screen as a range, for listening from this page.
+  function pageRange() {
+    return { chapter: readChapter().index, from: screenStart(), to: screenEnd() };
+  }
+
+  // The paragraphs with a line on screen, as [first, last]; null when there is none.
+  function onScreen() {
+    let first;
+    let after;
+    if (look.mode === "pages") {
+      first = firstEl((node) => lastOf(linePages(node)) >= reader.page);
+      after = firstEl((node) => linePages(node)[0] > reader.page);
+    } else {
+      const top = topLine();
+      const bottom = stage.getBoundingClientRect().bottom;
+      first = firstEl((node) => node.getBoundingClientRect().bottom > top + 1);
+      after = firstEl((node) => node.getBoundingClientRect().top >= bottom - 1);
+    }
+    return after > first ? [reader.from + first, reader.from + after - 1] : null;
+  }
+
+  // Shows a place: lays out its part unless that is on screen, then brings the line
+  // holding its character to the page in view, or to the top of the scroll. Showing is
+  // not moving: the caller says when the user has gone there.
+  function showPlace(place) {
     const to = pullIn(reader.text.chapters, place);
     const chapter = reader.text.chapters[to.at];
     const part = Math.floor(to.paragraph / partSize(chapter.paragraphs.length));
     if (to.at !== reader.at || part !== reader.part) buildPart(to.at, part);
-    const el = reader.els[to.paragraph - reader.from];
-    if (!el) return; // a chapter without text
+    const node = reader.els[to.paragraph - reader.from];
+    if (!node) return;
     const length = chapter.paragraphs[to.paragraph].length;
-    const drawn = found ? charBox(el, to.offset) : null;
+    const drawn = length > 0 ? charBox(node, Math.min(to.offset, length - 1)) : null;
     if (look.mode === "pages") {
-      const on = linePages(el);
-      reader.page = drawn ? Math.min(pageAt(drawn.left), reader.pages - 1) : on[lineOf(on.length, length, to.offset)];
+      reader.page = Math.min(drawn ? pageAt(drawn.left) : linePages(node)[0], reader.pages - 1);
       showPage();
       return;
     }
-    const box = el.getBoundingClientRect();
-    const lineHeight = lineHeightOf(el);
-    let down; // from the paragraph's top to the line's
-    if (drawn) down = drawn.top - (lineHeight - drawn.height) / 2 - box.top;
-    else {
-      const lines = Math.max(1, Math.round(box.height / lineHeight));
-      down = (lineOf(lines, length, to.offset) * box.height) / lines;
-    }
-    stage.scrollTop += box.top + down - topLine();
+    const box = node.getBoundingClientRect();
+    const down = drawn ? drawn.top - (lineHeightOf(node) - drawn.height) / 2 - box.top : 0;
+    stage.scrollTop += box.top + Math.max(0, down) - topLine();
     ownTop = stage.scrollTop;
   }
 
-  // The text is laid out anew (the window's size or a display setting changed): the
-  // place stays, and none of this is a move by the user.
+  // Laid out anew (the window's size or a setting changed): the place stays (or the
+  // voice, while it is followed), and none of this is a move by the user.
   function relayout() {
     layout();
-    // A scroll that has not come to rest goes on from where it is.
-    if (restTimer === null) showPlace(reader.place);
+    if (following()) followVoice();
+    else if (restTimer === null) showPlace(reader.place);
     showChrome();
   }
 
-  // --- moving in the reader ---------------------------------------------------------
+  // --- moving in the reader ---------------------------------------------------------------
 
   // The user has moved: a page turn, a scroll come to rest, or a jump. The place on
-  // screen becomes the book's position, and the laptop hears of it a moment after the
-  // last move. A position set by listening holds the second the audio was at: it stays
-  // while the reader is in its paragraph, so that going back to the player resumes right
-  // there. (Laying out the text, opening the reader, a display setting and a resize
-  // never come here.)
+  // screen becomes the reading place (the laptop hears of it a moment later), and the
+  // reader stops following the voice: the audio goes on, and the floating window offers
+  // the way back.
   function readerMoved() {
     clearTimeout(restTimer);
     restTimer = null;
@@ -2679,34 +3277,30 @@
     reader.place = placeNow();
     ownTop = stage.scrollTop;
     const { id, place } = reader;
-    const pos = readMirror(id);
-    const there = pos && pos.chapter === place.chapter && pos.paragraph === place.paragraph;
-    if (!there || (pos.seconds === null && pos.offset !== place.offset))
-      movePosition(id, place.chapter, place.paragraph, null, true, place.offset);
-    clearTimeout(sendTimer);
-    sendTimer = setTimeout(() => pushPosition(id), SEND_AFTER_MS);
+    const held = getPlaces(id).reading;
+    if (!held || held.chapter !== place.chapter || held.paragraph !== place.paragraph || held.offset !== place.offset) {
+      // Before the laptop's places came, a move does not outrank a newer one it holds.
+      if (reader.early) reader.earlyMoved = true;
+      putPlaces(id, readerMovedPlaces(getPlaces(id), place, Date.now(), reader.early));
+      syncSoon(id);
+    }
+    if (L && L.id === id) setFollow("move");
     showChrome();
   }
 
-  // A scroll still on its way counts as come to rest. Asked before the book's position
-  // is read for another view, or sent.
   function settleReader() {
     if (reader && restTimer !== null) readerMoved();
   }
 
   // A jump: to a chapter, a bookmark, a search hit, or to where the slider was let go.
   function jumpTo(place, found = false) {
-    showPlace(place, found);
+    showPlace(place);
     readerMoved();
     if (!found) return;
-    // The paragraph the hit is in stays tinted until the user moves on.
     reader.hit = reader.els[pullIn(reader.text.chapters, place).paragraph - reader.from] || null;
     if (reader.hit) reader.hit.classList.add("hit");
   }
 
-  // A page turn. Past the last page comes the first page of what follows (the rest of a
-  // long chapter, else the next chapter); before the first page, the LAST page of what
-  // comes before. Where the book begins or ends, nothing.
   function turnPage(dir) {
     if (reader.page + dir >= 0 && reader.page + dir < reader.pages) reader.page += dir;
     else {
@@ -2719,9 +3313,6 @@
     readerMoved();
   }
 
-  // Scroll mode's controls above and below the text. Another chapter opens at its
-  // beginning; the part before, of the same long chapter, where it ends: there the text
-  // goes on into what was just read.
   function turnPart(dir) {
     const to = partBeside(dir);
     if (!to) return;
@@ -2736,17 +3327,17 @@
 
   stage.addEventListener("click", (ev) => {
     if (!reader || ev.target.closest("button")) return;
-    if (!getSelection().isCollapsed) return; // the user is selecting text, not tapping
+    if (!getSelection().isCollapsed) return; // selecting text, not tapping
+    if (reader.menu) return setMenu(false);
+    if (look.mode !== "pages") return setMenu(true);
     const box = stage.getBoundingClientRect();
     const x = ev.clientX - box.left;
-    // The middle third is for the menu, and so is any tap while it is shown, or where
-    // there are no pages to turn. Else the left third goes back, the right third on.
-    const middle = x >= box.width / 3 && x < (box.width * 2) / 3;
-    if (reader.menu || look.mode !== "pages" || middle) setMenu(!reader.menu);
+    // Thirds: back, the menu, forward. Anywhere: the next page (the menu has its button).
+    if (look.tap === "anywhere") return turnPage(1);
+    if (x >= box.width / 3 && x < (box.width * 2) / 3) setMenu(true);
     else turnPage(x < box.width / 3 ? -1 : 1);
   });
 
-  // A finger drawn sideways over a page turns it, as it would a leaf.
   stage.addEventListener(
     "touchstart",
     (ev) => {
@@ -2760,17 +3351,14 @@
     if (!from || !reader || look.mode !== "pages" || !getSelection().isCollapsed) return;
     const dx = ev.changedTouches[0].clientX - from.x;
     const dy = ev.changedTouches[0].clientY - from.y;
-    // Far enough, and sideways: not a tap, nor a finger that slid down the page.
     if (Math.abs(dx) < SWIPE_PX || Math.abs(dx) < 1.5 * Math.abs(dy)) return;
-    if (ev.cancelable) ev.preventDefault(); // no tap follows it
+    if (ev.cancelable) ev.preventDefault();
     turnPage(dx < 0 ? 1 : -1);
   });
 
-  // Pages turn from the keyboard too. (Scroll mode needs nothing: the browser scrolls
-  // the stage by itself.)
   document.addEventListener("keydown", (ev) => {
     if (!reader || look.mode !== "pages" || ev.altKey || ev.ctrlKey || ev.metaKey) return;
-    if (readView.querySelector("dialog[open]")) return;
+    if (document.querySelector("dialog[open]")) return;
     if (ev.target instanceof Element && ev.target.closest("input, select, textarea")) return;
     const dir = ev.key === "ArrowLeft" || ev.key === "PageUp" ? -1 : ev.key === "ArrowRight" || ev.key === "PageDown" ? 1 : 0;
     if (dir === 0) return;
@@ -2783,43 +3371,29 @@
     () => {
       if (!reader) return;
       if (look.mode === "pages") {
-        // Pages do not scroll. Should the browser move the stage all the same (its own
-        // "find in page" may), back it goes.
         if (stage.scrollLeft !== 0) stage.scrollLeft = 0;
         if (stage.scrollTop !== 0) stage.scrollTop = 0;
         return;
       }
-      // Where the reader itself put the text: not the user's doing.
-      if (Math.abs(stage.scrollTop - ownTop) < 2) return;
-      reader.moved = true; // a position the laptop gives now no longer moves the text
+      if (Math.abs(stage.scrollTop - ownTop) < 2) return; // the reader's own doing
+      reader.moved = true;
       clearTimeout(restTimer);
       restTimer = setTimeout(readerMoved, REST_MS);
     },
     { passive: true },
   );
 
-  // The window changed size, or the phone was turned: the same place in the new layout.
   new ResizeObserver(() => {
     if (reader && !readView.hidden) relayout();
   }).observe(stage);
 
-  $("#read-prev").addEventListener("click", () => {
-    if (reader) turnPart(-1);
-  });
-  $("#read-next").addEventListener("click", () => {
-    if (reader) turnPart(1);
-  });
-  $("#read-page-prev").addEventListener("click", () => {
-    if (reader) turnPage(-1);
-  });
-  $("#read-page-next").addEventListener("click", () => {
-    if (reader) turnPage(1);
-  });
+  $("#read-prev").addEventListener("click", () => reader && turnPart(-1));
+  $("#read-next").addEventListener("click", () => reader && turnPart(1));
+  $("#read-page-prev").addEventListener("click", () => reader && turnPage(-1));
+  $("#read-page-next").addEventListener("click", () => reader && turnPage(1));
 
-  // --- the reader's menu ------------------------------------------------------------
+  // --- the menu -----------------------------------------------------------------------------
 
-  // The menu: a bar over the top of the text and one over its foot. Hidden when the
-  // reader opens; a tap in the middle of the text shows or hides it.
   function setMenu(on) {
     reader.menu = on;
     $("#read-top").hidden = !on;
@@ -2828,12 +3402,11 @@
     if (on) refreshReaderBook();
   }
 
-  // The laptop renders on while the user reads. When the menu is shown it is asked
-  // again, so that "Listen from here" and the contents know which chapters have audio by
-  // now. No answer: what was known stays.
+  // The laptop renders on while the user reads: when the menu is shown it is asked again,
+  // so the contents and the headphone know which chapters have audio by now.
   function refreshReaderBook() {
     const { id } = reader;
-    api("/api/books/" + encodeURIComponent(id)).then(
+    api(bookPath(id)).then(
       (book) => {
         if (!reader || reader.id !== id) return;
         setReaderBook(book);
@@ -2843,23 +3416,26 @@
     );
   }
 
-  // at: where the chapter is in the text's list.
   function progressText(fraction, at) {
     return t("readProgress", { percent: percentOf(fraction), n: at + 1, total: reader.text.chapters.length });
   }
 
-  // What is written around the text: the chapter's name, how far through the book the
-  // place is, whether what is on screen has a bookmark, and whether the chapter can be
-  // listened to.
+  // What is written around the text: the chapter's name, progress, the clock, the
+  // bookmark control, and the listen bar.
   function showChrome() {
-    const { id, text, at, place } = reader;
+    const { text, at, place } = reader;
     const chapter = text.chapters[at];
     const paged = look.mode === "pages";
     const fraction = bookFraction(text.chapters, text.sizes, place);
     const progress = progressText(fraction, at);
-    $("#read-back").href = "#/book/" + id;
+    $("#read-back").href = readerFrom;
     $("#read-chapter").textContent = readName(chapter.index);
-    $("#read-progress").textContent = paged ? progress + " · " + (reader.page + 1) + " / " + reader.pages : progress;
+    const title = $("#read-title");
+    title.hidden = !look.showTitle;
+    title.textContent = readName(chapter.index) || " ";
+    // With the listen bar in the row, the progress is the short one.
+    const short = percentOf(fraction) + "%";
+    $("#read-progress").textContent = L ? short : paged ? progress + " · " + (reader.page + 1) + " / " + reader.pages : progress;
     $("#read-page-prev").hidden = !paged;
     $("#read-page-next").hidden = !paged;
     if (!sliding) {
@@ -2867,13 +3443,18 @@
       slider.setAttribute("aria-valuetext", progress);
       $("#read-slide-label").textContent = progress;
     }
-    // Only a chapter whose audio can be played now.
-    const listed = reader.meta.get(chapter.index);
-    $("#read-listen").hidden = !(listed && listed.audio_seconds > 0);
+    showClock();
     showMarks();
+    showListenBar();
+    showNote();
   }
 
-  // The bookmarks on what is on screen.
+  function showClock() {
+    const box = $("#read-clock");
+    box.hidden = !look.showClock;
+    box.textContent = new Date().toLocaleTimeString(lang, { hour: "2-digit", minute: "2-digit" });
+  }
+
   function marksHere() {
     const range = onScreen();
     if (!range) return [];
@@ -2883,7 +3464,6 @@
     );
   }
 
-  // The bookmark control is "set" when a paragraph on screen has a bookmark.
   function showMarks() {
     const set = marksHere().length > 0;
     const toggle = $("#read-mark");
@@ -2892,8 +3472,6 @@
     if (contentsBox.open) renderMarks();
   }
 
-  // A change to the list made in the reader: shown at once, and sent to the laptop a
-  // moment after the last one (several changes go together).
   function changeMarks(change) {
     const { id } = reader;
     writeMarks(id, change(readMarks(id), Date.now()));
@@ -2902,7 +3480,6 @@
     markTimer = setTimeout(() => syncMarks(id), SEND_AFTER_MS);
   }
 
-  // Pressed when set, it removes every bookmark on screen; else it sets one at the place.
   $("#read-mark").addEventListener("click", () => {
     if (!reader) return;
     const here = marksHere();
@@ -2914,23 +3491,12 @@
     );
   });
 
-  $("#read-menu").addEventListener("click", () => {
-    if (reader) setMenu(!reader.menu);
-  });
+  $("#read-menu").addEventListener("click", () => reader && setMenu(!reader.menu));
 
-  // A sheet closes by its Close button, or by a tap beside it.
-  for (const box of readView.querySelectorAll("dialog")) {
-    box.addEventListener("click", (ev) => {
-      const edge = box.getBoundingClientRect();
-      const inside =
-        ev.clientX >= edge.left && ev.clientX < edge.right && ev.clientY >= edge.top && ev.clientY < edge.bottom;
-      if ((ev.target === box && !inside) || ev.target.closest("[data-close]")) box.close();
-    });
-  }
+  for (const box of readView.querySelectorAll("dialog")) closeOnTapOutside(box);
 
-  // --- contents and bookmarks -------------------------------------------------------
+  // --- contents and bookmarks -------------------------------------------------------------
 
-  // One sheet, two lists. marks: the bookmarks are shown, else the chapters.
   function showTab(marks) {
     $("#read-tab-chapters").setAttribute("aria-selected", String(!marks));
     $("#read-tab-marks").setAttribute("aria-selected", String(marks));
@@ -2938,41 +3504,38 @@
     $("#read-marks-box").hidden = !marks;
   }
 
-  // Every chapter of the book, rendered or not: each can be read. Returns the row of
-  // the one on screen.
+  // Every chapter: each can be read; one with audio can also be listened to from its
+  // start. Returns the row of the one on screen.
   function renderContents() {
     let current = null;
     $("#read-chapters").replaceChildren(
       ...reader.text.chapters.map((chapter, at) => {
-        const li = document.createElement("li");
-        const row = document.createElement("button");
+        const li = el("li");
+        const row = el("button", "row");
         row.type = "button";
-        row.className = "row";
         row.dataset.at = at;
-        const name = document.createElement("span");
-        name.textContent = readName(chapter.index);
-        row.append(name);
+        row.append(el("span", "", readName(chapter.index)));
         const listed = reader.meta.get(chapter.index);
+        li.append(row);
         if (listed && listed.audio_seconds > 0) {
-          const audio = document.createElement("span");
-          audio.className = "muted";
-          audio.textContent = t("readHasAudio");
-          row.append(audio);
+          const listen = el("button", "plain listen-chapter", "▶");
+          listen.type = "button";
+          listen.dataset.listen = chapter.index;
+          listen.setAttribute("aria-label", t("listenFromChapter"));
+          listen.title = t("listenFromChapter");
+          li.append(listen);
         }
         if (at === reader.at) {
           li.classList.add("current");
           row.setAttribute("aria-current", "true");
           current = li;
         }
-        li.append(row);
         return li;
       }),
     );
     return current;
   }
 
-  // The bookmarks: the chapter's name, how the paragraph begins, and the day it was set.
-  // A tap on one goes there; each can be removed.
   function renderMarks() {
     const { id, text } = reader;
     const marks = shownMarks(readMarks(id), text.chapters);
@@ -2981,26 +3544,20 @@
     $("#read-marks").hidden = marks.length === 0;
     $("#read-marks").replaceChildren(
       ...marks.map((m) => {
-        const li = document.createElement("li");
-        const row = document.createElement("button");
+        const li = el("li");
+        const row = el("button", "row");
         row.type = "button";
-        row.className = "row";
-        const name = document.createElement("strong");
-        name.textContent = readName(m.chapter);
-        const words = document.createElement("span");
-        words.textContent = excerpt(chapters.get(m.chapter).paragraphs[m.paragraph]);
-        const day = document.createElement("span");
-        day.className = "muted";
-        day.textContent = new Date(m.created).toLocaleDateString(lang);
-        row.append(name, words, day);
-        const drop = document.createElement("button");
+        row.append(
+          el("strong", "", readName(m.chapter)),
+          el("span", "", excerpt(chapters.get(m.chapter).paragraphs[m.paragraph])),
+          el("span", "muted", new Date(m.created).toLocaleDateString(lang)),
+        );
+        const drop = el("button", "plain drop", "×");
         drop.type = "button";
-        drop.className = "plain drop";
-        drop.textContent = "×";
         drop.setAttribute("aria-label", t("readBookmarkRemove"));
-        for (const button of [row, drop]) {
-          button.dataset.chapter = m.chapter;
-          button.dataset.paragraph = m.paragraph;
+        for (const b of [row, drop]) {
+          b.dataset.chapter = m.chapter;
+          b.dataset.paragraph = m.paragraph;
         }
         li.append(row, drop);
         return li;
@@ -3016,16 +3573,21 @@
     if (current) current.scrollIntoView({ block: "center" });
   }
 
-  $("#read-contents-open").addEventListener("click", () => {
-    if (reader) openContents();
-  });
+  $("#read-contents-open").addEventListener("click", () => reader && openContents());
   $("#read-tab-chapters").addEventListener("click", () => showTab(false));
   $("#read-tab-marks").addEventListener("click", () => showTab(true));
 
-  // A chapter chosen from the contents opens at its start.
   $("#read-chapters").addEventListener("click", (ev) => {
+    if (!reader) return;
+    const listen = ev.target.closest("button[data-listen]");
+    if (listen) {
+      contentsBox.close();
+      setMenu(false);
+      listenChapter(Number(listen.dataset.listen));
+      return;
+    }
     const row = ev.target.closest("button[data-at]");
-    const chapter = row && reader && reader.text.chapters[Number(row.dataset.at)];
+    const chapter = row && reader.text.chapters[Number(row.dataset.at)];
     if (!chapter) return;
     contentsBox.close();
     setMenu(false);
@@ -3033,11 +3595,11 @@
   });
 
   $("#read-marks").addEventListener("click", (ev) => {
-    const button = ev.target.closest("button[data-chapter]");
-    if (!button || !reader) return;
-    const chapter = Number(button.dataset.chapter);
-    const paragraph = Number(button.dataset.paragraph);
-    if (button.classList.contains("drop")) {
+    const b = ev.target.closest("button[data-chapter]");
+    if (!b || !reader) return;
+    const chapter = Number(b.dataset.chapter);
+    const paragraph = Number(b.dataset.paragraph);
+    if (b.classList.contains("drop")) {
       changeMarks((list, now) => removeMark(list, chapter, paragraph, now));
       return;
     }
@@ -3046,23 +3608,16 @@
     jumpTo({ chapter, paragraph, offset: 0 });
   });
 
-  // --- search -----------------------------------------------------------------------
+  // --- search -------------------------------------------------------------------------------
 
-  // A hit: the chapter's name, and the words around the match, which stands out.
   function hitRow(hit, n) {
-    const li = document.createElement("li");
-    const row = document.createElement("button");
+    const li = el("li");
+    const row = el("button", "row");
     row.type = "button";
-    row.className = "row";
     row.dataset.hit = n;
-    const name = document.createElement("span");
-    name.className = "muted";
-    name.textContent = readName(hit.chapter);
-    const words = document.createElement("span");
-    const match = document.createElement("mark");
-    match.textContent = hit.match;
-    words.append(hit.before, match, hit.after); // strings become text, never HTML
-    row.append(name, words);
+    const words = el("span");
+    words.append(hit.before, el("mark", "", hit.match), hit.after); // strings become text, never HTML
+    row.append(el("span", "muted", readName(hit.chapter)), words);
     li.append(row);
     return li;
   }
@@ -3085,7 +3640,6 @@
     $("#read-hits").replaceChildren(...hits.map(hitRow));
   }
 
-  // The search runs as the query is typed, a moment after the last key.
   function searchSoon() {
     clearTimeout(searchTimer);
     searchTimer = setTimeout(runSearch, SEARCH_AFTER_MS);
@@ -3099,16 +3653,15 @@
     queryBox.select();
   });
   queryBox.addEventListener("input", (ev) => {
-    if (!ev.isComposing) searchSoon(); // not while an input method is still putting a word together
+    if (!ev.isComposing) searchSoon();
   });
   queryBox.addEventListener("compositionend", searchSoon);
   queryBox.addEventListener("keydown", (ev) => {
     if (ev.key !== "Enter" || ev.isComposing) return;
     runSearch();
-    queryBox.blur(); // puts away the phone's keyboard, which lies over the results
+    queryBox.blur();
   });
 
-  // A tap on a hit goes to the match and closes the search.
   $("#read-hits").addEventListener("click", (ev) => {
     const row = ev.target.closest("button[data-hit]");
     const hit = row && reader && reader.hits[Number(row.dataset.hit)];
@@ -3118,42 +3671,40 @@
     jumpTo(hit, true);
   });
 
-  // --- display settings -------------------------------------------------------------
+  // --- settings -----------------------------------------------------------------------------
 
-  // Kept per device in localStorage ("reader"), never sent to the laptop.
+  // Kept per browser in localStorage ("reader"), the same for every book, never sent.
   function showLook() {
-    for (const theme of READ_THEMES) readView.classList.toggle("theme-" + theme, theme === look.theme);
-    for (const button of readView.querySelectorAll("[data-look]")) {
-      const key = button.dataset.look;
-      if (key !== "size") button.setAttribute("aria-pressed", String(look[key] === button.dataset.value));
-    }
+    const colours = coloursOf(look, systemDark.matches);
+    for (const name of Object.keys(Logic.READER_THEMES)) readView.classList.toggle("theme-" + name, name === colours.name);
+    for (const b of readView.querySelectorAll("[data-look]")) b.setAttribute("aria-pressed", String(String(look[b.dataset.look]) === b.dataset.value));
+    for (const box of readView.querySelectorAll("[data-check]")) box.checked = Boolean(look[box.dataset.check]);
+    $("#read-size-slider").value = String(look.size);
     $("#read-size").textContent = String(look.size);
-    $("#read-smaller").disabled = look.size === READ_SIZES[0];
-    $("#read-larger").disabled = look.size === lastOf(READ_SIZES);
+    $("#read-tap-hint").hidden = look.tap !== "anywhere";
+    $("#read-night").setAttribute("aria-pressed", String(colours.night));
     // Keeping the screen on is the browser's to give. Where it cannot, the setting says so.
     const can = "wakeLock" in navigator;
-    $("#read-awake").checked = can && look.awake;
     $("#read-awake").disabled = !can;
+    if (!can) $("#read-awake").checked = false;
     $("#read-awake-none").hidden = can;
   }
 
-  // A change applies at once and keeps the place.
   function setLook(change) {
-    // Only what the user has chosen is kept, so a theme never picked keeps following the
-    // system's dark setting when something else is changed.
-    let kept = null;
-    try {
-      kept = JSON.parse(localStorage.getItem("reader") || "null");
-    } catch {
-      kept = null;
-    }
-    const chosen = { ...(kept && typeof kept === "object" ? kept : {}), ...change };
-    keep("reader", JSON.stringify(chosen)); // if it cannot be kept, it applies now all the same
-    look = readerLook(chosen, matchMedia("(prefers-color-scheme: dark)").matches);
+    const kept = readJSON("reader");
+    const chosen = { ...(kept && typeof kept === "object" ? kept : {}), ...look, ...change };
+    look = validSettings(chosen);
+    keep("reader", JSON.stringify(look));
     showLook();
     if (!reader) return;
-    if ("mode" in change || "size" in change || "spacing" in change) relayout();
+    if (changesLayout(change) || "showTitle" in change) relayout();
+    if ("speakerColours" in change) {
+      painted.forEach((p) => paintParagraph(p, null));
+      painted = new Set();
+      paintMarks();
+    }
     if ("awake" in change) keepAwake();
+    showChrome();
   }
 
   $("#read-settings-open").addEventListener("click", () => {
@@ -3161,19 +3712,27 @@
     $("#read-settings").showModal();
   });
   $("#read-settings").addEventListener("click", (ev) => {
-    const button = ev.target.closest("[data-look]");
-    if (!button) return;
-    const key = button.dataset.look;
-    if (key !== "size") return setLook({ [key]: button.dataset.value });
-    // Smaller and larger: one step along the sizes.
-    const size = READ_SIZES[READ_SIZES.indexOf(look.size) + Number(button.dataset.value)];
-    if (size) setLook({ size });
+    const b = ev.target.closest("[data-look]");
+    if (!b) return;
+    const key = b.dataset.look;
+    // A background chosen by hand is what the user wants to see now.
+    if (key === "theme") setLook({ theme: b.dataset.value, night: false, followSystem: false });
+    else setLook({ [key]: b.dataset.value });
   });
-  $("#read-awake").addEventListener("change", (ev) => setLook({ awake: ev.target.checked }));
+  for (const box of readView.querySelectorAll("[data-check]")) {
+    box.addEventListener("change", () => setLook({ [box.dataset.check]: box.checked }));
+  }
+  // The size: shown while the slider moves, applied when it is let go.
+  $("#read-size-slider").addEventListener("input", (ev) => {
+    $("#read-size").textContent = ev.target.value;
+  });
+  $("#read-size-slider").addEventListener("change", (ev) => setLook({ size: Number(ev.target.value) }));
+  $("#read-night").addEventListener("click", () => {
+    const night = coloursOf(look, systemDark.matches).night;
+    setLook({ night: !night, followSystem: false });
+  });
+  systemDark.addEventListener("change", () => showLook());
 
-  // Keeps the screen on while the reader is shown, if the user asked for that and the
-  // browser can. The browser lets go of it whenever the page is hidden, so it is asked
-  // again when the page is back.
   async function keepAwake() {
     const wanted = () => Boolean(reader) && look.awake && !document.hidden && "wakeLock" in navigator;
     if (!wanted()) {
@@ -3193,15 +3752,11 @@
       // Refused (a battery saver, for one): reading goes on without it.
     }
     wakeAsked = false;
-    if (wakeLock && !wanted()) keepAwake(); // the reader was left while the browser was asked
+    if (wakeLock && !wanted()) keepAwake();
   }
 
-  // --- the progress slider and "Listen from here" -----------------------------------
+  // --- the progress slider ------------------------------------------------------------------
 
-  // The slider runs over the whole book: its value is the share of the book's characters
-  // before the place. While it is held, the label says where it would go; let go, the
-  // reader goes there. (As for the player's scrubber: whichever event says first that
-  // the hold is over counts.)
   const slideTo = () => placeAtFraction(reader.text.chapters, reader.text.sizes, Number(slider.value) / SLIDER_STEPS);
 
   slider.addEventListener("input", () => {
@@ -3221,79 +3776,88 @@
   for (const type of ["change", "pointerup", "touchend"]) slider.addEventListener(type, () => endSlide(false));
   for (const type of ["pointercancel", "touchcancel", "blur"]) slider.addEventListener(type, () => endSlide(true));
 
-  // "Listen from here" opens the player on the chapter on screen, playing. The player
-  // starts by the book's position, which stands only while its paragraph is on screen
-  // (it holds the second the audio was at). Anywhere else (another chapter, a newer
-  // position from the phone) the place on screen goes first.
-  $("#read-listen").addEventListener("click", () => {
-    if (!reader) return;
-    settleReader();
-    const { id } = reader;
-    const chapter = readChapter().index;
-    const pos = readMirror(id);
-    const range = onScreen();
-    const seen = pos && pos.chapter === chapter && range && pos.paragraph >= range[0] && pos.paragraph <= range[1];
-    if (!seen) {
-      const place = placeNow();
-      movePosition(id, place.chapter, place.paragraph, null, true, place.offset);
-    }
-    sessionStorage.setItem("autoplay", "1");
-    const to = "#/book/" + id + "/play/" + chapter;
-    // Already there when Back was pressed and the player has not shown yet: no hashchange
-    // would come, and the flag would wait for some later opening of the player.
-    if (location.hash === to) route();
-    else location.replace(to); // in the reader's place, as above
-  });
+  // --- opening and leaving the reader -------------------------------------------------------
 
-  // --- opening and leaving the reader -----------------------------------------------
+  let readerFrom = "#/"; // where the reader's back link goes: the view it was opened from
 
   // Opens the reader at a place, or brings it to one: not a move by the user.
   function openAt(place) {
-    clearTimeout(restTimer); // a scroll of the user's is not taken for one to this place
+    clearTimeout(restTimer);
     restTimer = null;
-    reader.place = pullIn(reader.text.chapters, place);
-    showPlace(reader.place);
+    showPlace(pullIn(reader.text.chapters, place));
+    reader.place = placeNow();
     showChrome();
   }
 
   async function showRead(id) {
     stopPolling();
     const seq = ++viewSeq;
+    const hash = "#/read/" + id;
     if (reader && reader.id === id && !readView.hidden) {
-      // On screen already (the language was changed): only what is written around the text.
+      // On screen already (the language was changed): only what is around the text.
       showTurns();
       showChrome();
       return;
     }
-    const base = "/api/books/" + encodeURIComponent(id);
-    const [book, text, server, late] = await withPosition(id, [api(base), loadText(id)]);
-    if (seq !== viewSeq || location.hash !== "#/book/" + id + "/read") return;
+    // The laptop's places come with the book, or a moment later: a slow laptop must not
+    // hold the page back.
+    const synced = syncPlaces(id).then(
+      () => true,
+      () => false,
+    );
+    let answered = false;
+    synced.then(() => (answered = true)); // before the race below sees it
+    const [book, text] = await Promise.all([api(bookPath(id)), loadText(id)]);
+    await Promise.race([synced, wait(1500)]);
+    if (seq !== viewSeq || location.hash !== hash) return;
     rerender = () => showRead(id);
     leaveReader(); // another book's, if the address was changed by hand
-    // Shown before the text is laid out: the place is found by measuring it. This is
-    // also when the player, if the user comes from it, records where it was.
     show("read", book.title);
     reader = { id, text, at: -1, part: -1, from: 0, els: [], lines: new Map(), page: 0, pages: 1, pitch: 1 };
-    Object.assign(reader, { place: null, moved: false, menu: false, hit: null, hits: [] });
+    Object.assign(reader, { place: null, moved: false, menu: false, hit: null, hits: [], follow: null, note: null });
     setReaderBook(book);
+    rememberChapters(book);
+    markOpened(id);
     showLook();
     setMenu(false);
-    // At the book's position; a book never opened, at its beginning.
-    openAt(newestPosition(id, server) || { chapter: text.chapters[0].index, paragraph: 0, offset: 0 });
-    // A newer position, set on the phone, that the laptop gives only now: the reader goes
-    // there, unless the user has moved meanwhile.
-    const arrive = (newer) => {
-      if (newer && reader && reader.id === id && !reader.moved) openAt(newer);
-    };
-    // Not in time, and this browser has no position to send and hear the laptop's by.
-    if (server === undefined && !readMirror(id)) late.then((pos) => arrive(pos && newestPosition(id, pos)));
-    // As on the book page: a position the laptop has not heard of goes to it, and is sent
-    // again to hear what it holds when its own did not come in time.
-    if (server === undefined) told.delete(id);
-    pushPosition(id).then(arrive);
+    const atVoice = voiceWanted === id && L && L.id === id;
+    voiceWanted = null;
+    // Opened before the laptop answered (not at the voice, which is this device's own
+    // live place): moves made until it answers are "early" (see readerMovedPlaces). A
+    // laptop that never answers ends that after a while.
+    const opened = reader;
+    opened.early = !answered && !atVoice;
+    opened.earlyMoved = false;
+    opened.heard = false;
+    if (opened.early) setTimeout(() => (opened.early = false), EARLY_MAX_MS);
+    const places = getPlaces(id);
+    const first = { chapter: text.chapters[0].index, paragraph: 0, offset: 0 };
+    openAt((atVoice ? places.listening : places.reading || places.listening) || first);
+    // The book is being heard: follow the voice when it is on screen (or when asked to
+    // go to it), else offer the way back to it.
+    if (L && L.id === id) {
+      adoptText();
+      const onPage = L.mark && inRange(pageRange(), L.index, L.mark.point);
+      reader.follow = followAfter(null, atVoice || onPage ? "listen" : "move", Date.now());
+      paintMarks();
+      if (atVoice) followVoice();
+      showFloat();
+    }
+    // A newer reading place that the laptop gives only now: the reader goes there (see
+    // readingHeard), unless an exchange of the run already brought it while early.
+    synced.then((ok) => {
+      opened.early = false;
+      readingHeard(opened, ok);
+    });
     syncMarks(id);
     keepAwake();
-    stage.focus({ preventScroll: true }); // the keys turn pages, or scroll the text, at once
+    clearInterval(clockTimer);
+    clockTimer = setInterval(() => reader && showClock(), 20000);
+    stage.focus({ preventScroll: true });
+    if (pendingListen === id) {
+      pendingListen = null;
+      listenResume();
+    }
   }
 
   // The reader is left for another view. Called while its text is still on screen.
@@ -3301,70 +3865,1136 @@
     if (!reader) return;
     settleReader();
     const { id } = reader;
-    for (const timer of [sendTimer, markTimer, searchTimer]) clearTimeout(timer);
+    for (const timer of [markTimer, searchTimer, floatTimer]) clearTimeout(timer);
+    clearInterval(clockTimer);
     for (const box of readView.querySelectorAll("dialog[open]")) box.close();
     $("#read-top").hidden = true;
     $("#read-bottom").hidden = true;
+    $("#float").hidden = true;
+    $("#listen-note").hidden = true;
     sliding = false;
     reader = null;
+    painted = new Set();
     // No book's text stays in a view that is not shown.
-    for (const el of [pageBox, $("#read-chapters"), $("#read-marks"), $("#read-hits")]) el.replaceChildren();
+    for (const node of [pageBox, $("#read-chapters"), $("#read-marks"), $("#read-hits")]) node.replaceChildren();
     queryBox.value = "";
     $("#read-search-note").textContent = "";
     keepAwake();
-    // What the laptop has not heard of goes now, without waiting out the moment.
-    pushPosition(id);
+    syncPlaces(id).catch(() => {});
     syncMarks(id);
   }
 
   // The page goes to the background, or away: the same, in requests that outlive it.
-  function readerHidden() {
-    if (!reader) return;
-    settleReader();
-    pushPosition(reader.id);
-    if (marksToSend(readMarks(reader.id)).length > 0) syncMarks(reader.id, true);
+  function pageHidden() {
+    if (reader) {
+      settleReader();
+      syncPlaces(reader.id, true).catch(() => {});
+      if (marksToSend(readMarks(reader.id)).length > 0) syncMarks(reader.id, true);
+    }
+    if (L) saveListen("push", true);
   }
-  window.addEventListener("pagehide", readerHidden);
+  window.addEventListener("pagehide", pageHidden);
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) readerHidden();
+    if (document.hidden) pageHidden();
     keepAwake();
   });
 
-  showLook();
+  // --- listening ------------------------------------------------------------------------------
 
-  // --- routing ----------------------------------------------------------------------
+  // One voice for the whole page: the chapter being heard plays in #listen-audio, inside
+  // the reader or under the other views (the mini bar). While the reader shows the book
+  // being heard, the line being read is marked (and in a long line its sentence) and the
+  // pages follow it; a reading move stops following, and a window floating over the page
+  // offers "Back to the voice" and "Listen from this page" (decisions 2, 3 and 5).
+  const audio = $("#listen-audio");
+  const panel = $("#listen-panel");
+  // The session, null when nothing is heard: {id, title, book, index, lines, paragraphs,
+  // model, mark, key, restore, saved, blocked, failed}. restore: {at, play} until the
+  // chapter's audio has loaded (the place to start from). blocked: {chapter, state} when
+  // playing stopped at a chapter without audio.
+  let L = null;
+  let listenSeq = 0;
+  let lastSave = 0;
+  let lastPush = 0;
+  let floatTimer = null;
+  let waitTimer = null;
+  let noteTimer = null;
+  let pendingTimer = null;
+  let scrubbing = false;
+  let rate = validRate(Number(localStorage.getItem("rate")) || 1);
+  const SAVE_EVERY_MS = 3000;
+  const PUSH_EVERY_MS = 30000;
+  const WAIT_MS = 8000; // how often a chapter being rendered is asked after
+  const SLEEP_MINUTES = [15, 30, 45, 60];
+
+  const following = () => Boolean(reader && L && L.id === reader.id && reader.follow && reader.follow.mode === "following");
+  const playTime = () => (L && L.restore ? L.restore.at : audio.currentTime || 0);
+  const playsNow = () => Boolean(L) && (L.restore ? L.restore.play : !audio.paused && !audio.ended);
+  const audioLength = () =>
+    Number.isFinite(audio.duration) && audio.duration > 0 && !(L && L.restore) ? audio.duration : L && L.lines ? L.lines.seconds || 0 : 0;
+  const chapterOf = (book, index) => (book ? book.chapters.find((c) => c.index === index) : undefined);
+
+  function speakerName(id) {
+    if (!id || id === "narrator" || !L || !L.lines) return t("narrator");
+    const names = L.lines.names || {};
+    return id
+      .split("+")
+      .map((x) => names[x] || x)
+      .join("+");
+  }
+
+  // A chapter's paragraphs: the reader's text when it is held (the numbering is the same),
+  // else the text the lines came with.
+  function textOf(id, index, lines) {
+    const text = texts.get(id);
+    const chapter = text && text.chapters.find((c) => c.index === index);
+    if (chapter) return chapter.paragraphs;
+    return Array.isArray(lines.paragraphs) ? lines.paragraphs.map((p) => String(p ?? "")) : [];
+  }
+
+  // The reader's text came: the marks are cut by it from now on.
+  function adoptText() {
+    if (!L || !L.lines) return;
+    L.paragraphs = textOf(L.id, L.index, L.lines);
+    L.model = listenModel(L.lines.runs, L.paragraphs);
+    L.key = "";
+    L.mark = null;
+    listenTick();
+  }
+
+  async function fetchLines(id, index) {
+    const lines = await api(bookPath(id) + "/chapters/" + index + "/lines");
+    if (!lines || !Array.isArray(lines.runs) || typeof lines.signature !== "string") throw new HttpError(502);
+    return lines;
+  }
+
+  async function freshBook(id) {
+    try {
+      const book = await api(bookPath(id));
+      if (reader && reader.id === id) setReaderBook(book);
+      return book;
+    } catch (err) {
+      if (err.status === 401) fail(err);
+      return null;
+    }
+  }
+
+  // Starts hearing a chapter at a second. follow: the reader (when it shows the book)
+  // follows the voice from now on.
+  async function startListening(id, index, at, opts = {}) {
+    const { play = true, follow = true } = opts;
+    const seq = ++listenSeq;
+    let book = opts.book || (L && L.id === id ? L.book : null) || (reader && reader.id === id ? reader.book : null);
+    let lines = opts.lines || null;
+    try {
+      if (!book) book = await api(bookPath(id));
+      if (!lines) lines = await fetchLines(id, index);
+    } catch (err) {
+      if (seq !== listenSeq) return;
+      if (err.status === 401) return fail(err);
+      const c = chapterOf(book, index);
+      if (err.status === 404 && c) sayWhy(id, index, audioState(book, { ...c, audio_seconds: null }));
+      else sayWhy(id, index, null, errorText(err));
+      return;
+    }
+    if (seq !== listenSeq) return;
+    if (L && L.id !== id) listenStop();
+    else if (L) saveListen("push");
+    clearTimeout(waitTimer);
+    clearTimeout(pendingTimer);
+    const paragraphs = textOf(id, index, lines);
+    L = {
+      id,
+      title: book.title,
+      book,
+      index,
+      lines,
+      paragraphs,
+      model: listenModel(lines.runs, paragraphs),
+      mark: null,
+      key: "",
+      restore: { at: Math.max(0, at), play },
+      saved: null,
+      blocked: null,
+      failed: false,
+    };
+    ++listenSeq; // anything still asking for the old chapter is over
+    if (reader && reader.id === id) {
+      reader.note = null;
+      clearTimeout(noteTimer);
+      reader.follow = followAfter(reader.follow, follow ? "listen" : "move", Date.now());
+      if (follow && reader.follow.mode === "away") reader.follow = followAfter(null, "listen", Date.now());
+    }
+    loadAudio();
+    mediaMeta();
+    paintMarks();
+    showFloat();
+    if (reader) showChrome();
+    showMini();
+    if (panel.open) showPanel();
+    if (lines.pending) schedulePending();
+  }
+
+  // Asks for the chapter's audio; the place is restored once its length is known.
+  function loadAudio() {
+    const { id, index, lines } = L;
+    L.failed = false;
+    $("#panel-error").hidden = true;
+    audio.onloadedmetadata = () => {
+      audio.onloadedmetadata = null;
+      if (!L || L.id !== id || L.index !== index || !L.restore) return;
+      const start = L.restore;
+      L.restore = null;
+      // A length not known (NaN, Infinity, 0) must not turn the place into 0:00.
+      const to = restoreTarget(start.at, audio.duration, L.lines.seconds);
+      if (to > 0) audio.currentTime = to;
+      L.saved = Math.round(to * 100) / 100;
+      if (start.play) letPlay();
+      notePlaying();
+      showPlayState();
+      listenTick();
+    };
+    audio.defaultPlaybackRate = rate;
+    audio.src = bookPath(id) + "/chapters/" + index + "/audio?v=" + encodeURIComponent(lines.signature);
+    audio.playbackRate = rate;
+  }
+
+  // Plays. When the browser refuses (a page in the background may not start audio by
+  // itself), what is shown follows what the audio really does.
+  function letPlay() {
+    audio.play().catch(() => {
+      notePlaying();
+      showPlayState();
+    });
+  }
+
+  function listenPlay() {
+    if (!L) return;
+    if (L.blocked) return checkBlocked(true);
+    if (!L.restore) letPlay();
+    else if (L.failed) {
+      L.restore.play = true;
+      loadAudio(); // the audio did not come: ask again
+    } else L.restore.play = true;
+    notePlaying();
+    showPlayState();
+  }
+
+  function listenPause() {
+    if (!L) return;
+    if (L.restore) L.restore.play = false;
+    audio.pause();
+    notePlaying();
+    showPlayState();
+  }
+
+  const listenToggle = () => (playsNow() ? listenPause() : listenPlay());
+
+  // A seek goes back into the chapter that played out: playing no longer waits at its
+  // end for the next chapter (it stops there again, and waits again, if it plays out).
+  function seekTo(time) {
+    if (!L || !L.lines) return;
+    unblock();
+    const to = Math.max(0, Math.min(time, audioLength() - 0.1));
+    if (L.restore) {
+      L.restore.at = to;
+      saveListen("now");
+    } else audio.currentTime = to;
+    listenTick();
+  }
+
+  // Ends listening: the place is kept, the lock screen cleared.
+  function listenStop() {
+    if (!L) return;
+    saveListen("push");
+    ++listenSeq;
+    for (const timer of [waitTimer, pendingTimer]) clearTimeout(timer);
+    audio.onloadedmetadata = null;
+    L = null;
+    audio.pause();
+    audio.removeAttribute("src");
+    audio.load();
+    setSleep("off");
+    advancing = false;
+    playingSince = null;
+    if (panel.open) panel.close();
+    if (reader) {
+      reader.follow = null;
+      paintMarks();
+      showFloat();
+      showChrome();
+    }
+    showMini();
+    if ("mediaSession" in navigator) {
+      navigator.mediaSession.metadata = null;
+      navigator.mediaSession.playbackState = "none";
+    }
+  }
+
+  // --- what is marked, and following it ---------------------------------------------------
+
+  // Called as the audio moves: marks what is read now and keeps it in view.
+  function listenTick() {
+    if (!L || !L.lines) return;
+    const mark = markAt(L.model, L.lines.runs, playTime());
+    const key = markKey(mark);
+    if (key !== L.key) {
+      L.key = key;
+      L.mark = mark;
+      paintMarks();
+      followVoice();
+    }
+    if (reader) showListenBar();
+    if (panel.open) showPanel();
+  }
+
+  // Cuts the paragraphs the mark touches into pieces at fixed points and colours them.
+  // Only backgrounds change: the text keeps its layout and its page breaks.
+  function paintMarks() {
+    if (!reader || reader.at < 0) return;
+    const mark = L && L.id === reader.id && readChapter().index === L.index ? L.mark : null;
+    const want = markedParagraphs(mark);
+    for (const p of new Set([...painted, ...want])) paintParagraph(p, want.has(p) ? mark : null);
+    painted = new Set([...want].filter((p) => reader.els[p - reader.from]));
+  }
+
+  function paintParagraph(p, mark) {
+    const node = reader.els[p - reader.from];
+    if (!node) return;
+    const text = readChapter().paragraphs[p] ?? "";
+    if (!mark) {
+      if (node.childNodes.length !== 1 || node.firstChild.nodeType !== Node.TEXT_NODE) node.textContent = text;
+      return;
+    }
+    const pieces = piecesOf(L.model.cuts.get(p), text.length, mark, p);
+    const who = mark.speaker;
+    const wash = look.speakerColours && who && who !== "narrator" && !who.includes("+") ? tagColour(who).wash : null;
+    node.replaceChildren(
+      ...pieces.map((piece) => {
+        const words = text.slice(piece.from, piece.to);
+        if (!piece.lit) return document.createTextNode(words);
+        const span = el("span", "lit" + piece.lit, words);
+        if (wash) {
+          span.classList.add("spk");
+          span.style.setProperty("--wash", wash);
+        }
+        return span;
+      }),
+    );
+  }
+
+  // While following: the chapter being heard is laid out, and the place the voice is at
+  // (shared out over the line by time) is kept in view. Pages: the page that holds it,
+  // turned when the voice reaches the next one (measured where the text is drawn).
+  // Scroll: the marked line in a fixed band in the upper third. Never while a scroll by
+  // the user has not come to rest: it would pull the text from under the finger.
+  function followVoice() {
+    if (!following() || !L.mark || restTimer !== null) return;
+    const to = pullIn(reader.text.chapters, { chapter: L.index, paragraph: L.mark.point.paragraph, offset: L.mark.point.offset });
+    const chapter = reader.text.chapters[to.at];
+    if (chapter.index !== L.index) return; // the text has no such chapter
+    const part = Math.floor(to.paragraph / partSize(chapter.paragraphs.length));
+    if (to.at !== reader.at || part !== reader.part) buildPart(to.at, part);
+    const node = reader.els[to.paragraph - reader.from];
+    if (!node) return;
+    const length = chapter.paragraphs[to.paragraph].length;
+    const box = length > 0 ? charBox(node, Math.min(to.offset, length - 1)) : null;
+    if (look.mode === "pages") {
+      const page = Math.min(box ? pageAt(box.left) : linePages(node)[0], reader.pages - 1);
+      if (page !== reader.page) {
+        reader.page = page;
+        showPage();
+      }
+    } else {
+      const rect = box || node.getBoundingClientRect();
+      const lineTop = stage.scrollTop + rect.top - stage.getBoundingClientRect().top;
+      const target = bandScroll(lineTop, stage.scrollTop, stage.clientHeight);
+      if (target !== null) {
+        stage.scrollTop = target;
+        ownTop = stage.scrollTop;
+      }
+    }
+    reader.place = placeNow();
+    showChrome();
+  }
+
+  function setFollow(event) {
+    if (!reader || !L || L.id !== reader.id) return;
+    reader.follow = followAfter(reader.follow, event, Date.now());
+    showFloat();
+  }
+
+  // The floating window: over the page (never part of its layout), open for a few
+  // seconds after a reading move, then a headphone bubble at the edge.
+  function showFloat() {
+    clearTimeout(floatTimer);
+    const box = $("#float");
+    const f = reader && L && L.id === reader.id ? reader.follow : null;
+    const away = Boolean(f && f.mode === "away");
+    box.hidden = !away;
+    if (!away) return;
+    $("#float-open").hidden = f.float !== "open";
+    $("#float-bubble").hidden = f.float !== "bubble";
+    if (f.float === "open") floatTimer = setTimeout(() => setFollow("shrink"), floatLeft(f, Date.now()) + 20);
+  }
+
+  // "Back to the voice": following again, and the reading place joins the voice.
+  function backToVoice() {
+    if (!reader || !L || L.id !== reader.id) return;
+    clearTimeout(restTimer); // a scroll still settling is not a move away from the voice
+    restTimer = null;
+    reader.follow = followAfter(reader.follow, "listen", Date.now());
+    showFloat();
+    if (L.mark) followVoice();
+    else {
+      const heard = getPlaces(L.id).listening;
+      if (heard) openAt(heard);
+    }
+    L.saved = null;
+    saveListen("push");
+  }
+
+  $("#float-back").addEventListener("click", backToVoice);
+  $("#float-here").addEventListener("click", () => listenHere(true));
+
+  // The bubble: a tap opens the choices again; it can be dragged up and down its edge,
+  // and to the other edge.
+  const bubble = $("#float-bubble");
+  let drag = null;
+  bubble.addEventListener("pointerdown", (ev) => {
+    drag = { y: ev.clientY, x: ev.clientX, top: bubble.offsetTop, moved: false };
+    bubble.setPointerCapture(ev.pointerId);
+  });
+  bubble.addEventListener("pointermove", (ev) => {
+    if (!drag) return;
+    const dy = ev.clientY - drag.y;
+    if (Math.abs(dy) + Math.abs(ev.clientX - drag.x) > 6) drag.moved = true;
+    if (!drag.moved) return;
+    const max = readView.clientHeight - bubble.offsetHeight - 8;
+    bubble.style.top = Math.min(Math.max(8, drag.top + dy), Math.max(8, max)) + "px";
+  });
+  bubble.addEventListener("pointerup", (ev) => {
+    if (!drag) return;
+    const moved = drag.moved;
+    drag = null;
+    if (moved) {
+      bubble.classList.toggle("left", ev.clientX < readView.clientWidth / 2);
+      return;
+    }
+    setFollow("bubble");
+  });
+  bubble.addEventListener("pointercancel", () => {
+    drag = null;
+  });
+
+  // --- where listening starts -------------------------------------------------------------
+
+  // The headphone: from the first line that starts on this page, or on at the listening
+  // place's exact second when that is on screen. fromPage: "Listen from this page" (the
+  // listening place is not resumed).
+  async function listenHere(fromPage = false) {
+    if (!reader) return;
+    settleReader();
+    const id = reader.id;
+    if (L && L.id !== id && !confirm(t("listenReplace", { title: L.title }))) return;
+    const chapter = readChapter();
+    const range = pageRange();
+    // The voice is on this page already: follow it, and play.
+    if (L && L.id === id && L.index === chapter.index && L.mark && !L.blocked && inRange(range, L.index, L.mark.point)) {
+      setFollow("listen");
+      listenPlay();
+      return;
+    }
+    const meta = reader.meta.get(chapter.index) || { index: chapter.index, audio_seconds: null, attributed: false };
+    const state = audioState(reader.book, meta);
+    if (state.kind === "empty") {
+      const next = chapterBeside(reader.book.chapters, chapter.index, 1);
+      return next ? listenChapter(next.index, false) : undefined;
+    }
+    if (state.kind !== "play") return sayWhy(id, chapter.index, state);
+    let lines = L && L.id === id && L.index === chapter.index ? L.lines : null;
+    if (!lines) {
+      try {
+        lines = await fetchLines(id, chapter.index);
+      } catch (err) {
+        if (err.status === 401) return fail(err);
+        return sayWhy(id, chapter.index, err.status === 404 ? audioState(reader.book, { ...meta, audio_seconds: null }) : null, errorText(err));
+      }
+    }
+    if (!reader || reader.id !== id) return;
+    const model = L && L.lines === lines ? L.model : listenModel(lines.runs, chapter.paragraphs);
+    const s = startFrom(model, lines.runs, range, fromPage ? null : getPlaces(id).listening);
+    if (s.how === "next") {
+      const next = chapterBeside(reader.book.chapters, chapter.index, 1);
+      return next ? listenChapter(next.index, false) : undefined;
+    }
+    if (L && L.lines === lines) {
+      seekTo(s.at);
+      setFollow("listen");
+      listenPlay();
+      return;
+    }
+    await startListening(id, chapter.index, s.at, { lines, book: reader.book });
+  }
+
+  // From a chapter's start (the contents' "Listen from this chapter").
+  async function listenChapter(index, ask = true) {
+    if (!reader) return;
+    const id = reader.id;
+    if (ask && L && L.id !== id && !confirm(t("listenReplace", { title: L.title }))) return;
+    const meta = reader.meta.get(index);
+    const state = meta ? audioState(reader.book, meta) : { kind: "unrendered", offer: false };
+    if (state.kind !== "play") return sayWhy(id, index, state);
+    await startListening(id, index, 0, { book: reader.book });
+  }
+
+  // The continue card's Listen: on at the listening place, the reader following.
+  async function listenResume() {
+    if (!reader) return;
+    const id = reader.id;
+    if (L && L.id === id) {
+      backToVoice();
+      listenPlay();
+      return;
+    }
+    const heard = getPlaces(id).listening;
+    const meta = heard && reader.meta.get(heard.chapter);
+    if (!meta) return listenHere();
+    if (L && !confirm(t("listenReplace", { title: L.title }))) return;
+    const state = audioState(reader.book, meta);
+    if (state.kind !== "play") return sayWhy(id, heard.chapter, state);
+    let lines = null;
+    let at = heard.seconds;
+    if (at === null) {
+      try {
+        lines = await fetchLines(id, heard.chapter);
+      } catch (err) {
+        if (err.status === 401) return fail(err);
+        return sayWhy(id, heard.chapter, null, errorText(err));
+      }
+      const run = lines.runs.find((r) => Logic.paragraphOf(r.key) >= heard.paragraph);
+      at = run ? run.start : 0;
+    }
+    await startListening(id, heard.chapter, at, { lines, book: reader.book });
+  }
+
+  $("#read-listen").addEventListener("click", () => {
+    setMenu(false);
+    listenHere();
+  });
+
+  // --- a chapter without audio ------------------------------------------------------------
+
+  // Says why a chapter cannot be played (in the reader of its book), with what can be
+  // done: "render this next", Studio, or waiting while it is rendered (then it plays).
+  function sayWhy(id, chapter, state, error = "") {
+    if (!reader || reader.id !== id) return;
+    reader.note = { chapter, state: state || { kind: "error" }, error };
+    showNote();
+    clearTimeout(noteTimer);
+    if (state && waitsByItself(state)) noteTimer = setTimeout(() => checkNote(id, chapter), WAIT_MS);
+  }
+
+  async function checkNote(id, chapter) {
+    if (!reader || reader.id !== id || !reader.note || reader.note.chapter !== chapter) return;
+    const book = await freshBook(id);
+    if (!reader || reader.id !== id || !reader.note || reader.note.chapter !== chapter) return;
+    const c = chapterOf(book, chapter);
+    if (!c) return;
+    const state = audioState(book, c);
+    if (state.kind === "play") {
+      reader.note = null;
+      showNote();
+      return startListening(id, chapter, 0, { book });
+    }
+    reader.note.state = state;
+    showNote();
+    if (waitsByItself(state)) noteTimer = setTimeout(() => checkNote(id, chapter), WAIT_MS);
+  }
+
+  // Playing went on to a chapter without audio: it stops there and says why. While that
+  // chapter is rendered or queued, it goes on by itself once the audio is there.
+  function block(chapter, state) {
+    L.blocked = { chapter, state, closed: false };
+    showNote();
+    showPlayState();
+    showMini();
+    clearTimeout(waitTimer);
+    if (waitsByItself(state)) waitTimer = setTimeout(() => checkBlocked(false), WAIT_MS);
+  }
+
+  // Playing no longer waits for the chapter it stopped at.
+  function unblock() {
+    if (!L || !L.blocked) return;
+    L.blocked = null;
+    clearTimeout(waitTimer);
+    showNote();
+    showPlayState();
+    showMini();
+  }
+
+  async function checkBlocked(asked) {
+    if (!L || !L.blocked) return;
+    const { id } = L;
+    const { chapter } = L.blocked;
+    const book = await freshBook(id);
+    if (!L || L.id !== id || !L.blocked || L.blocked.chapter !== chapter) return;
+    if (book) L.book = book;
+    const c = chapterOf(L.book, chapter);
+    if (!c) return;
+    const state = audioState(L.book, c);
+    if (state.kind === "play") return startListening(id, chapter, 0, { book: L.book, follow: following() });
+    L.blocked = { chapter, state, closed: L.blocked.closed && !asked };
+    showNote();
+    clearTimeout(waitTimer);
+    if (waitsByItself(state)) waitTimer = setTimeout(() => checkBlocked(false), WAIT_MS);
+  }
+
+  const NOTE_KEYS = {
+    rendering: "audioRendering",
+    queued: "audioQueued",
+    unrendered: "audioUnrendered",
+    unanalysed: "audioUnanalysed",
+    analysing: "audioAnalysing",
+    approval: "audioApproval",
+    empty: "audioUnrendered",
+  };
+
+  function currentNote() {
+    if (!reader) return null;
+    if (reader.note) return reader.note;
+    return L && L.id === reader.id && L.blocked && !L.blocked.closed ? L.blocked : null;
+  }
+
+  function showNote() {
+    const box = $("#listen-note");
+    const note = currentNote();
+    box.hidden = !note;
+    if (!note) return;
+    const meta = reader.meta.get(note.chapter);
+    const name = meta ? chapterName(meta) : "";
+    const s = note.state;
+    let words = note.error || t(NOTE_KEYS[s.kind] || "audioUnrendered", { name });
+    if (!note.error && s.kind === "unanalysed" && reader.book.attribution) {
+      const cost = analysisCost(reader.book);
+      if (cost.peak > 0) words += " " + t("attribEstimate", { peak: cny(cost.peak), offpeak: cny(cost.offpeak) });
+    }
+    $("#note-text").textContent = words;
+    $("#note-next").hidden = !(s.kind === "unrendered" && s.offer);
+    $("#note-next").disabled = false;
+    const studio = $("#note-studio");
+    studio.hidden = !["unanalysed", "analysing", "approval", "unrendered"].includes(s.kind);
+    studio.href = "#/studio/" + reader.id;
+  }
+
+  $("#note-close").addEventListener("click", () => {
+    if (!reader) return;
+    clearTimeout(noteTimer);
+    if (reader.note) reader.note = null;
+    else if (L && L.blocked) L.blocked.closed = true;
+    showNote();
+  });
+
+  // "Render this next" for the chapter the note is about; then it waits for the audio.
+  $("#note-next").addEventListener("click", async (ev) => {
+    const note = currentNote();
+    if (!note || !reader) return;
+    const id = reader.id;
+    ev.target.disabled = true;
+    try {
+      const render = await api(bookPath(id) + "/chapters/" + note.chapter + "/render-next", { method: "POST" });
+      if (render && reader && reader.id === id) reader.book.render = render;
+      if (L && L.id === id && render) L.book.render = render;
+    } catch (err) {
+      if (err.status === 401) return fail(err);
+      note.error = errorText(err);
+      showNote();
+      return;
+    }
+    if (!reader || reader.id !== id) return;
+    const meta = reader.meta.get(note.chapter);
+    const state = meta ? audioState(reader.book, meta) : { kind: "queued" };
+    if (L && L.blocked === note) {
+      L.blocked.state = state;
+      showNote();
+      clearTimeout(waitTimer);
+      waitTimer = setTimeout(() => checkBlocked(false), WAIT_MS);
+    } else sayWhy(id, note.chapter, waitsByItself(state) ? state : { kind: "queued" });
+  });
+
+  // --- saving the listening place ---------------------------------------------------------
+
+  // how: "tick" while playing (written at most every 3 s, the laptop told at most every
+  // 30 s), "now" after a seek, "push" to tell the laptop at once. While the reader
+  // follows the voice, both places move together; else only the listening place.
+  function saveListen(how, keepalive = false) {
+    if (!L || !L.lines) return;
+    const loaded = L.restore || (audio.readyState >= 1 && !audio.ended);
+    if (loaded && !(how === "tick" && Date.now() - lastSave < SAVE_EVERY_MS)) {
+      lastSave = Date.now();
+      const time = playTime();
+      const seconds = Math.round(time * 100) / 100;
+      if (L.saved !== seconds) {
+        const runs = L.lines.runs;
+        const run = runs[Math.max(0, runAt(runs, time))];
+        const spot = run ? runSpot(run, L.paragraphs) : { paragraph: 0, offset: 0 };
+        setPlace(L.id, following() ? "both" : "listening", { chapter: L.index, paragraph: spot.paragraph, offset: spot.offset, seconds });
+        L.saved = seconds;
+      }
+    }
+    if (how === "push" || Date.now() - lastPush >= PUSH_EVERY_MS) {
+      lastPush = Date.now();
+      syncPlaces(L.id, keepalive).catch(() => {});
+    }
+  }
+
+  // --- the sleep timer ----------------------------------------------------------------------
+
+  let sleep = null; // {until, minutes} or {end: true}; not kept when the page reloads
+  let sleepTick = null;
+  let playingSince = null; // when the playing that goes on now began; null once it stopped
+  let advancing = false; // a chapter ended, and the next is being opened to play on
+
+  function notePlaying() {
+    if (!advancing && !playsNow()) playingSince = null;
+    else if (playingSince === null) playingSince = Date.now();
+  }
+
+  function showSleepLeft() {
+    const left = $("#panel-sleep-left");
+    if (!sleep) left.textContent = "";
+    else if (sleep.end) left.textContent = t("sleepAtChapterEnd");
+    else left.textContent = t("sleepLeft", { time: minSec(Math.max(0, Math.ceil((sleep.until - Date.now()) / 1000))) });
+  }
+
+  function renderSleep() {
+    const box = $("#panel-sleep");
+    if (box.dataset.lang !== lang) {
+      box.dataset.lang = lang;
+      box.replaceChildren(
+        option("off", t("sleepOff")),
+        ...SLEEP_MINUTES.map((n) => option(String(n), t("sleepMinutes", { n }))),
+        option("end", t("sleepChapterEnd")),
+      );
+    }
+    box.value = !sleep ? "off" : sleep.end ? "end" : String(sleep.minutes);
+    showSleepLeft();
+  }
+
+  function setSleep(choice) {
+    clearInterval(sleepTick);
+    sleepTick = null;
+    const minutes = Number(choice);
+    if (choice === "end") sleep = { end: true };
+    else if (SLEEP_MINUTES.includes(minutes)) sleep = { until: Date.now() + minutes * 60000, minutes };
+    else sleep = null;
+    // A browser slows timers in a background tab, so the audio's events check too.
+    if (sleep && sleep.until) sleepTick = setInterval(checkSleep, 1000);
+    renderSleep();
+  }
+
+  // Pauses when a timed sleep is up; when nothing played at that time it is over without
+  // stopping anything.
+  function checkSleep() {
+    if (!sleep || !sleep.until) return;
+    if (Date.now() < sleep.until) return showSleepLeft();
+    const stop = playingSince !== null && playingSince <= sleep.until;
+    if (stop && (advancing || audio.ended)) return showSleepLeft();
+    setSleep("off");
+    if (stop) listenPause();
+  }
+
+  $("#panel-sleep").addEventListener("change", (ev) => setSleep(ev.target.value));
+
+  // --- audio events ---------------------------------------------------------------------------
+
+  audio.addEventListener("timeupdate", () => {
+    if (!L) return;
+    checkSleep();
+    listenTick();
+    saveListen("tick");
+    if (!$("#mini").hidden) showMini();
+  });
+  audio.addEventListener("seeked", () => {
+    listenTick();
+    saveListen("now");
+  });
+  audio.addEventListener("durationchange", () => listenTick());
+  audio.addEventListener("play", () => {
+    advancing = false;
+    notePlaying();
+    showPlayState();
+    checkSleep();
+  });
+  audio.addEventListener("pause", () => {
+    notePlaying();
+    showPlayState();
+    saveListen("push");
+  });
+  // The audio did not come, or broke off: the place is kept, and Play asks again.
+  audio.addEventListener("error", () => {
+    if (!L || !audio.error || !audio.getAttribute("src")) return;
+    const at = playTime();
+    L.restore = { at, play: false };
+    L.failed = true;
+    notePlaying();
+    saveListen("push");
+    $("#panel-error").hidden = false;
+    showPlayState();
+  });
+  // A chapter played out: the next one plays on, or playing stops at a chapter without
+  // audio and says why (it no longer skips ahead).
+  audio.addEventListener("ended", async () => {
+    if (!L || L.restore) return;
+    const { id, index } = L;
+    const rest = Boolean(sleep && (sleep.end || Date.now() >= sleep.until));
+    if (rest) setSleep("off");
+    advancing = !rest;
+    notePlaying();
+    const book = await freshBook(id);
+    if (!L || L.id !== id || L.index !== index || !audio.ended) return;
+    if (book) L.book = book;
+    const next = chapterBeside(L.book.chapters, index, 1);
+    const state = next ? audioState(L.book, next) : null;
+    if (next && state.kind === "play") {
+      await startListening(id, next.index, 0, { play: !rest, follow: following(), book: L.book });
+      advancing = false;
+      notePlaying();
+      return;
+    }
+    advancing = false;
+    notePlaying();
+    showPlayState();
+    if (next) block(next.index, state);
+  });
+
+  function showPlayState() {
+    const on = playsNow();
+    const label = t(on ? "playPause" : "playPlay");
+    for (const id of ["#bar-toggle", "#mini-toggle"]) {
+      const b = $(id);
+      b.textContent = on ? "❚❚" : "▶";
+      b.setAttribute("aria-label", label);
+    }
+    $("#panel-toggle").textContent = label;
+    if ("mediaSession" in navigator && L) navigator.mediaSession.playbackState = on ? "playing" : "paused";
+    if (reader) showListenBar();
+  }
+
+  // --- the listen bar, the mini bar and the lock screen -----------------------------------
+
+  // In the reader's bottom row (it never moves the page breaks): play/pause, who speaks,
+  // how far into the chapter. For another book being heard: its title and "go to it".
+  function showListenBar() {
+    const bar = $("#listen-bar");
+    bar.hidden = !L;
+    if (!L || !reader) return;
+    const mine = L.id === reader.id;
+    $("#bar-goto").hidden = mine;
+    $("#bar-text").textContent = !mine
+      ? t("listenOther", { title: L.title })
+      : L.blocked
+        ? t("miniWaiting")
+        : speakerName(L.mark ? L.mark.speaker : "narrator");
+    const length = audioLength();
+    const share = length > 0 ? Math.min(1, playTime() / length) : 0;
+    $("#bar-ring").style.setProperty("--p", (share * 100).toFixed(1) + "%");
+    $("#bar-open").title = t("listenRing", { n: Math.round(share * 100) });
+  }
+
+  function showMini() {
+    const mini = $("#mini");
+    const on = Boolean(L) && shown in TAB_OF && shown !== "error";
+    mini.hidden = !on;
+    document.body.classList.toggle("has-mini", on);
+    if (!on) return;
+    $("#mini-title").textContent = L.title;
+    const c = chapterOf(L.book, L.index);
+    $("#mini-meta").textContent = L.blocked ? t("miniWaiting") : (c ? chapterName(c) + " · " : "") + clock(playTime());
+    const playing = playsNow();
+    $("#mini-toggle").textContent = playing ? "❚❚" : "▶";
+    $("#mini-toggle").setAttribute("aria-label", t(playing ? "playPause" : "playPlay"));
+  }
+
+  // Opens the reader of the book being heard, at the voice.
+  function goToVoice() {
+    if (!L) return;
+    voiceWanted = L.id;
+    go("#/read/" + L.id);
+  }
+
+  $("#mini-open").addEventListener("click", goToVoice);
+  $("#mini-toggle").addEventListener("click", listenToggle);
+  $("#mini-close").addEventListener("click", listenStop);
+  $("#bar-toggle").addEventListener("click", listenToggle);
+  $("#bar-goto").addEventListener("click", goToVoice);
+  $("#bar-open").addEventListener("click", () => {
+    if (!L) return;
+    if (reader && L.id !== reader.id) return goToVoice();
+    openPanel();
+  });
+
+  function mediaMeta() {
+    if (!("mediaSession" in navigator) || !L || typeof MediaMetadata !== "function") return;
+    const c = chapterOf(L.book, L.index);
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({ title: c ? chapterName(c) : L.title, artist: L.title });
+    } catch {
+      /* not this browser */
+    }
+  }
+
+  if ("mediaSession" in navigator) {
+    const actions = {
+      play: listenPlay,
+      pause: listenPause,
+      stop: listenStop,
+      seekbackward: () => seekTo(playTime() - 15),
+      seekforward: () => seekTo(playTime() + 15),
+    };
+    for (const [action, run] of Object.entries(actions)) {
+      try {
+        navigator.mediaSession.setActionHandler(action, () => run());
+      } catch {
+        /* an action this browser does not know */
+      }
+    }
+  }
+
+  // --- the listen panel -----------------------------------------------------------------------
+
+  function openPanel() {
+    if (!L) return;
+    renderSleep();
+    closeFlag();
+    showPanel();
+    panel.showModal();
+  }
+
+  function showPanel() {
+    if (!L) return;
+    const c = chapterOf(L.book, L.index);
+    $("#panel-chapter").textContent = c ? chapterName(c) : "";
+    $("#panel-book").textContent = L.title;
+    $("#panel-pending").hidden = !(L.lines && L.lines.pending);
+    $("#panel-error").hidden = !L.failed;
+    const length = audioLength();
+    const time = playTime();
+    const seek = $("#panel-seek");
+    seek.max = String(length);
+    $("#panel-total").textContent = clock(length);
+    if (!scrubbing) {
+      seek.value = String(time);
+      seek.setAttribute("aria-valuetext", clock(time));
+      $("#panel-elapsed").textContent = clock(time);
+    }
+    const runs = L.lines ? L.lines.runs : [];
+    $("#panel-toggle").textContent = t(playsNow() ? "playPause" : "playPlay");
+    $("#panel-next-line").disabled = lineAfter(runs, time) === null;
+    $("#panel-prev-line").disabled = lineBefore(runs, time) === null;
+    $("#panel-flag").disabled = runAt(runs, time) < 0;
+    const pos = L.book.chapters.findIndex((x) => x.index === L.index);
+    $("#panel-prev-chapter").disabled = !chapterBeside(L.book.chapters, L.index, -1);
+    $("#panel-next-chapter").disabled = !chapterBeside(L.book.chapters, L.index, 1);
+    $("#panel-progress").textContent = t("playBookProgress", { n: pos + 1, total: L.book.chapters.length });
+    $("#panel-rate").value = String(rate);
+    $("#panel-rate-reset").textContent = rateText(rate);
+    showSleepLeft();
+  }
+
+  $("#panel-toggle").addEventListener("click", listenToggle);
+  $("#panel-back15").addEventListener("click", () => seekTo(playTime() - 15));
+  $("#panel-fwd15").addEventListener("click", () => seekTo(playTime() + 15));
+  $("#panel-prev-line").addEventListener("click", () => {
+    if (!L || !L.lines) return;
+    const r = lineBefore(L.lines.runs, playTime());
+    if (r !== null) seekTo(L.lines.runs[r].start + Logic.LINE_NUDGE);
+    setFollow("listen");
+  });
+  $("#panel-next-line").addEventListener("click", () => {
+    if (!L || !L.lines) return;
+    const r = lineAfter(L.lines.runs, playTime());
+    if (r !== null) seekTo(L.lines.runs[r].start + Logic.LINE_NUDGE);
+    setFollow("listen");
+  });
+
+  // Another chapter from the panel: it plays if it has audio, else says why.
+  function panelChapter(step) {
+    if (!L) return;
+    const c = chapterBeside(L.book.chapters, L.index, step);
+    if (!c) return;
+    const state = audioState(L.book, c);
+    if (state.kind === "play") startListening(L.id, c.index, 0, { play: playsNow(), follow: following(), book: L.book });
+    else {
+      panel.close();
+      sayWhy(L.id, c.index, state);
+    }
+  }
+  $("#panel-prev-chapter").addEventListener("click", () => panelChapter(-1));
+  $("#panel-next-chapter").addEventListener("click", () => panelChapter(1));
+
+  const scrub = $("#panel-seek");
+  scrub.addEventListener("input", () => {
+    scrubbing = true;
+    $("#panel-elapsed").textContent = clock(Number(scrub.value));
+  });
+  function endScrub(drop) {
+    if (!scrubbing) return;
+    scrubbing = false;
+    if (drop) showPanel();
+    else seekTo(Number(scrub.value));
+  }
+  for (const type of ["change", "pointerup", "touchend"]) scrub.addEventListener(type, () => endScrub(false));
+  for (const type of ["pointercancel", "touchcancel", "blur"]) scrub.addEventListener(type, () => endScrub(true));
+
+  // Speed: 0.75× to 2× in 0.05 steps (decision 10); a tap on the value goes back to 1×.
+  function setRate(value) {
+    rate = validRate(value);
+    audio.defaultPlaybackRate = rate;
+    audio.playbackRate = rate;
+    keep("rate", String(rate));
+    $("#panel-rate").value = String(rate);
+    $("#panel-rate-reset").textContent = rateText(rate);
+  }
+  $("#panel-rate").addEventListener("input", (ev) => setRate(Number(ev.target.value)));
+  $("#panel-rate-reset").addEventListener("click", () => setRate(1));
+  $("#panel-stop").addEventListener("click", listenStop);
+
+  // --- flagging a line --------------------------------------------------------------------
+
+  let flagRun = null;
+
+  function closeFlag() {
+    $("#flag-box").hidden = true;
+    flagRun = null;
+  }
+
+  // A new take of the line, or another speaker for a quote in it.
+  function openFlag() {
+    if (!L || !L.lines) return;
+    const run = L.lines.runs[runAt(L.lines.runs, playTime())];
+    if (!run) return;
+    listenPause();
+    flagRun = run;
+    $("#flag-text").textContent = run.text;
+    $("#flag-done").hidden = true;
+    $("#flag-retake").disabled = false;
+    const units = run.units.filter((u) => u.kind !== "narration" || u.fixed);
+    const lines = L.lines;
+    const speakers = Array.isArray(lines.speakers) ? lines.speakers : [];
+    $("#flag-units").replaceChildren(
+      ...units.map((u) => {
+        const box = el("label", "flag-unit");
+        const select = el("select");
+        for (const sid of ["narrator", ...speakers]) {
+          const o = option(sid, speakerName(sid));
+          o.selected = sid === u.speaker || (sid === "narrator" && !speakers.includes(u.speaker) && !u.speaker.includes("+"));
+          select.append(o);
+        }
+        if (u.speaker.includes("+")) {
+          const o = option("", speakerName(u.speaker));
+          o.selected = true;
+          o.disabled = true;
+          select.prepend(o);
+        }
+        select.onchange = () => sendFlag({ unit: u.key, speaker: select.value }, select);
+        box.append(el("span", "", t("flagSpeaker")), select);
+        return box;
+      }),
+    );
+    $("#flag-box").hidden = false;
+  }
+
+  async function sendFlag(body, control) {
+    if (!L) return;
+    const { id, index } = L;
+    control.disabled = true;
+    try {
+      await api(bookPath(id) + "/chapters/" + index + "/flag", { method: "POST", body });
+    } catch (err) {
+      control.disabled = false;
+      if (err.status === 401) return fail(err);
+      $("#flag-done").hidden = false;
+      $("#flag-done").textContent = errorText(err);
+      return;
+    }
+    $("#flag-done").textContent = t("flagDone");
+    $("#flag-done").hidden = false;
+    if (L && L.id === id && L.index === index) {
+      L.lines.pending = true;
+      showPanel();
+      schedulePending();
+    }
+  }
+
+  $("#panel-flag").addEventListener("click", openFlag);
+  $("#flag-retake").addEventListener("click", (ev) => {
+    if (flagRun) sendFlag({ unit: flagRun.key }, ev.target);
+  });
+
+  // New audio is being made for this chapter (a flag): asked after until it is there, then
+  // swapped in at the same second, playing on if it was playing.
+  function schedulePending() {
+    clearTimeout(pendingTimer);
+    if (!L) return;
+    const { id, index } = L;
+    pendingTimer = setTimeout(async () => {
+      if (!L || L.id !== id || L.index !== index) return;
+      let lines;
+      try {
+        lines = await fetchLines(id, index);
+      } catch {
+        return schedulePending();
+      }
+      if (!L || L.id !== id || L.index !== index) return;
+      if (lines.signature !== L.lines.signature) {
+        const at = playTime();
+        const play = playsNow();
+        L.lines = lines;
+        adoptText();
+        L.restore = { at, play };
+        loadAudio();
+      } else L.lines.pending = lines.pending;
+      if (panel.open) showPanel();
+      if (L.lines.pending) schedulePending();
+    }, 5000);
+  }
+
+  // --- routing ------------------------------------------------------------------------------
+
+  let currentHash = null;
 
   async function route() {
     stopPolling();
-    settleReader(); // where the user got to there is the book's position for the next view
-    const hash = location.hash;
+    settleReader(); // where the user got to is the reading place for the next view
+    let hash = location.hash || "#/";
+    // Addresses of the page before the tabs.
+    const old = /^#\/book\/([0-9a-f]{12})(\/read|\/play\/\d{1,6}|\/cast|\/voices)?$/.exec(hash);
+    if (old) {
+      hash = !old[2] ? "#/studio/" + old[1] : old[2] === "/cast" || old[2] === "/voices" ? "#/studio/" + old[1] + old[2] : "#/read/" + old[1];
+      history.replaceState(null, "", hash);
+    }
+    const tab = tabOfHash(hash);
+    if (tab) tabAt[tab] = hash;
+    else if (currentHash !== null && tabOfHash(currentHash)) readerFrom = currentHash;
+    currentHash = hash;
     try {
-      const play = PLAY_HASH.exec(hash);
-      if (!play) sessionStorage.removeItem("autoplay"); // it is for the player shown next only
-      const read = /^#\/book\/([0-9a-f]{12})\/read$/.exec(hash);
-      const m = /^#\/book\/([0-9a-f]{12})(\/cast|\/voices)?$/.exec(hash);
-      if (play) await showPlay(play[1], Number(play[2]));
-      else if (read) await showRead(read[1]);
-      else if (m && m[2] === "/cast") await showCast(m[1]);
-      else if (m && m[2] === "/voices") await showVoices(m[1]);
-      else if (m) await showBook(m[1]);
-      else await showLibrary();
+      let m;
+      if ((m = new RegExp("^#/read/" + BOOK_HASH + "$").exec(hash))) await showRead(m[1]);
+      else if ((m = new RegExp("^#/studio/" + BOOK_HASH + "/(cast|voices)$").exec(hash)))
+        await (m[2] === "cast" ? showCast(m[1]) : showVoices(m[1]));
+      else if ((m = new RegExp("^#/studio/" + BOOK_HASH + "$").exec(hash))) await showProduction(m[1]);
+      else if (hash === "#/studio") await showStudio();
+      else if (hash === "#/me") await showMe();
+      else await showShelf();
     } catch (err) {
       fail(err);
     }
   }
 
-  $("#lang").addEventListener("change", (ev) => {
-    lang = ev.target.value;
-    keep("lang", lang);
-    applyStaticText();
-    renderQueue();
-    Promise.resolve(rerender()).catch(fail);
-  });
-
-  // Pairing link from the QR code: https://<laptop>:8443/#pair=<token>. The fragment
-  // never reaches the server. Handled on load (pairToken, taken out above) and on
-  // hashchange (the link opened in a tab that already shows the page).
+  // Pairing link from the QR code: https://<laptop>:8443/#pair=<token>. The fragment never
+  // reaches the server. Handled on load (pairToken, taken out above) and on hashchange
+  // (the link opened in a tab that already shows the page).
   async function navigate() {
     let token = pairToken;
     pairToken = null;
@@ -3385,6 +5015,10 @@
   window.addEventListener("hashchange", navigate);
 
   applyStaticText();
+  setRate(rate);
   show("loading");
   navigate();
-})();
+}
+
+if (typeof document === "undefined") module.exports = Logic;
+else startPage();

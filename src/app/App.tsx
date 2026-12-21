@@ -1,6 +1,7 @@
-// The app shell: pairing until the laptop accepts a token, then a header with the
-// site-style tab switcher (Books / Playing / Settings), the screen, and a slim
-// now-playing bar on the tabs that are not the player. The reader takes the whole screen.
+// The app shell: pairing until the laptop accepts a token, then the screen of the tab
+// shown (each tab keeps its own back stack, see src/navstate.ts), a slim now-playing bar,
+// and the bottom tabs Shelf / Studio / Me. The reader takes the whole screen; listening
+// happens there, so the now-playing bar opens the playing book's reader.
 import { StatusBar } from "expo-status-bar";
 import * as SystemUI from "expo-system-ui";
 import { useCallback, useEffect, useState } from "react";
@@ -8,20 +9,25 @@ import { Pressable, StyleSheet, Text, View } from "react-native";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 
 import { loadSession } from "./src/api";
+import { startDrive } from "./src/drive";
 import { I18nProvider, useI18n } from "./src/i18n";
-import { NavProvider, useNav, type Tab } from "./src/nav";
-import { setChapterNamer, toggle, usePlayer } from "./src/player";
+import { NavProvider, useNav, type Route, type Tab } from "./src/nav";
+import { TABS } from "./src/navstate";
+import { followVoice, setChapterNamer, stopHere, toggle, usePlayer } from "./src/player";
 import { migratePositions } from "./src/positions";
+import { loadReaderSettings } from "./src/readerSettings";
+import { startFonts } from "./src/fontStore";
 import { BookScreen } from "./src/screens/Book";
 import { CastScreen } from "./src/screens/Cast";
-import { LibraryScreen } from "./src/screens/Library";
+import { ShelfScreen } from "./src/screens/Shelf";
+import { MeScreen } from "./src/screens/Me";
 import { PairScreen } from "./src/screens/Pair";
-import { PlayerScreen } from "./src/screens/Player";
+import { ProductionScreen } from "./src/screens/Production";
 import { ReaderScreen } from "./src/screens/Reader";
-import { SettingsScreen } from "./src/screens/Settings";
+import { StudioScreen } from "./src/screens/Studio";
 import { VoicesScreen } from "./src/screens/Voices";
 import { color, font, space } from "./src/theme";
-import { Loading, Segmented } from "./src/ui";
+import { Loading } from "./src/ui";
 
 SystemUI.setBackgroundColorAsync(color.background);
 
@@ -39,6 +45,11 @@ export default function App() {
 function Root() {
   const [paired, setPaired] = useState<boolean | null>(null);
   const { t } = useI18n();
+  useEffect(() => {
+    // Imported fonts are loaded at each start (and the bundled kai when it is the setting),
+    // so the reader opens in its font.
+    startFonts(loadReaderSettings().then((s) => s.font)).catch(() => {});
+  }, []);
   useEffect(() => {
     migratePositions()
       .catch(() => {})
@@ -59,76 +70,123 @@ function Root() {
 }
 
 function Shell({ onUnpaired }: { onUnpaired: () => void }) {
-  const { t } = useI18n();
   const nav = useNav();
-  // The reader has the screen to itself: no tabs above it, no now-playing bar below.
-  if (nav.tab === "books" && nav.route.name === "reader")
-    return <ReaderScreen key={nav.route.id} id={nav.route.id} />;
+  // Google Drive copies: the account signed in last, if any (nothing runs without one).
+  useEffect(() => startDrive(), []);
+  // The reader has the screen to itself: no now-playing bar, no tabs.
+  if (nav.route.name === "reader") return <ReaderScreen key={nav.route.id} id={nav.route.id} />;
   return (
     <SafeAreaView style={styles.safe} edges={["top", "left", "right", "bottom"]}>
-      <View style={styles.header}>
-        <Segmented<Tab>
-          items={[
-            { key: "books", label: t("tabBooks") },
-            { key: "playing", label: t("tabPlaying") },
-            { key: "settings", label: t("tabSettings") },
-          ]}
-          value={nav.tab}
-          onChange={nav.setTab}
-        />
+      {/* Keyed by tab: the same page kind in two tabs (a book's cast) never shares state. */}
+      <View style={styles.body} key={nav.tab}>
+        <Screen route={nav.route} onUnpaired={onUnpaired} />
       </View>
-      <View style={styles.body}>
-        {nav.tab === "books" ? (
-          <BooksTab />
-        ) : nav.tab === "playing" ? (
-          <PlayerScreen />
-        ) : (
-          <SettingsScreen onUnpaired={onUnpaired} />
-        )}
-      </View>
-      {nav.tab !== "playing" ? <MiniPlayer /> : null}
+      <MiniPlayer />
+      <TabBar />
     </SafeAreaView>
   );
 }
 
-function BooksTab() {
-  const { route } = useNav();
+function Screen({ route, onUnpaired }: { route: Route; onUnpaired: () => void }) {
   switch (route.name) {
+    case "shelf":
+      return <ShelfScreen />;
+    case "studio":
+      return <StudioScreen />;
+    case "me":
+      return <MeScreen onUnpaired={onUnpaired} />;
     case "book":
       return <BookScreen key={route.id} id={route.id} />;
+    case "production":
+      return <ProductionScreen key={route.id} id={route.id} />;
     case "cast":
       return <CastScreen key={route.id} id={route.id} />;
     case "voices":
       return <VoicesScreen key={route.id} id={route.id} />;
     default:
-      return <LibraryScreen />;
+      return null;
   }
 }
 
+const TAB_LABEL: Record<Tab, string> = { shelf: "tabShelf", studio: "tabStudio", me: "tabMe" };
+
+function TabBar() {
+  const { t } = useI18n();
+  const nav = useNav();
+  return (
+    <View style={styles.tabs} accessibilityRole="tablist">
+      {TABS.map((tab) => {
+        const selected = nav.tab === tab;
+        return (
+          <Pressable
+            key={tab}
+            accessibilityRole="tab"
+            accessibilityState={{ selected }}
+            onPress={() => nav.setTab(tab)}
+            style={styles.tab}
+          >
+            <View style={[styles.tabPill, selected && styles.tabPillOn]}>
+              <Text numberOfLines={1} style={[styles.tabText, selected && styles.tabTextOn]}>
+                {t(TAB_LABEL[tab])}
+              </Text>
+            </View>
+          </Pressable>
+        );
+      })}
+    </View>
+  );
+}
+
+/**
+ * The book playing, under the tabs. A tap opens that book's reader, following the voice:
+ * listening happens in the reader, so there is no player screen to open (and the reader
+ * shows where the voice is, its listen bar has every control the old player had).
+ */
 function MiniPlayer() {
   const p = usePlayer();
   const nav = useNav();
   const { t } = useI18n();
-  if (!p.now) return null;
-  const frac = p.duration > 0 ? Math.min(1, p.currentTime / p.duration) : 0;
+  const book = p.now?.book ?? p.held?.book;
+  if (!book) return null;
+  const frac = p.now && p.duration > 0 ? Math.min(1, p.currentTime / p.duration) : 0;
+  const open = () => {
+    followVoice(book.id).catch(() => {});
+    nav.openReader(book.id);
+  };
   return (
     <View style={styles.mini}>
       <View style={[styles.miniFill, { width: `${frac * 100}%` }]} />
-      <Pressable style={styles.miniText} onPress={() => nav.setTab("playing")}>
+      <Pressable
+        style={styles.miniText}
+        onPress={open}
+        accessibilityRole="button"
+        accessibilityHint={t("miniOpen")}
+      >
         <Text numberOfLines={1} style={styles.miniTitle}>
-          {p.now.title}
+          {p.now?.title ?? book.title}
         </Text>
         <Text numberOfLines={1} style={styles.miniBook}>
-          {p.now.book.title}
+          {p.now ? book.title : t("miniWaiting")}
         </Text>
       </Pressable>
       <Pressable
         onPress={toggle}
-        style={styles.miniButton}
+        disabled={!p.now}
+        style={[styles.miniButton, !p.now && styles.miniOff]}
         accessibilityRole="button"
         accessibilityLabel={p.playing ? t("playPause") : t("playPlay")}
       >
         <Text style={styles.miniIcon}>{p.playing ? "❚❚" : "▶"}</Text>
+      </Pressable>
+      {/* Stores where the audio is, then stops and clears the lock screen; the place stays.
+          A chapter opened meanwhile is left playing. */}
+      <Pressable
+        onPress={() => void stopHere()}
+        style={styles.miniClose}
+        accessibilityRole="button"
+        accessibilityLabel={t("miniClose")}
+      >
+        <Text style={styles.miniCloseIcon}>✕</Text>
       </Pressable>
     </View>
   );
@@ -136,13 +194,18 @@ function MiniPlayer() {
 
 const styles = StyleSheet.create({
   safe: { flex: 1, backgroundColor: color.background },
-  header: {
-    paddingHorizontal: space.page,
-    paddingVertical: 10,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: color.border,
-    backgroundColor: "rgba(247, 247, 250, 0.95)",
+  tabs: {
+    flexDirection: "row",
+    paddingVertical: 6,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: color.border,
+    backgroundColor: color.surface,
   },
+  tab: { flex: 1, alignItems: "center", paddingVertical: 2 },
+  tabPill: { minWidth: 72, alignItems: "center", paddingHorizontal: 16, paddingVertical: 7, borderRadius: 999 },
+  tabPillOn: { backgroundColor: color.lavender },
+  tabText: { fontFamily: font.display, fontSize: 14, color: color.muted },
+  tabTextOn: { color: color.lavenderInk, fontWeight: font.heading },
   body: { flex: 1 },
   mini: {
     flexDirection: "row",
@@ -166,5 +229,8 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
+  miniOff: { opacity: 0.4 },
   miniIcon: { fontSize: 14, color: color.lavenderInk },
+  miniClose: { width: 36, height: 44, alignItems: "center", justifyContent: "center" },
+  miniCloseIcon: { fontSize: 14, color: color.muted },
 });

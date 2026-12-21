@@ -15,7 +15,9 @@ esac
 mkdir -p "$BUILD"
 # No --delete: the build folder also holds node_modules, android/ and local files.
 # A file removed from the repo is removed here by hand.
-rsync -a --exclude node_modules --exclude android --exclude .expo \
-  --exclude scripts/local.env "$HERE/" "$BUILD/"
+# android/ and .expo/ are excluded at the top only ("/android"): a local module's own
+# android/ folder (modules/volume-keys/android) is source and must be copied.
+rsync -a --exclude node_modules --exclude /android --exclude /.expo \
+  --exclude /scripts/local.env "$HERE/" "$BUILD/"
 node "$HERE/scripts/gen-strings.mjs" "$HERE/../web/i18n.js" "$BUILD/src/strings.web.json"
 echo "synced to $BUILD"

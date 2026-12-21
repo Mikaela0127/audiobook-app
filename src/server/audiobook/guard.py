@@ -3,10 +3,11 @@
 It runs before FastAPI sees the request, so that:
 - a request with a foreign Host header, or an /api request without the token cookie,
   is refused before any of its body is read;
-- every body is read here in full, with a byte cap (MAX_SMALL_BODY, or the upload cap
-  for POST /api/books) counted on the bytes actually received, an idle timeout per
-  chunk and a total deadline, so a slow or endless body cannot hold a connection
-  slot or memory; the application then gets the buffered body;
+- every body is read here in full, with a byte cap (MAX_SMALL_BODY, the upload cap
+  for POST /api/books, or MAX_COVER_BODY for a book's cover picture) counted on the
+  bytes actually received, an idle timeout per chunk and a total deadline, so a slow
+  or endless body cannot hold a connection slot or memory; the application then gets
+  the buffered body;
 - security headers are added to every response.
 The route-level token dependency in app.py stays as a second check.
 """
@@ -15,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import threading
 import time
 from collections import deque
@@ -27,6 +29,10 @@ from .auth import COOKIE_NAME, token_matches
 PAIR_PATH = "/api/pair"
 UPLOAD_PATH = "/api/books"
 MAX_SMALL_BODY = 16 * 1024
+# A cover picture: the same cap as shelf.MAX_COVER_BYTES, checked there again.
+COVER_PATH_RE = re.compile(r"\A/api/books/[0-9a-f]{12}/cover\Z")
+MAX_COVER_BODY = 2 * 1024 * 1024
+COVER_DEADLINE = 120.0
 IDLE_TIMEOUT = 30.0  # seconds without a body chunk
 SMALL_BODY_DEADLINE = 5.0
 UPLOAD_DEADLINE = 15 * 60.0
@@ -139,8 +145,11 @@ class RequestGuard:
             return
 
         is_upload = method == "POST" and path == UPLOAD_PATH
+        is_cover = method == "POST" and COVER_PATH_RE.fullmatch(path) is not None
         if is_upload:
             limit = self.max_upload_bytes
+        elif is_cover:
+            limit = MAX_COVER_BODY
         elif method in ("GET", "HEAD", "OPTIONS"):
             limit = 0
         else:
@@ -157,7 +166,7 @@ class RequestGuard:
             await reply(411, "length_required")
             return
 
-        deadline = UPLOAD_DEADLINE if is_upload else SMALL_BODY_DEADLINE
+        deadline = UPLOAD_DEADLINE if is_upload else COVER_DEADLINE if is_cover else SMALL_BODY_DEADLINE
         try:
             body = await _read_body(receive, limit, deadline)
         except _BodyError as exc:

@@ -31,6 +31,25 @@ import {
   validText,
 } from "./offline.ts";
 import { normaliseServer, parsePairLink } from "./pairing.ts";
+import * as N from "./navstate.ts";
+import {
+  continueEntry,
+  COVER_COLOURS,
+  coverColour,
+  DEFAULT_PREFS,
+  isNew,
+  lastRead,
+  newAudio,
+  percent,
+  progressOf as shelfProgress,
+  searchEntries,
+  sortEntries,
+  validOpened,
+  validPrefs,
+  type ShelfEntry,
+} from "./shelf.ts";
+import { bookStage, productionOf, studioBusy, studioGroup, studioStage } from "./studio.ts";
+import type { Book, Production } from "./types.ts";
 import {
   asPosition,
   bookIndex,
@@ -41,19 +60,16 @@ import {
   bookmarksIn,
   bookmarksToggled,
   bookmarksToSend,
-  canListen,
   chapterNumber,
   chapterPosition,
   charsBefore,
   clampPlace,
-  DEFAULT_SETTINGS,
+  earlyMoveStands,
   excerpt,
   firstPlace,
   fractionAt,
   hasBookmarkIn,
-  largerSize,
   layoutOf,
-  LINE_SPACINGS,
   lineHeightFor,
   lineHeightStyle,
   lineOf,
@@ -77,22 +93,16 @@ import {
   placeOf,
   placeOfPage,
   progressOf,
-  READER_THEMES,
   samePlace,
   scrollOffsetFor,
   scrollTopOf,
   SEARCH_LIMIT,
   searchBook,
-  settingsWith,
   shouldStore,
-  smallerSize,
-  storeBeforeListening,
   tapZone,
-  TEXT_SIZES,
   turnPage,
   validBookmarks,
   validServerBookmarks,
-  validSettings,
   visibleBookmarks,
   type Bookmark,
   type Part,
@@ -527,51 +537,9 @@ test("sleep timer", () => {
   assert.equal(minSec(61), "1:01");
 });
 
-// --- reader: display settings ---------------------------------------------------------------
+// --- reader: line heights (the settings themselves: readersettings.test.ts) ------------------
 
-test("reader settings: the allowed values and the defaults", () => {
-  assert.deepEqual(DEFAULT_SETTINGS, { mode: "pages", size: 20, spacing: "normal", theme: "light", keepAwake: false });
-  assert.deepEqual(TEXT_SIZES, [16, 18, 20, 22, 24, 28, 32]);
-  assert.deepEqual(LINE_SPACINGS, { tight: 1.5, normal: 1.8, loose: 2.1 });
-  assert.deepEqual(READER_THEMES, {
-    light: { background: "#f7f7fa", text: "#23232b" },
-    sepia: { background: "#f4ecd8", text: "#5b4636" },
-    dark: { background: "#16161a", text: "#c9c9d1" },
-  });
-});
-
-test("reader settings from whatever was stored", () => {
-  for (const junk of [null, undefined, "x", 42, [], {}, { mode: 1, size: "24", spacing: 1.8, theme: "toString" }])
-    assert.deepEqual(validSettings(junk), DEFAULT_SETTINGS);
-  const mine = { mode: "scroll", size: 28, spacing: "loose", theme: "dark", keepAwake: true };
-  assert.deepEqual(validSettings({ ...mine, extra: 1 }), mine);
-  // Each field by itself: a bad one gets its default, the others stay.
-  assert.deepEqual(validSettings({ ...mine, size: 21 }), { ...mine, size: 20 });
-  const half = validSettings({ ...mine, mode: "flip", keepAwake: "yes" });
-  assert.deepEqual(half, { ...mine, mode: "pages", keepAwake: false });
-  assert.deepEqual(validSettings({ size: 16 }), { ...DEFAULT_SETTINGS, size: 16 });
-});
-
-test("reader settings: a change keeps what it does not name, and what it names wrongly", () => {
-  const before = { ...DEFAULT_SETTINGS, theme: "sepia" as const };
-  assert.deepEqual(settingsWith(before, { size: 24, keepAwake: true }), { ...before, size: 24, keepAwake: true });
-  assert.deepEqual(settingsWith(before, { theme: "light" }), DEFAULT_SETTINGS); // back to a default value
-  assert.equal(settingsWith(before, {}), before);
-  assert.equal(settingsWith(before, { theme: "sepia", size: 20 }), before); // nothing changes: the same object
-  assert.equal(settingsWith(before, { size: 21, theme: "pink" as never, keepAwake: 1 as never }), before);
-  assert.deepEqual(settingsWith(before, { size: 21, mode: "scroll" }), { ...before, mode: "scroll" });
-});
-
-test("text size steps and line heights", () => {
-  assert.equal(smallerSize(20), 18);
-  assert.equal(largerSize(24), 28);
-  assert.equal(smallerSize(16), 16); // the ends stay
-  assert.equal(largerSize(32), 32);
-  assert.equal(smallerSize(21), 20); // not one of the sizes: the next allowed one
-  assert.equal(largerSize(21), 22);
-  const up = [16];
-  while (largerSize(up[up.length - 1]) !== up[up.length - 1]) up.push(largerSize(up[up.length - 1]));
-  assert.deepEqual(up, TEXT_SIZES);
+test("line heights", () => {
   assert.equal(lineHeightFor(20, "normal"), 36);
   assert.equal(lineHeightFor(16, "tight", 3), 24);
   assert.equal(lineHeightFor(18, "loose"), 38); // 37.8: a whole pixel
@@ -586,7 +554,7 @@ test("the line height asked of the platform comes out as the whole pixels meant"
   let over = 0;
   for (const ratio of [1, 1.5, 2, 2.25, 2.5, 2.625, 2.75, 3, 3.5, 4]) {
     // The text sizes, and larger ones as a heading has.
-    for (const size of [...TEXT_SIZES, 21, 23, 26, 29, 31, 36, 42]) {
+    for (const size of [14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26, 28, 29, 31, 32, 36, 40, 42, 52]) {
       for (const spacing of ["tight", "normal", "loose"] as const) {
         const height = lineHeightFor(size, spacing, ratio);
         const pixels = Math.round(height * ratio);
@@ -658,9 +626,9 @@ test("the reader opens at the book's position", () => {
   assert.equal(samePlace(here(1, 2, 3), here(1, 2, 4)), false);
 });
 
-test("the one position: when a move in the reader is stored", () => {
-  const heard = { chapter: 1, paragraph: 1, offset: 0, seconds: 12.5 }; // set by the player
-  // In the paragraph the audio was at, the second is kept: the player resumes right there.
+test("the reading place: when a move in the reader is stored", () => {
+  const heard = { chapter: 1, paragraph: 1, offset: 0, seconds: 12.5 }; // set by the player while followed
+  // In the paragraph the audio was at, the place it stored stays.
   assert.equal(shouldStore(heard, here(1, 1, 0), false), false);
   assert.equal(shouldStore(heard, here(1, 1, 4), false), false);
   assert.equal(shouldStore(heard, here(1, 2, 0), false), true); // another paragraph
@@ -670,29 +638,11 @@ test("the one position: when a move in the reader is stored", () => {
   assert.equal(shouldStore(read, here(1, 1, 7), false), true); // further into the paragraph
   assert.equal(shouldStore(read, here(1, 3, 4), false), true);
   assert.equal(shouldStore(null, here(0, 0, 0), false), true); // the book had no position
-  // While the player plays this book the position is the player's.
+  // While the reader follows the voice, the reading place is the player's.
   for (const stored of [heard, read, null]) assert.equal(shouldStore(stored, here(5, 1, 3), true), false);
 });
 
-test("listen from here, and a newer position from the laptop", () => {
-  // The position is in another chapter than the one on screen: the place goes first.
-  // The position's paragraph is on screen: it stands (with the second the audio was at).
-  const view = { chapter: 1, first: 3, last: 6 };
-  assert.equal(storeBeforeListening({ chapter: 1, paragraph: 3 }, here(1, 3), view), false);
-  assert.equal(storeBeforeListening({ chapter: 1, paragraph: 6 }, here(1, 3), view), false);
-  // Elsewhere (the audio played on, the user moved while it played, another chapter):
-  // the place on screen goes first.
-  assert.equal(storeBeforeListening({ chapter: 1, paragraph: 7 }, here(1, 3), view), true);
-  assert.equal(storeBeforeListening({ chapter: 1, paragraph: 2 }, here(1, 3), view), true);
-  assert.equal(storeBeforeListening({ chapter: 5, paragraph: 3 }, here(1, 3), view), true);
-  assert.equal(storeBeforeListening(null, here(1, 3), view), true);
-  // A move made while the player played was not stored: the place goes first, also when
-  // the audio's paragraph is still on screen.
-  assert.equal(storeBeforeListening({ chapter: 1, paragraph: 6 }, here(1, 3), view, true), true);
-  assert.equal(storeBeforeListening({ chapter: 1, paragraph: 6 }, here(1, 3), view, false), false);
-  // Not laid out yet: only the place's own paragraph counts.
-  assert.equal(storeBeforeListening({ chapter: 1, paragraph: 3 }, here(1, 3), null), false);
-  assert.equal(storeBeforeListening({ chapter: 1, paragraph: 4 }, here(1, 3), null), true);
+test("a newer position from the laptop", () => {
   const opened = { chapter: 1, paragraph: 1, offset: 0 };
   assert.equal(movedElsewhere(opened, { chapter: 1, paragraph: 3, offset: 0 }), true);
   assert.equal(movedElsewhere(opened, { ...opened, offset: 5 }), true);
@@ -700,13 +650,18 @@ test("listen from here, and a newer position from the laptop", () => {
   assert.equal(movedElsewhere(opened, null), false);
   assert.equal(movedElsewhere(null, opened), true);
   assert.equal(movedElsewhere(null, null), false);
-  const have = new Set([2]);
-  assert.equal(canListen({ index: 1, audio_seconds: 30 }, false, have), true);
-  assert.equal(canListen({ index: 1, audio_seconds: 0 }, false, have), false); // rendered, nothing to read
-  assert.equal(canListen({ index: 2, audio_seconds: null }, false, have), false);
-  assert.equal(canListen({ index: 1, audio_seconds: 30 }, true, have), false); // no laptop, not downloaded
-  assert.equal(canListen({ index: 2, audio_seconds: 30 }, true, have), true);
-  assert.equal(canListen(undefined, false, have), false);
+});
+
+test("a move made before the laptop answered on opening", () => {
+  const opened = here(1, 1, 0);
+  // The laptop had a newer place: a small move in the paragraph opened at is not stored over it.
+  assert.equal(earlyMoveStands(opened, here(1, 1, 6), true), false);
+  assert.equal(earlyMoveStands(opened, here(1, 1, 0), true), false);
+  // A move out of that paragraph is the user's own: it stands, as it would have anyway.
+  assert.equal(earlyMoveStands(opened, here(1, 2, 0), true), true);
+  assert.equal(earlyMoveStands(opened, here(5, 1, 0), true), true);
+  // Nothing newer on the laptop (or it could not be reached): every move stands.
+  assert.equal(earlyMoveStands(opened, here(1, 1, 6), false), true);
 });
 
 test("progress: characters before a place, as a fraction, a percent and a chapter number", () => {
@@ -1407,4 +1362,213 @@ test("turning pages: within a part, to the next part, to the previous part's las
     "back", "back", "menu", "menu", "forward", "forward",
   ]);
   assert.equal(tapZone(10, 0), "menu");
+});
+
+// --- navigation: bottom tabs, a stack per tab ------------------------------------------------
+
+const names = (stack: N.Route[]) => stack.map((r) => ("id" in r ? `${r.name}:${r.id}` : r.name));
+
+test("each tab keeps its own stack; tapping the shown tab again goes to its first page", () => {
+  let s = N.initialNav();
+  assert.equal(s.tab, "shelf");
+  assert.deepEqual(N.top(s), { name: "shelf" });
+  s = N.push(s, { name: "book", id: "a" });
+  s = N.selectTab(s, "studio");
+  assert.deepEqual(N.top(s), { name: "studio" });
+  s = N.push(s, { name: "production", id: "b" });
+  s = N.selectTab(s, "shelf");
+  assert.deepEqual(names(s.stacks.shelf), ["shelf", "book:a"]);
+  assert.deepEqual(names(s.stacks.studio), ["studio", "production:b"]);
+  s = N.selectTab(s, "shelf");
+  assert.deepEqual(names(s.stacks.shelf), ["shelf"]);
+  assert.deepEqual(names(s.stacks.studio), ["studio", "production:b"]);
+});
+
+test("the same page is pushed once; pop stops at the first page", () => {
+  let s = N.push(N.initialNav(), { name: "book", id: "a" });
+  s = N.push(s, { name: "book", id: "a" });
+  assert.deepEqual(names(s.stacks.shelf), ["shelf", "book:a"]);
+  s = N.push(s, { name: "cast", id: "a" });
+  assert.deepEqual(names(s.stacks.shelf), ["shelf", "book:a", "cast:a"]);
+  s = N.pop(N.pop(N.pop(s)));
+  assert.deepEqual(names(s.stacks.shelf), ["shelf"]);
+});
+
+test("below: where back leads within the tab", () => {
+  let s = N.initialNav();
+  assert.equal(N.below(s), null);
+  s = N.openReader(s, "a");
+  assert.deepEqual(N.below(s), { name: "shelf" });
+  s = N.push(N.initialNav(), { name: "book", id: "a" });
+  s = N.openReader(s, "a");
+  assert.deepEqual(N.below(s), { name: "book", id: "a" });
+});
+
+test("the reader opens on the shelf, from any tab, above the book's page if shown", () => {
+  let s = N.selectTab(N.initialNav(), "studio");
+  s = N.openReader(s, "a");
+  assert.equal(s.tab, "shelf");
+  assert.deepEqual(names(s.stacks.shelf), ["shelf", "reader:a"]);
+  assert.deepEqual(names(s.stacks.studio), ["studio"]);
+  // Already there: nothing changes.
+  assert.deepEqual(names(N.openReader(s, "a").stacks.shelf), ["shelf", "reader:a"]);
+  // Above the book's page when the shelf shows it, dropping what was above it.
+  let t = N.push(N.push(N.initialNav(), { name: "book", id: "a" }), { name: "cast", id: "a" });
+  t = N.openReader(t, "a");
+  assert.deepEqual(names(t.stacks.shelf), ["shelf", "book:a", "reader:a"]);
+  // Another book: right above the shelf.
+  assert.deepEqual(names(N.openReader(t, "b").stacks.shelf), ["shelf", "reader:b"]);
+});
+
+test("Make audiobook opens the book's production page in Studio", () => {
+  let s = N.push(N.initialNav(), { name: "book", id: "a" });
+  s = N.openStudio(s, "a");
+  assert.equal(s.tab, "studio");
+  assert.deepEqual(names(s.stacks.studio), ["studio", "production:a"]);
+  assert.deepEqual(names(s.stacks.shelf), ["shelf", "book:a"]);
+  s = N.push(s, { name: "voices", id: "a" });
+  assert.deepEqual(names(N.openStudio(s, "a").stacks.studio), ["studio", "production:a"]);
+  assert.deepEqual(names(N.openStudio(s, "b").stacks.studio), ["studio", "production:b"]);
+});
+
+test("back pops the stack, returns to the shelf, then leaves", () => {
+  let s = N.selectTab(N.initialNav(), "studio");
+  s = N.push(s, { name: "production", id: "a" });
+  assert.deepEqual(N.top(s), { name: "production", id: "a" });
+  s = N.back(s)!;
+  assert.deepEqual(N.top(s), { name: "studio" });
+  s = N.back(s)!;
+  assert.equal(s.tab, "shelf");
+  assert.equal(N.back(s), null);
+});
+
+// --- Studio: where a book stands -----------------------------------------------------------
+
+const prod = (over: Partial<Production> = {}): Production => ({
+  analysed: 0, audio: 0, audio_updated: null, attribution: "none", render: { state: "none", error: null }, approved: false,
+  ...over,
+});
+
+test("studio stage: not started, analysing, failed", () => {
+  assert.deepEqual(studioStage(prod(), 3), { key: "idle" });
+  assert.deepEqual(studioStage(prod({ attribution: "running", analysed: 1 }), 3), { key: "analysing", done: 1, total: 3 });
+  assert.deepEqual(studioStage(prod({ attribution: "queued" }), 3), { key: "analysing", done: 0, total: 3 });
+  assert.deepEqual(studioStage(prod({ attribution: "failed", analysed: 1 }), 3), { key: "failed" });
+  assert.deepEqual(studioStage(prod({ attribution: "done", analysed: 3, render: { state: "failed", error: "tts_error" } }), 3), {
+    key: "failed",
+  });
+  // A later run that worked clears an old failure.
+  assert.deepEqual(studioStage(prod({ attribution: "done", analysed: 3, render: { state: "done", error: null } }), 3), {
+    key: "voices",
+  });
+});
+
+test("studio stage: voices, the trial chapter, rendering", () => {
+  assert.deepEqual(studioStage(prod({ attribution: "done", analysed: 3 }), 3), { key: "voices" });
+  // Before approval only the trial chapter renders: any audio is the trial chapter.
+  assert.deepEqual(studioStage(prod({ attribution: "done", analysed: 3, audio: 1 }), 3), { key: "approval" });
+  assert.deepEqual(studioStage(prod({ analysed: 3, render: { state: "queued", error: null } }), 3), { key: "queued" });
+  assert.deepEqual(studioStage(prod({ analysed: 3, render: { state: "running", error: null, done: 4, total: 9 } }), 3), {
+    key: "rendering", done: 4, total: 9,
+  });
+  // Running but its size not known yet: shown as waiting.
+  assert.deepEqual(studioStage(prod({ analysed: 3, render: { state: "running", error: null } }), 3), { key: "queued" });
+  // A render running while more chapters are analysed: the analysis is shown.
+  assert.equal(studioStage(prod({ attribution: "running", render: { state: "running", error: null, done: 1, total: 2 } }), 3).key, "analysing");
+});
+
+test("studio stage: a book analysed from a narrowed selection is not 'not started'", () => {
+  assert.deepEqual(studioStage(prod({ analysed: 0, audio: 2, approved: true }), 3), { key: "rendered", done: 2, total: 3 });
+  assert.deepEqual(studioStage(prod({ analysed: 0, audio: 3, approved: true }), 3), { key: "done" });
+});
+
+test("a book's full details give the same summary as the list", () => {
+  const chapters = [
+    { index: 0, kind: "chapter", title: "One", chars: 10, attributed: true, audio_seconds: 5, audio_stale: true },
+    { index: 1, kind: "chapter", title: "Two", chars: 10, attributed: true, audio_seconds: 0, audio_stale: false },
+    { index: 2, kind: "chapter", title: "Three", chars: 10, attributed: false, audio_seconds: null, audio_stale: false },
+  ];
+  const book = {
+    id: "0123456789ab", title: "A book", stage: "uploaded", chapter_count: 3, chars: 30, split: "headings", chapters,
+    attribution: { state: "done", chapters_done: 0, chapters_total: 0, failed: [{ code: "content_filter" }] },
+    render: { job: { state: "done", error: null }, approved: true, first: 0 },
+  } as unknown as Book;
+  assert.deepEqual(productionOf(book), {
+    analysed: 2, audio: 1, audio_updated: null, attribution: "done", render: { state: "done", error: null }, approved: true,
+  });
+  // Out-of-date audio (chapter 0) is not counted: the book is not done.
+  assert.deepEqual(bookStage(book), { key: "rendered", done: 1, total: 3 });
+});
+
+test("studio groups and which books are asked for again", () => {
+  assert.equal(studioGroup({ key: "idle" }), "idle");
+  assert.equal(studioGroup({ key: "done" }), "done");
+  for (const key of ["failed", "voices", "approval", "queued"] as const) assert.equal(studioGroup({ key }), "active");
+  assert.equal(studioGroup({ key: "rendered", done: 1, total: 2 }), "active");
+  assert.equal(studioBusy({ key: "analysing", done: 0, total: 1 }), true);
+  assert.equal(studioBusy({ key: "rendering", done: 0, total: 1 }), true);
+  assert.equal(studioBusy({ key: "queued" }), true);
+  assert.equal(studioBusy({ key: "approval" }), false);
+  assert.equal(studioBusy({ key: "done" }), false);
+});
+
+// --- the shelf -----------------------------------------------------------------------------
+
+const entry = (over: Partial<ShelfEntry> & { title?: string; created?: string; audio_updated?: string | null } = {}): ShelfEntry => ({
+  summary: {
+    id: "0123456789ab", title: over.title ?? "Book", chapter_count: 3, stage: "uploaded", created: over.created ?? null,
+    production: prod({ audio_updated: over.audio_updated ?? null }),
+  },
+  chapters: over.chapters !== undefined ? over.chapters : [{ index: 0, chars: 100 }, { index: 1, chars: 300 }, { index: 2, chars: 600 }],
+  position: over.position ?? null,
+  opened: over.opened ?? null,
+});
+
+test("shelf progress counts the chapters before the reading place", () => {
+  assert.equal(shelfProgress(entry()), null);
+  assert.equal(shelfProgress(entry({ position: { chapter: 0, updated: 1 } })), 0);
+  assert.equal(shelfProgress(entry({ position: { chapter: 2, updated: 1 } })), 0.4);
+  assert.equal(shelfProgress(entry({ position: { chapter: 9, updated: 1 } })), null);
+  assert.equal(shelfProgress(entry({ chapters: null, position: { chapter: 0, updated: 1 } })), null);
+  assert.equal(shelfProgress(entry({ chapters: [{ index: 0, chars: 0 }], position: { chapter: 0, updated: 1 } })), null);
+  assert.deepEqual([0, 0.004, 0.5, 0.999, 1].map(percent), ["0%", "0%", "50%", "99%", "99%"]);
+});
+
+test("shelf: new, new audio, last read", () => {
+  assert.equal(isNew(entry()), true);
+  assert.equal(isNew(entry({ opened: 5 })), false);
+  assert.equal(isNew(entry({ position: { chapter: 0, updated: 5 } })), false);
+  const at = Date.parse("2026-12-20T10:00:00Z");
+  assert.equal(newAudio(entry({ audio_updated: "2026-12-20T10:00:00+00:00", opened: at - 1 })), true);
+  assert.equal(newAudio(entry({ audio_updated: "2026-12-20T10:00:00+00:00", opened: at })), false);
+  assert.equal(newAudio(entry({ audio_updated: "2026-12-20T10:00:00+00:00" })), false); // never opened: "new" says it
+  assert.equal(newAudio(entry({ audio_updated: "junk", opened: 1 })), false);
+  assert.equal(lastRead(entry({ opened: 7, position: { chapter: 0, updated: 9 } })), 9);
+  assert.equal(lastRead(entry()), 0);
+});
+
+test("shelf order, search and the continue card", () => {
+  const a = { ...entry({ title: "Alpha", created: "2026-01-02T00:00:00Z", opened: 30, audio_updated: "2026-03-01T00:00:00Z" }) };
+  const b = { ...entry({ title: "beta", created: "2026-01-03T00:00:00Z", position: { chapter: 1, updated: 50 } }) };
+  const c = { ...entry({ title: "Gamma ray", created: "2026-01-01T00:00:00Z", audio_updated: "2026-04-01T00:00:00Z" }) };
+  const titles = (list: ShelfEntry[]) => list.map((e) => e.summary.title);
+  assert.deepEqual(titles(sortEntries([a, b, c], "read", "en")), ["beta", "Alpha", "Gamma ray"]);
+  assert.deepEqual(titles(sortEntries([a, b, c], "added", "en")), ["beta", "Alpha", "Gamma ray"]);
+  assert.deepEqual(titles(sortEntries([a, b, c], "audio", "en")), ["Gamma ray", "Alpha", "beta"]);
+  assert.deepEqual(titles(sortEntries([c, b, a], "title", "en")), ["Alpha", "beta", "Gamma ray"]);
+  assert.deepEqual(titles(searchEntries([a, b, c], "  RAY gam ")), ["Gamma ray"]);
+  assert.deepEqual(titles(searchEntries([a, b, c], "")), ["Alpha", "beta", "Gamma ray"]);
+  assert.equal(continueEntry([a, b, c])?.summary.title, "beta");
+  assert.equal(continueEntry([c]), null);
+});
+
+test("shelf prefs and opened times from storage, and cover colours", () => {
+  assert.deepEqual(validPrefs({ view: "grid", sort: "title" }), { view: "grid", sort: "title" });
+  assert.deepEqual(validPrefs({ view: "wall", sort: 3 }), DEFAULT_PREFS);
+  assert.deepEqual(validPrefs(null), DEFAULT_PREFS);
+  assert.deepEqual(validOpened({ "0123456789ab": 5, "../x": 5, abcdefabcdef: -1, "aaaaaaaaaaaa": "5" }), { "0123456789ab": 5 });
+  assert.deepEqual(validOpened([1, 2]), {});
+  assert.equal(coverColour("同一本书"), coverColour("同一本书"));
+  assert.ok(COVER_COLOURS.includes(coverColour("")));
+  assert.ok(new Set(["一", "二", "三", "四", "五", "六", "七", "八"].map(coverColour)).size > 2);
 });

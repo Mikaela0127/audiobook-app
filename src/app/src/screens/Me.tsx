@@ -1,5 +1,6 @@
-// Settings: language, fetching chapters ahead, what is downloaded on the phone, the
-// server, unpairing.
+// Me: the laptop this phone is paired with (and unpairing), language, fetching chapters
+// ahead, what is downloaded on the phone (and freed to Google Drive), the Drive copies,
+// the laptop's trash, and the version.
 import Constants from "expo-constants";
 import { useEffect, useState } from "react";
 import { Alert, ScrollView, StyleSheet, View } from "react-native";
@@ -13,6 +14,8 @@ import {
   setAutoDownload,
   type BookSnapshot,
 } from "../downloads";
+import { driveIndexes } from "../drive";
+import { useDriveAuth } from "../driveAuth";
 import { bytes } from "../format";
 import { useI18n } from "../i18n";
 import { AUTO_CHOICES } from "../offline";
@@ -20,16 +23,30 @@ import { stop } from "../player";
 import { LANG_NAMES, LANGS, type Lang } from "../strings";
 import { space } from "../theme";
 import { Body, Card, CardHead, Link, Muted, Row, Segmented, Title } from "../ui";
+import { askFreeUp, DriveCard } from "./DriveCard";
+import { TrashCard } from "./Trash";
 
-export function SettingsScreen({ onUnpaired }: { onUnpaired: () => void }) {
+export function MeScreen({ onUnpaired }: { onUnpaired: () => void }) {
   const { t, fmt, lang, setLang } = useI18n();
-  const [local, setLocal] = useState<{ book: BookSnapshot; chapters: number; bytes: number }[]>([]);
+  const [local, setLocal] = useState<{ book: BookSnapshot; chapters: number; bytes: number; freed: number }[]>([]);
+  const signedIn = Boolean(useDriveAuth().email);
   const [auto, setAuto] = useState<number | null>(null);
   useEffect(() => {
-    // Books with audio here: a book's text and cast alone are not listed (they are small).
+    // Books with audio here or freed to Drive: a book's text and cast alone are not listed
+    // (they are small).
+    const freedOf = (id: string) => {
+      try {
+        return driveIndexes(id, true).size;
+      } catch {
+        return 0;
+      }
+    };
     const refresh = () =>
       localBooks().then(
-        (list) => setLocal(list.filter((l) => l.chapters > 0)),
+        (list) =>
+          setLocal(
+            list.map((l) => ({ ...l, freed: freedOf(l.book.id) })).filter((l) => l.chapters > 0 || l.freed > 0),
+          ),
         () => setLocal([]),
       );
     refresh();
@@ -40,7 +57,28 @@ export function SettingsScreen({ onUnpaired }: { onUnpaired: () => void }) {
 
   return (
     <ScrollView contentContainerStyle={styles.page}>
-      <Title meta={t("appTitle")}>{t("tabSettings")}</Title>
+      <Title meta={t("appTitle")}>{t("tabMe")}</Title>
+      <Card>
+        <CardHead title={t("settingsServer")} />
+        <Body>{currentServer() ?? "—"}</Body>
+        <Link
+          label={t("settingsUnpair")}
+          onPress={() =>
+            Alert.alert(t("settingsUnpair"), t("settingsUnpairConfirm"), [
+              { text: t("cancel"), style: "cancel" },
+              {
+                text: t("settingsUnpair"),
+                style: "destructive",
+                onPress: async () => {
+                  stop();
+                  await forgetSession();
+                  onUnpaired();
+                },
+              },
+            ])
+          }
+        />
+      </Card>
       <Card>
         <CardHead title={t("settingsLanguage")} />
         <Segmented<Lang>
@@ -71,14 +109,18 @@ export function SettingsScreen({ onUnpaired }: { onUnpaired: () => void }) {
           <>
             <Muted>{t("storageUsed", { size: bytes(total, lang) })}</Muted>
             <View>
-              {local.map(({ book, chapters, bytes: size }) => (
+              {local.map(({ book, chapters, bytes: size, freed }) => (
                 <Row key={book.id} style={styles.row}>
                   <View style={styles.flex}>
                     <Body>{book.title}</Body>
                     <Muted>
                       {t("chapterCount", { n: fmt(chapters) })} · {bytes(size, lang)}
+                      {freed > 0 ? ` · ${t("driveFreedCount", { n: fmt(freed) })}` : ""}
                     </Muted>
                   </View>
+                  {signedIn && chapters > 0 ? (
+                    <Link label={t("driveFreeShort")} onPress={() => askFreeUp(lang, [book.id])} />
+                  ) : null}
                   <Link
                     label={t("remove")}
                     onPress={() =>
@@ -94,30 +136,14 @@ export function SettingsScreen({ onUnpaired }: { onUnpaired: () => void }) {
           </>
         )}
       </Card>
+      <DriveCard bookIds={local.filter((l) => l.chapters > 0).map((l) => l.book.id)} />
+      <TrashCard />
       <Card>
-        <CardHead title={t("settingsServer")} />
-        <Body>{currentServer() ?? "—"}</Body>
-        <Link
-          label={t("settingsUnpair")}
-          onPress={() =>
-            Alert.alert(t("settingsUnpair"), t("settingsUnpairConfirm"), [
-              { text: t("cancel"), style: "cancel" },
-              {
-                text: t("settingsUnpair"),
-                style: "destructive",
-                onPress: async () => {
-                  stop();
-                  await forgetSession();
-                  onUnpaired();
-                },
-              },
-            ])
-          }
-        />
+        <CardHead title={t("meAbout")} />
+        <Muted>
+          {t("appTitle")} {Constants.expoConfig?.version ?? ""}
+        </Muted>
       </Card>
-      <Muted>
-        {t("appTitle")} {Constants.expoConfig?.version ?? ""}
-      </Muted>
     </ScrollView>
   );
 }

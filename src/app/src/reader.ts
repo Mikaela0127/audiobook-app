@@ -3,30 +3,81 @@
 // exchange with the laptop, and the maths of the text column (parts of a long chapter,
 // lines, pages, scroll offsets). The web UI follows the same rules (see app.js).
 // No React, no storage, no network in here. Tested with node --test.
+import { isFontSetting } from "./fonts.ts";
 import type { Place, Position } from "./offline";
-import type { BookmarkChange, BookText, Chapter, ServerBookmark } from "./types";
+import type { BookmarkChange, BookText, ServerBookmark } from "./types";
 
 // --- display settings ----------------------------------------------------------------------
 
-export const TEXT_SIZES = [16, 18, 20, 22, 24, 28, 32];
+/** Text sizes the slider reaches. Any size between them is allowed (the slider is continuous). */
+export const SIZE_MIN = 14;
+export const SIZE_MAX = 40;
 
 /** Line height as a multiple of the text size. */
 export const LINE_SPACINGS = { tight: 1.5, normal: 1.8, loose: 2.1 } as const;
 
+/** The space after a paragraph, as a multiple of the text size ("normal" is the reader's old gap). */
+export const PARAGRAPH_SPACINGS = { none: 0, tight: 0.2, normal: 0.4, loose: 0.8 } as const;
+
+/** The room beside the text, each side, in layout units ("normal" is the reader's old margin). */
+export const MARGINS = { narrow: 12, normal: 22, wide: 36 } as const;
+
+/**
+ * The preset backgrounds and their text colours. "light" keeps its old name, so settings
+ * stored before there were more themes still name it; it is shown as "White".
+ */
 export const READER_THEMES = {
   light: { background: "#f7f7fa", text: "#23232b" },
   sepia: { background: "#f4ecd8", text: "#5b4636" },
+  green: { background: "#cfe6cf", text: "#253826" },
+  grey: { background: "#d8d8dc", text: "#26262b" },
   dark: { background: "#16161a", text: "#c9c9d1" },
+  black: { background: "#000000", text: "#a7a7b0" }, // OLED: the screen is off where it is black
 } as const;
 
 export const READER_MODES = ["scroll", "pages"] as const;
 
+/** Pages mode: how a page turns. "none": at once (the pages as they always were); "slide":
+ *  the two pages move together; "cover": the page on top slides off (or the previous one
+ *  slides back over it). The page turned to is drawn before the turn (pageturn.ts). */
+export const TURN_MODES = ["none", "slide", "cover"] as const;
+
+/** Pages mode: "thirds" goes back on the left, forward on the right, the middle opens the menu;
+ *  "anywhere" goes forward wherever the page is tapped, and the menu has its own handle. */
+export const TAP_MODES = ["thirds", "anywhere"] as const;
+
+/** How long the screen stays on: as the system decides, always, or this many minutes after the
+ *  last touch (then the system decides again). */
+export const AWAKE_CHOICES = ["system", "always", 5, 10, 30] as const;
+
+/** How the book's characters are shown: as they are, or in Traditional characters (script.ts). */
+export const SCRIPTS = ["original", "traditional"] as const;
+
+/** The darkest the reader's own brightness goes (0 would turn the screen off on some phones). */
+export const BRIGHTNESS_MIN = 0.05;
+
+/** Auto page turn: seconds per page, and the steps of its control. */
+export const AUTO_MIN = 5;
+export const AUTO_MAX = 120;
+export const AUTO_STEP = 5;
+
 export type LineSpacing = keyof typeof LINE_SPACINGS;
-export type ReaderTheme = keyof typeof READER_THEMES;
+export type ParagraphSpacing = keyof typeof PARAGRAPH_SPACINGS;
+export type Margin = keyof typeof MARGINS;
+export type PresetTheme = keyof typeof READER_THEMES;
+/** A preset, or the user's own two colours (customText and customBackground). */
+export type ReaderTheme = PresetTheme | "custom";
 export type ReaderMode = (typeof READER_MODES)[number];
+export type TapMode = (typeof TAP_MODES)[number];
+export type TurnMode = (typeof TURN_MODES)[number];
+export type Awake = (typeof AWAKE_CHOICES)[number];
+export type Script = (typeof SCRIPTS)[number];
 
 export const SPACING_NAMES = Object.keys(LINE_SPACINGS) as LineSpacing[];
-export const THEME_NAMES = Object.keys(READER_THEMES) as ReaderTheme[];
+export const PARAGRAPH_NAMES = Object.keys(PARAGRAPH_SPACINGS) as ParagraphSpacing[];
+export const MARGIN_NAMES = Object.keys(MARGINS) as Margin[];
+export const THEME_NAMES = Object.keys(READER_THEMES) as PresetTheme[];
+const ALL_THEMES: readonly ReaderTheme[] = [...THEME_NAMES, "custom"];
 
 /** The string keys that name each choice (looked up with t()). */
 export const MODE_LABELS: Record<ReaderMode, string> = { scroll: "readModeScroll", pages: "readModePages" };
@@ -35,72 +86,369 @@ export const SPACING_LABELS: Record<LineSpacing, string> = {
   normal: "readSpacingNormal",
   loose: "readSpacingLoose",
 };
+export const PARAGRAPH_LABELS: Record<ParagraphSpacing, string> = {
+  none: "readParaNone",
+  tight: "readSpacingTight",
+  normal: "readSpacingNormal",
+  loose: "readSpacingLoose",
+};
+export const MARGIN_LABELS: Record<Margin, string> = {
+  narrow: "readMarginNarrow",
+  normal: "readMarginNormal",
+  wide: "readMarginWide",
+};
 export const THEME_LABELS: Record<ReaderTheme, string> = {
-  light: "readThemeLight",
+  light: "readThemeWhite",
   sepia: "readThemeSepia",
+  green: "readThemeGreen",
+  grey: "readThemeGrey",
   dark: "readThemeDark",
+  black: "readThemeBlack",
+  custom: "readThemeCustom",
+};
+export const TAP_LABELS: Record<TapMode, string> = { thirds: "readTapThirds", anywhere: "readTapAnywhere" };
+export const TURN_LABELS: Record<TurnMode, string> = {
+  none: "readTurnNone",
+  slide: "readTurnSlide",
+  cover: "readTurnCover",
 };
 
-/** How the text is shown. Kept per device, never sent to the laptop. */
+/** How the text is shown. Kept per device, the same for every book, never sent to the laptop. */
 export type ReaderSettings = {
   mode: ReaderMode;
-  size: number; // one of TEXT_SIZES
+  size: number; // SIZE_MIN to SIZE_MAX
   spacing: LineSpacing;
+  paragraph: ParagraphSpacing;
+  margin: Margin;
+  indent: boolean; // a paragraph's first line starts two characters in
   theme: ReaderTheme;
-  keepAwake: boolean;
+  customText: string; // "#rrggbb", lower case
+  customBackground: string;
+  night: boolean; // the night colours, whatever the theme (unless following the system)
+  followSystem: boolean; // night exactly while the system is in dark mode
+  tap: TapMode;
+  turn: TurnMode; // pages mode: how a page turns (never changes where lines break)
+  awake: Awake;
+  autoTurn: boolean;
+  autoSeconds: number; // AUTO_MIN to AUTO_MAX
+  showTitle: boolean; // the chapter's name above the text
+  showProgress: boolean; // progress (and the page number) below it
+  showClock: boolean; // the time below it
+  statusBar: boolean; // the system's status bar stays shown
+  speakerColours: boolean; // while listening, the marked text is washed in its speaker's colour
+  font: string; // "sans", "serif", "kai" or an imported font's id (fonts.ts)
+  script: Script; // "traditional": shown in Traditional characters, offsets unchanged (script.ts)
+  brightness: number | null; // null: the system's; else BRIGHTNESS_MIN to 1, while the reader is open
+  showBattery: boolean; // the battery level below the page, beside the time
+  volumeKeys: boolean; // the volume keys turn pages while nothing plays and nothing is open
 };
 
 export const DEFAULT_SETTINGS: ReaderSettings = {
   mode: "pages",
   size: 20,
   spacing: "normal",
+  paragraph: "normal",
+  margin: "normal",
+  indent: true,
   theme: "light",
-  keepAwake: false,
+  customText: "#2b2b2b",
+  customBackground: "#faf6ee",
+  night: false,
+  followSystem: false,
+  tap: "thirds",
+  turn: "none",
+  awake: "system",
+  autoTurn: false,
+  autoSeconds: 30,
+  showTitle: true,
+  showProgress: true,
+  showClock: true,
+  statusBar: true,
+  speakerColours: false,
+  font: "sans",
+  script: "original",
+  brightness: null,
+  showBattery: true,
+  volumeKeys: false,
 };
 
-/** Settings from whatever was stored: each field that is not an allowed value gets its default. */
+const SETTING_NAMES = Object.keys(DEFAULT_SETTINGS) as (keyof ReaderSettings)[];
+
+/** The settings that change where lines break or how tall they are: each joins the reader's layout key. */
+export const LAYOUT_SETTINGS = ["mode", "size", "spacing", "paragraph", "margin", "indent", "font", "script"] as const;
+
+/** A setting's part of the reader's layout key: a change to any of these lays the text out again. */
+export function layoutKeyOf(settings: ReaderSettings): string {
+  return LAYOUT_SETTINGS.map((k) => String(settings[k])).join("|");
+}
+
+/** True when a change touches the layout (the reader then keeps the line at the top in place). */
+export function changesLayout(change: Partial<ReaderSettings>): boolean {
+  return LAYOUT_SETTINGS.some((k) => k in change);
+}
+
+const HEX = /^#[0-9a-f]{6}$/;
+
+/**
+ * A colour as typed by the user, in the form the settings keep ("#rrggbb", lower case):
+ * with or without "#", three or six hex digits. Anything else: null.
+ */
+export function hexColour(input: string): string | null {
+  const s = input.trim().toLowerCase().replace(/^#/, "");
+  if (/^[0-9a-f]{3}$/.test(s)) return "#" + [...s].map((c) => c + c).join("");
+  return /^[0-9a-f]{6}$/.test(s) ? "#" + s : null;
+}
+
+const clampTo = (min: number, max: number, value: unknown, fallback: number): number =>
+  typeof value === "number" && Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback;
+
+/**
+ * Settings from whatever was stored: each field that is not an allowed value gets its
+ * default; a number out of its range is brought to the nearest end. Settings stored by an
+ * older app load too: what they did not have gets its default, and the old screen switch
+ * (`keepAwake: true`) becomes "always".
+ */
 export function validSettings(data: unknown): ReaderSettings {
   const d = (data && typeof data === "object" ? data : {}) as Record<string, unknown>;
   const pick = <T>(allowed: readonly T[], value: unknown, fallback: T): T =>
     allowed.includes(value as T) ? (value as T) : fallback;
+  const bool = (value: unknown, fallback: boolean) => (typeof value === "boolean" ? value : fallback);
+  const hex = (value: unknown, fallback: string) => (typeof value === "string" && HEX.test(value) ? value : fallback);
+  const D = DEFAULT_SETTINGS;
   return {
-    mode: pick(READER_MODES, d.mode, DEFAULT_SETTINGS.mode),
-    size: pick(TEXT_SIZES, d.size, DEFAULT_SETTINGS.size),
-    spacing: pick(SPACING_NAMES, d.spacing, DEFAULT_SETTINGS.spacing),
-    theme: pick(THEME_NAMES, d.theme, DEFAULT_SETTINGS.theme),
-    keepAwake: d.keepAwake === true,
+    mode: pick(READER_MODES, d.mode, D.mode),
+    size: clampTo(SIZE_MIN, SIZE_MAX, d.size, D.size),
+    spacing: pick(SPACING_NAMES, d.spacing, D.spacing),
+    paragraph: pick(PARAGRAPH_NAMES, d.paragraph, D.paragraph),
+    margin: pick(MARGIN_NAMES, d.margin, D.margin),
+    indent: bool(d.indent, D.indent),
+    theme: pick(ALL_THEMES, d.theme, D.theme),
+    customText: hex(d.customText, D.customText),
+    customBackground: hex(d.customBackground, D.customBackground),
+    night: bool(d.night, D.night),
+    followSystem: bool(d.followSystem, D.followSystem),
+    tap: pick(TAP_MODES, d.tap, D.tap),
+    turn: pick(TURN_MODES, d.turn, D.turn),
+    awake: pick(AWAKE_CHOICES, d.awake, d.keepAwake === true ? "always" : D.awake),
+    autoTurn: bool(d.autoTurn, D.autoTurn),
+    autoSeconds: clampTo(AUTO_MIN, AUTO_MAX, d.autoSeconds, D.autoSeconds),
+    showTitle: bool(d.showTitle, D.showTitle),
+    showProgress: bool(d.showProgress, D.showProgress),
+    showClock: bool(d.showClock, D.showClock),
+    statusBar: bool(d.statusBar, D.statusBar),
+    speakerColours: bool(d.speakerColours, D.speakerColours),
+    font: isFontSetting(d.font) ? d.font : D.font,
+    script: pick(SCRIPTS, d.script, D.script),
+    brightness:
+      typeof d.brightness === "number" && Number.isFinite(d.brightness)
+        ? Math.min(1, Math.max(BRIGHTNESS_MIN, d.brightness))
+        : D.brightness,
+    showBattery: bool(d.showBattery, D.showBattery),
+    volumeKeys: bool(d.volumeKeys, D.volumeKeys),
   };
 }
 
 /**
- * Settings with some of them changed. A value that is not allowed leaves its setting as
- * it was; when nothing changes, the same object comes back.
+ * Settings with some of them changed. A value that is not allowed (a size out of range
+ * included) leaves its setting as it was; when nothing changes, the same object comes back.
  */
 export function settingsWith(settings: ReaderSettings, change: Partial<ReaderSettings>): ReaderSettings {
   const valid = validSettings(change);
   // An allowed value comes through validSettings() as it is; anything else became a default.
-  const take = <K extends keyof ReaderSettings>(k: K): ReaderSettings[K] =>
-    valid[k] === change[k] ? valid[k] : settings[k];
-  const next: ReaderSettings = {
-    mode: take("mode"),
-    size: take("size"),
-    spacing: take("spacing"),
-    theme: take("theme"),
-    keepAwake: take("keepAwake"),
+  const next = { ...settings } as Record<keyof ReaderSettings, unknown>;
+  for (const k of SETTING_NAMES) if (k in change && valid[k] === change[k]) next[k] = valid[k];
+  const same = SETTING_NAMES.every((k) => next[k] === settings[k]);
+  return same ? settings : (next as ReaderSettings);
+}
+
+/** A text size `step` away (the buttons beside the slider), kept in range and whole. */
+export function sizeStep(size: number, step: number): number {
+  return Math.min(SIZE_MAX, Math.max(SIZE_MIN, Math.round(size) + step));
+}
+
+/** Where a size sits on the slider, 0 to 1. */
+export function sizeFraction(size: number): number {
+  return Math.min(1, Math.max(0, (size - SIZE_MIN) / (SIZE_MAX - SIZE_MIN)));
+}
+
+/** The size at a place on the slider: a whole number in range. */
+export function sizeAt(fraction: number): number {
+  const f = Number.isFinite(fraction) ? Math.min(1, Math.max(0, fraction)) : 0;
+  return Math.round(SIZE_MIN + f * (SIZE_MAX - SIZE_MIN));
+}
+
+/** Auto page turn one step slower (`step` 1: more seconds per page) or faster, in range. */
+export function autoStep(seconds: number, step: 1 | -1): number {
+  const on = Math.round(seconds / AUTO_STEP) * AUTO_STEP + step * AUTO_STEP;
+  return Math.min(AUTO_MAX, Math.max(AUTO_MIN, on));
+}
+
+// --- colours ---------------------------------------------------------------------------------
+
+/** A colour's relative luminance (WCAG), 0 (black) to 1 (white). */
+export function luminance(hex: string): number {
+  const n = Number.parseInt(hex.slice(1), 16);
+  const lin = (c: number) => {
+    const s = c / 255;
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
   };
-  return (Object.keys(next) as (keyof ReaderSettings)[]).every((k) => next[k] === settings[k]) ? settings : next;
+  return 0.2126 * lin((n >> 16) & 255) + 0.7152 * lin((n >> 8) & 255) + 0.0722 * lin(n & 255);
 }
 
-/** One step down in text size; the smallest stays (the button is then of no use). */
-export function smallerSize(size: number): number {
-  const below = TEXT_SIZES.filter((s) => s < size);
-  return below.length > 0 ? below[below.length - 1] : TEXT_SIZES[0];
+/** WCAG contrast ratio of two colours, 1 (the same) to 21 (black on white). */
+export function contrast(a: string, b: string): number {
+  const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+  return (hi + 0.05) / (lo + 0.05);
 }
 
-/** One step up in text size; the largest stays. */
-export function largerSize(size: number): number {
-  return TEXT_SIZES.find((s) => s > size) ?? TEXT_SIZES[TEXT_SIZES.length - 1];
+/** Below this contrast the settings warn that text and background are hard to tell apart. */
+export const LOW_CONTRAST = 3;
+
+/** A background dark enough for light controls, a light status bar and the night accent. */
+export function isDark(background: string): boolean {
+  return luminance(background) < 0.18;
 }
+
+export type Colours = { background: string; text: string; dark: boolean; night: boolean };
+
+/** Night now: by the system's dark mode when following it, else by the night switch. */
+export function nightNow(settings: Pick<ReaderSettings, "night" | "followSystem">, systemDark: boolean): boolean {
+  return settings.followSystem ? systemDark : settings.night;
+}
+
+/**
+ * The page's colours. By day, the chosen theme (or the user's own colours). At night, the
+ * chosen theme if it is dark already (dark, black, a dark custom background), else "dark".
+ */
+export function coloursOf(
+  settings: Pick<ReaderSettings, "theme" | "customText" | "customBackground" | "night" | "followSystem">,
+  systemDark: boolean,
+): Colours {
+  const night = nightNow(settings, systemDark);
+  const chosen =
+    settings.theme === "custom"
+      ? { background: settings.customBackground, text: settings.customText }
+      : READER_THEMES[settings.theme];
+  const dark = isDark(chosen.background);
+  const { background, text } = night && !dark ? READER_THEMES.dark : chosen;
+  return { background, text, dark: night || dark, night };
+}
+
+// --- on the page ---------------------------------------------------------------------------
+
+/** The time shown under the page: "21:05", or "9:05" on a phone set to a 12-hour clock. */
+export function clockText(hours: number, minutes: number, uses24hour: boolean): string {
+  const h = uses24hour ? String(hours).padStart(2, "0") : String(hours % 12 === 0 ? 12 : hours % 12);
+  return `${h}:${String(minutes).padStart(2, "0")}`;
+}
+
+/** How long the screen stays on after a touch: 0 as the system decides, Infinity always. */
+export function awakeMs(awake: Awake): number {
+  return awake === "system" ? 0 : awake === "always" ? Infinity : awake * 60_000;
+}
+
+/**
+ * Whether auto page turn runs now: switched on, and the reader is just being read: the
+ * player is not playing this book, no menu or sheet is up, the app is in front and the page
+ * is laid out.
+ */
+export function autoTurning(s: {
+  autoTurn: boolean;
+  playing: boolean;
+  menu: boolean;
+  sheet: boolean;
+  active: boolean;
+  ready: boolean;
+}): boolean {
+  return s.autoTurn && !s.playing && !s.menu && !s.sheet && s.active && s.ready;
+}
+
+/**
+ * How long auto page turn keeps the screen on after a page change, whatever the screen
+ * setting: the system's timeout counts only touches, so a page turned by itself would not
+ * hold it off. A little longer than the wait for the next turn, so the screen stays on
+ * from turn to turn; once the turns stop (the end of the book) it lets go.
+ */
+export function autoAwakeMs(autoSeconds: number): number {
+  return autoSeconds * 1000 + 10_000;
+}
+
+/**
+ * Whether the volume keys turn pages now: the setting is on, the reader is in front, nothing
+ * plays (the keys then set the volume of the voice), and no menu or sheet is up (a long
+ * press's menu and the listen panel included). Otherwise the keys set the volume. Not while
+ * the text is being laid out, though: that happens at every turn into another part, and a
+ * press then must not set the volume; it does nothing instead.
+ */
+export function volumeKeysTurn(s: {
+  volumeKeys: boolean;
+  playing: boolean;
+  open: boolean; // the menu, a sheet, a long press's menu or the listen panel
+  active: boolean;
+}): boolean {
+  return s.volumeKeys && !s.playing && !s.open && s.active;
+}
+
+/**
+ * Whether the reader still waits for its font and the Traditional characters, showing a
+ * blank page of its colour: only before the book is first shown, and only until the wait
+ * has lasted too long. A font or the converter chosen once the book is shown is waited for
+ * by the text on screen, laid out again when it is ready with the line at the top staying
+ * there; the reader is never taken down for it (its place, sheet and menu would be lost).
+ */
+export function waitsForFace(s: { shown: boolean; preparing: boolean; gaveUp: boolean }): boolean {
+  return !s.shown && s.preparing && !s.gaveUp;
+}
+
+/** A volume key as a page turn: down is the next page, up the previous one. */
+export function volumeStep(key: string): 1 | -1 | null {
+  return key === "down" ? 1 : key === "up" ? -1 : null;
+}
+
+/** The battery level under the page, "85%"; "" when the level is not known (-1, or not a number). */
+export function batteryText(level: number): string {
+  if (typeof level !== "number" || !Number.isFinite(level) || level < 0) return "";
+  return `${Math.round(Math.min(1, level) * 100)}%`;
+}
+
+/** Where a brightness sits on its slider, 0 to 1 (null, the system's: the slider's middle). */
+export function brightnessFraction(brightness: number | null): number {
+  if (brightness === null || !Number.isFinite(brightness)) return 0.5;
+  return Math.min(1, Math.max(0, (brightness - BRIGHTNESS_MIN) / (1 - BRIGHTNESS_MIN)));
+}
+
+/** The brightness at a place on its slider, in range, in steps of 0.01. */
+export function brightnessAt(fraction: number): number {
+  const f = Number.isFinite(fraction) ? Math.min(1, Math.max(0, fraction)) : 0;
+  return Math.round((BRIGHTNESS_MIN + f * (1 - BRIGHTNESS_MIN)) * 100) / 100;
+}
+
+/**
+ * Whether a new size of the page box is the keyboard of a field in a sheet (search, a typed
+ * colour), to be ignored: the window is only shorter for a while, and laying the text out
+ * for it would move the place read. Only while a sheet is up, the width the same, and
+ * nothing around the page changed (`frame`: title, page row, status bar), since those
+ * change the box for good.
+ */
+export function keyboardShrink(
+  box: { width: number; height: number; frame: string } | null,
+  next: { width: number; height: number; frame: string },
+  sheetUp: boolean,
+): boolean {
+  return (
+    box !== null && sheetUp && next.width === box.width && next.height < box.height && next.frame === box.frame
+  );
+}
+
+/**
+ * The colour to take from the hex field when it goes away with its typing not ended (the
+ * sheet closed, another tab): what was typed, if it is a colour and not the one set already.
+ */
+export function colourLeft(typed: string, current: string): string | null {
+  const hex = hexColour(typed);
+  return hex && hex !== current ? hex : null;
+}
+
 
 /**
  * The line height for a text size: the spacing's multiple of it, as a whole number of
@@ -249,48 +597,29 @@ export const SCROLL_REST_MS = 400;
 export const SYNC_DELAY_MS = 2000;
 
 /**
- * Whether a place the user moved to becomes the book's position. Ask only after a move
- * by the user (a page turn, a scroll come to rest, a jump), never after laying out the
- * text, opening the reader, a settings change or a resize.
- * A position set by listening holds the second the audio was at. It is kept while the
- * reader stays in its paragraph, so that going back to the player resumes right there.
- * `playing`: the player is playing this book now; then the position is the player's.
+ * Whether a place the user moved to becomes the book's reading place. Ask only after a
+ * move by the user (a page turn, a scroll come to rest, a jump), never after laying out
+ * the text, opening the reader, a settings change or a resize.
+ * A place stored while the reader followed the voice holds the second the audio was at;
+ * it stays while the reader stays in its paragraph.
+ * `following`: the reader follows the voice now; the player stores the place then (both
+ * places, see player.ts).
  */
 export function shouldStore(
   stored: Pick<Position, "chapter" | "paragraph" | "offset" | "seconds"> | null | undefined,
   place: ReaderPlace,
-  playing: boolean,
+  following: boolean,
 ): boolean {
-  if (playing) return false;
+  if (following) return false;
   if (!stored) return true;
   if (stored.chapter !== place.chapter || stored.paragraph !== place.paragraph) return true;
   return stored.seconds === null && stored.offset !== place.offset;
 }
 
-/**
- * "Listen from here": whether the place on screen has to be stored before the player
- * opens its chapter. The player starts at the book's position; that stands only while
- * its paragraph is on screen (it holds the second the audio was at) and the user's last
- * move was stored. Otherwise (a move made while the player played this book, which is
- * not stored; the audio played on while the reader was open; another chapter) the place
- * on screen goes first. `view`: the paragraphs on screen, null before the text is laid
- * out (then only the place's own paragraph counts).
- */
-export function storeBeforeListening(
-  stored: Pick<Position, "chapter" | "paragraph"> | null | undefined,
-  place: ReaderPlace,
-  view: ParagraphRange | null | undefined,
-  unstored = false,
-): boolean {
-  if (!stored || unstored) return true;
-  if (!view) return stored.chapter !== place.chapter || stored.paragraph !== place.paragraph;
-  return stored.chapter !== view.chapter || stored.paragraph < view.first || stored.paragraph > view.last;
-}
-
 type Held = Pick<Position, "chapter" | "paragraph" | "offset"> | null | undefined;
 
 /**
- * Whether the book's position is at another place than when the reader opened with it.
+ * Whether the book's reading place is at another place than when the reader opened with it.
  * Asked once the laptop has answered after opening: it had a newer one (another device,
  * the web UI), and the reader goes there if the user has not moved yet.
  */
@@ -301,16 +630,14 @@ export function movedElsewhere(opened: Held, latest: Held): boolean {
 }
 
 /**
- * Whether "Listen from here" is offered for a chapter: it has audio that can be played
- * now. `offline`: the laptop cannot be reached; `have`: the chapters downloaded.
+ * Whether a move the user made before the laptop answered on opening is stored. It was made
+ * from the place this phone had (`opened`); `newer`: the laptop had another, newer place.
+ * Stored with a fresh time, a small move (a scroll, a page turn still in the paragraph the
+ * reader opened at) would go over that newer place: it is dropped, and the reader goes
+ * there. A move out of that paragraph is the user's own and stands.
  */
-export function canListen(
-  chapter: Pick<Chapter, "index" | "audio_seconds"> | null | undefined,
-  offline: boolean,
-  have: ReadonlySet<number>,
-): boolean {
-  if (!chapter) return false;
-  return offline ? have.has(chapter.index) : (chapter.audio_seconds ?? 0) > 0;
+export function earlyMoveStands(opened: ReaderPlace, early: ReaderPlace, newer: boolean): boolean {
+  return !newer || early.chapter !== opened.chapter || early.paragraph !== opened.paragraph;
 }
 
 // --- progress through the book -----------------------------------------------------------------
@@ -922,8 +1249,13 @@ export function paragraphsInView(layout: Layout, top: number, viewHeight: number
 
 // --- turning pages -------------------------------------------------------------------------------
 
-/** What a tap does in pages mode: the left third goes back, the right third forward, the middle is the menu. */
-export function tapZone(x: number, width: number): "back" | "menu" | "forward" {
+/**
+ * What a tap does in pages mode. "thirds": the left third goes back, the right third
+ * forward, the middle is the menu. "anywhere": every tap goes forward (going back is a
+ * swipe; the menu has its own handle under the page).
+ */
+export function tapZone(x: number, width: number, mode: TapMode = "thirds"): "back" | "menu" | "forward" {
+  if (mode === "anywhere") return "forward";
   if (!(width > 0)) return "menu";
   return x < width / 3 ? "back" : x >= (width * 2) / 3 ? "forward" : "menu";
 }

@@ -180,9 +180,16 @@ def test_api_render_approve_and_flag(tmp_path):
         c.cookies.set(COOKIE_NAME, TOKEN)
         book_id = upload(c)
         base = f"/api/books/{book_id}"
+
+        def listed():
+            return next(b for b in c.get("/api/books").json()["books"] if b["id"] == book_id)["production"]
+        assert listed() == {"analysed": 0, "audio": 0, "audio_updated": None, "attribution": "none",
+                            "render": {"state": "none", "error": None}, "approved": False}
         assert c.post(base + "/render", json={"action": "start"}, headers=CLIENT).status_code == 409
         c.post(base + "/attribution", json={"action": "start"}, headers=CLIENT)
         wait_for(c, book_id, {"done"})
+        summary = listed()
+        assert (summary["analysed"], summary["attribution"], summary["audio"]) == (2, "done", 0)
         assert c.post(base + "/render", json={"action": "approve"}, headers=CLIENT).status_code == 409
         assert c.post(base + "/render", json={"action": "start"}).status_code == 403
         r = c.post(base + "/render", json={"action": "start"}, headers=CLIENT).json()
@@ -198,6 +205,10 @@ def test_api_render_approve_and_flag(tmp_path):
             raise AssertionError(book["render"])
         book = settle()
         assert book["chapters"][0]["audio_seconds"] > 0 and book["chapters"][1]["audio_seconds"] is None
+        # The list says the trial chapter is there and waits for approval.
+        summary = listed()
+        assert (summary["audio"], summary["approved"], summary["render"]["state"]) == (1, False, "done")
+        assert summary["audio_updated"].endswith("+00:00")
         assert c.get(base + "/chapters/0/audio").content.startswith(b"RIFF")
         assert c.get(base + "/chapters/1/audio").status_code == 404
         assert c.get(base + "/chapters/9/audio").status_code == 404
@@ -224,6 +235,8 @@ def test_api_render_approve_and_flag(tmp_path):
         assert r["approved"] is True
         book = settle()
         assert all(ch["audio_seconds"] for ch in book["chapters"])
+        summary = listed()
+        assert (summary["audio"], summary["approved"]) == (2, True)
 
 
 def test_chapter_text_spans_skip_paragraphs_that_changed(book):
@@ -345,3 +358,36 @@ def test_the_trial_chapter_is_the_first_analysed_one():
     assert render.first_chapter(chapters, set()) == 1
     assert render.first_chapter(chapters, {3, 2}) == 2  # analysed from chapter 2 on
     assert render.first_chapter(chapters, {0}) == 0  # only the front matter
+
+
+def test_audio_overview_counts_indexes_without_reading_them(tmp_path):
+    book = tmp_path / "b"
+    assert render.audio_overview(book) == {"chapters": 0, "updated": None}
+    folder = render.audio_dir(book)
+    folder.mkdir(parents=True)
+    for name in ("ch-00000.json", "ch-00003.json", "ch-1.json", "state.json", "ch-00000-0123456789abcdef.mp3"):
+        (folder / name).write_text("not parsed", encoding="utf-8")
+    import os
+    os.utime(folder / "ch-00000.json", (1_700_000_000, 1_700_000_000))
+    os.utime(folder / "ch-00003.json", (1_800_000_000, 1_800_000_000))
+    assert render.audio_overview(book) == {"chapters": 2, "updated": "2027-01-15T08:00:00+00:00"}
+
+
+def test_queue_lookups_for_every_book_at_once(tmp_path):
+    q = JobQueue(tmp_path / "q.sqlite3")
+    assert q.latest_by_book(RENDER) == {} and q.active_by_book(RENDER) == {}
+    a1 = q.add(RENDER, "a", {})
+    a2 = q.add(RENDER, "a", {})
+    b1 = q.add(RENDER, "b", {})
+    q.add("attribute", "c", {})
+    claimed = q.claim(RENDER)
+    assert claimed == (a1, "a")
+    q.finish(a1, "failed", "tts_error")
+    assert q.latest_by_book(RENDER) == {"a": {"id": a2, "state": "queued", "error": None},
+                                        "b": {"id": b1, "state": "queued", "error": None}}
+    assert q.active_by_book(RENDER) == {"a": [{"id": a2, "state": "queued"}], "b": [{"id": b1, "state": "queued"}]}
+    assert set(q.latest_by_book("attribute")) == {"c"}
+    # The same as the one-book lookups the book page uses.
+    for book in ("a", "b"):
+        assert q.latest(RENDER, book) == q.latest_by_book(RENDER)[book]
+        assert [{k: j[k] for k in ("id", "state")} for j in q.active(RENDER, book)] == q.active_by_book(RENDER)[book]

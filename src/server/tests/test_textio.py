@@ -215,7 +215,7 @@ def test_rejected(data, code):
 
 def test_clean_title():
     assert clean_title(None) == ""
-    assert clean_title("  我的‮书\n名\x00 ") == "我的 书 名"
+    assert clean_title("  我的\u202e书\n名\x00 ") == "我的 书 名"
     assert len(clean_title("长" * 500)) == 120
 
 

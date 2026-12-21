@@ -1,17 +1,21 @@
 // The one chapter player, shared by every screen. Plays in the background with
-// lock-screen controls, keeps the book's position (on the phone, and on the laptop when
-// it can be reached), moves on to the next chapter at the end (asking the laptop first
-// whether one skipped for having no audio has been rendered since), plays the downloaded
-// copy when it is current (or when the laptop cannot be reached), fetches the next
-// chapters ahead, swaps in new audio after a flagged line is re-recorded, keeping the
-// place, and stops by itself when a sleep timer says so.
+// lock-screen controls, keeps the book's listening place (on the phone, and on the laptop
+// when it can be reached; both places while the reader follows the voice), moves on to
+// the next chapter at the end, or stops at a chapter without audio and says why (waiting
+// there, and going on by itself, while that chapter is being rendered), plays the
+// downloaded copy when it is current (or when the laptop cannot be reached), fetches the
+// next chapters ahead, swaps in new audio after a flagged line is re-recorded, keeping
+// the place, and stops by itself when a sleep timer says so.
+// It also holds whether the reader follows the voice (listen.ts), since that decides
+// which places it stores.
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { createAudioPlayer, setAudioModeAsync, type AudioPlayer, type AudioStatus } from "expo-audio";
 import { AppState } from "react-native";
-import { useSyncExternalStore } from "react";
+import { useRef, useSyncExternalStore } from "react";
 
 import { api, authHeaders, HttpError, url } from "./api";
-import { autoDownload, localChapter, localIndexes } from "./downloads";
+import { autoDownload, localChapter, playableIndexes } from "./downloads";
+import { fetchAheadFromDrive, fetchFromDrive, onDrive, setPlayingHere } from "./drive";
 import {
   lasting,
   lineAfter,
@@ -24,12 +28,36 @@ import {
   type Sleep,
   type SleepChoice,
 } from "./follow";
-import { beside, BOOK_ID_RE, neighbours, playable, runAt, SIGNATURE_RE } from "./format";
-import { paragraphOf, paragraphStart } from "./offline";
-import { getPosition, heldPosition, setPosition, syncPosition } from "./positions";
+import { BOOK_ID_RE, runAt, SIGNATURE_RE } from "./format";
+import {
+  audioState,
+  chapterBeside,
+  followAfter,
+  LINE_NUDGE,
+  openFailure,
+  runSpot,
+  validRate,
+  waitsByItself,
+  type AudioState,
+  type Follow,
+  type FollowEvent,
+} from "./listen";
+import { paragraphStart } from "./offline";
+import { getPosition, heldPosition, setPosition, syncPosition, type Which } from "./positions";
+import { markOpened } from "./shelfStore";
 import type { Book, Chapter, Lines } from "./types";
 
-export type BookRef = { id: string; title: string; chapters: Chapter[] };
+/** A book as the player needs it; the full details (render, analysis) when the laptop sent them. */
+export type BookRef = {
+  id: string;
+  title: string;
+  chapters: Chapter[];
+  render?: Book["render"];
+  attribution?: Book["attribution"];
+};
+
+/** Playing stopped before a chapter without audio: which, and why (see audioState). */
+export type Held = { book: BookRef; index: number; state: AudioState; resume: boolean };
 
 export type Now = {
   book: BookRef;
@@ -48,20 +76,18 @@ export type PlayerState = {
   loading: boolean;
   rate: number;
   sleep: Sleep; // not kept across restarts of the app
+  follow: { book: string; state: Follow } | null; // the reader and the voice (listen.ts)
+  held: Held | null;
 };
 
 const SAVE_EVERY_MS = 3000;
 const PUSH_EVERY_MS = 30_000; // the laptop hears of the position this often while playing
 const POLL_MS = 5000;
+const WAIT_MS = 15_000; // how often a chapter being rendered is asked after, to go on to it
 const BOOK_TIMEOUT_MS = 8000; // the next chapter waits for the chapter list no longer than this
-// A seek lands up to a millisecond early (the player counts whole milliseconds), which
-// would still be the line before: go this far into the line instead.
-const LINE_NUDGE = 0.01;
 const JUMP_HOLD_MS = 400;
 const SAME_SPOT_S = 0.5; // a silent player this close to the time it stored has not moved
 const RATE_KEY = "rate";
-const LAST_KEY = "last";
-export const RATES = [0.8, 1, 1.15, 1.3, 1.5];
 
 let player: AudioPlayer | null = null;
 let state: PlayerState = {
@@ -72,6 +98,8 @@ let state: PlayerState = {
   loading: false,
   rate: 1,
   sleep: SLEEP_OFF,
+  follow: null,
+  held: null,
 };
 const listeners = new Set<() => void>();
 let seq = 0; // each open/swap gets a number; work for an older one is dropped
@@ -88,7 +116,19 @@ let jumpHeldUntil = 0; // a report made just before a jump still carries the old
 let jumps = 0; // counts them: only the latest one ends the hold
 let acts = 0; // counts what the listener did to the playing (played, moved): see finished()
 let pollTimer: ReturnType<typeof setTimeout> | null = null;
+let waitTimer: ReturnType<typeof setTimeout> | null = null;
 let chapterTitle: (c: Chapter) => string = (c) => c.title;
+// The chapter openChapter() is opening (its MP3 may be about to go to the player).
+// `done`: settles when that open has, opened or not.
+let opening: { seq: number; id: string; index: number; done: Promise<void> } | null = null;
+
+// Freeing space on Drive's behalf leaves alone the MP3 the player has open, or is opening:
+// the player reopens a file by its path on a seek.
+setPlayingHere((id, index) => {
+  const now = state.now;
+  if (now && now.source === "local" && now.book.id === id && now.index === index) return true;
+  return Boolean(opening && opening.seq === seq && opening.id === id && opening.index === index);
+});
 
 function set(patch: Partial<PlayerState>) {
   state = { ...state, ...patch };
@@ -109,12 +149,88 @@ export function getPlayerState(): PlayerState {
   return state;
 }
 
+function same(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  const ka = Object.keys(a);
+  return ka.length === Object.keys(b).length && ka.every((k) => Object.is((a as any)[k], (b as any)[k]));
+}
+
+/**
+ * A part of the player's state, redrawing only when that part changes (compared field
+ * by field): the reader takes what changes rarely, not the time reported twice a second.
+ */
+export function usePlayerWith<T>(pick: (s: PlayerState) => T): T {
+  const kept = useRef<{ s: PlayerState; pick: (s: PlayerState) => T; v: T } | null>(null);
+  return useSyncExternalStore(
+    (l) => {
+      listeners.add(l);
+      return () => listeners.delete(l);
+    },
+    () => {
+      const k = kept.current;
+      if (k && k.s === state && k.pick === pick) return k.v;
+      const v = pick(state);
+      const out = k && same(k.v, v) ? k.v : v;
+      kept.current = { s: state, pick, v: out };
+      return out;
+    },
+  );
+}
+
+// --- the reader and the voice -----------------------------------------------------------------
+
+/** Whether the reader of `book` follows the voice now. */
+export function following(book: string): boolean {
+  return state.follow?.book === book && state.follow.state.mode === "following";
+}
+
+/**
+ * Something happened to the following of `book`'s reader (see followAfter in listen.ts):
+ * the voice was started or gone back to, a reading move, the floating window's timer, a
+ * tap on its bubble. Only one book is followed: the one loaded.
+ */
+export function followEvent(book: string, event: FollowEvent) {
+  const current = state.follow?.book === book ? state.follow.state : null;
+  if (!current && event !== "listen") return; // a reader that never followed has nothing to leave
+  const next = followAfter(current, event, Date.now());
+  if (next === current) return;
+  set({ follow: next ? { book, state: next } : null });
+}
+
+/** Where in the chapter's text the line at `seconds` starts. */
+function spotAt(now: Now, seconds: number): { paragraph: number; offset: number } {
+  const run = runAt(now.lines, seconds) ?? now.lines.runs[0];
+  return run ? runSpot(run, now.lines.paragraphs) : { paragraph: 0, offset: 0 };
+}
+
+/**
+ * The reader goes back to the voice (the floating window, the mini bar, another book's
+ * listen bar): it follows it, and the reading place is where the voice is, since the two
+ * are the same while following. A playing voice stores both with its next save; a silent
+ * one stores nothing by itself (its own place has not moved), so the reading place is
+ * set here, or it would stay on the page left (and the laptop render ahead from there).
+ * Only the reading place: the listening place stamped anew could go over a newer one from
+ * another device that this phone has not heard of yet.
+ */
+export async function followVoice(book: string): Promise<void> {
+  followEvent(book, "listen");
+  const now = state.now;
+  if (!now || now.book.id !== book || !player) return;
+  const seconds = shownTime();
+  const where = { chapter: now.index, ...spotAt(now, seconds), seconds };
+  // Not if the user has read away again meanwhile.
+  const kept = await setPosition(book, "reading", where, Date.now(), () => following(book));
+  if (kept && !now.offline) syncPosition(book).catch(() => {}); // unreachable: it goes later
+}
+
 // The position this player stored last, by its time. While the book's position is still
 // that one, nobody else has moved in the book: not the reader, not another device.
 let ownPosition: { id: string; updated: number } | null = null;
 
 /**
- * Records the place in the book; `force` also tells the laptop now (pause, app hidden).
+ * Records the listening place in the book (both places while the reader follows the
+ * voice); `force` also tells the laptop now (pause, app hidden).
  * `movedAt`: when the listener made the move being stored, if that was a while ago.
  * `standing`: the player is silent, being left or hidden. Pausing and seeking have stored
  * its place already, so it stores only over its own position, and only if it has moved
@@ -124,10 +240,14 @@ let ownPosition: { id: string; updated: number } | null = null;
  */
 async function place(now: Now, seconds: number, force: boolean, standing = false, movedAt?: number) {
   const id = now.book.id;
-  const paragraph = paragraphOf(runAt(now.lines, seconds)?.key ?? now.lines.runs[0]?.key);
-  const kept = await setPosition(id, { chapter: now.index, paragraph, seconds }, Date.now(), (current, next) => {
+  const spot = spotAt(now, seconds);
+  // Judged when the write happens: a reading move just made has stopped the following,
+  // and the reading place it stored is not written over.
+  const which = (): Which => (following(id) ? "both" : "listening");
+  const where = { chapter: now.index, paragraph: spot.paragraph, offset: spot.offset, seconds };
+  const kept = await setPosition(id, which, where, Date.now(), (current, next) => {
     const ours = current !== null && ownPosition?.id === id && ownPosition.updated === current.updated;
-    // `movedAt`: the move was made then; a position stored since by someone else is newer.
+    // `movedAt`: the move was made then; a place stored since by someone else is newer.
     if (movedAt !== undefined && current && !ours && current.updated > movedAt) return false;
     if (standing && current) {
       const same =
@@ -152,8 +272,10 @@ async function place(now: Now, seconds: number, force: boolean, standing = false
 /**
  * `standing`: the player is being left for another chapter, or the app is hidden. If it
  * is silent then, it stores only over its own last position (see place).
+ * `to`: the time just moved to (a seek), stored as it is: the player may still report the
+ * time it left for a moment after the seek.
  */
-async function savePosition(force = false, standing = false) {
+async function savePosition(force = false, standing = false, to?: number) {
   const now = state.now;
   if (!now || !player) return;
   if (restore) {
@@ -168,7 +290,7 @@ async function savePosition(force = false, standing = false) {
   if (!player.isLoaded) return;
   if (!force && Date.now() - lastSave < SAVE_EVERY_MS) return;
   lastSave = Date.now();
-  const t = shownTime(); // a jump under way: where it goes, not the time it left
+  const t = to ?? shownTime(); // a jump under way: where it goes, not the time it left
   if (player.duration > 0 && t >= player.duration - 0.5) return; // finished: see finished()
   await place(now, t, force, standing && !player.playing);
 }
@@ -222,16 +344,36 @@ async function finished() {
   advancing = !rest;
   const mine = acts;
   try {
-    const next = await neighbour(ended, "next"); // may ask the laptop, for some seconds
+    // A chapter without audio when the book was read may have been rendered since.
+    await refreshBook().catch(() => {}); // the laptop cannot be reached: by the list held
+    // Another chapter is being opened (its lines still on the way): if it opens, that one
+    // plays, not the one after the chapter that ended (checked below); if it cannot, this
+    // one goes on after all.
+    while (opening && opening.seq === seq) await opening.done;
     const now = state.now;
     if (!now || now.book.id !== ended.book.id || now.index !== ended.index) return; // another was opened meanwhile
     if (acts !== mine) return; // the listener went back into this chapter meanwhile
-    if (next) await openChapter(now.book, next.index, { autoplay: !rest });
-    // The book's last chapter: next time it starts from its beginning. Short of that
-    // (the next one is not rendered yet, or not on the phone) the place is this
-    // chapter's last second, to go on from once the next one is there.
-    else if (!beside(now.book.chapters, now.index, 1)) await place(now, 0, true);
-    else await place(now, Math.max(0, (state.duration || now.lines.seconds || 1) - 1), true);
+    const next = chapterBeside(now.book.chapters, now.index, 1);
+    // The book's last chapter: next time it starts from its beginning.
+    if (!next) return void (await place(now, 0, true));
+    let st = audioState(now.book, next, now.offline, playableIndexes(now.book.id));
+    if (st.kind === "play") {
+      try {
+        return void (await openChapter(now.book, next.index, { autoplay: !rest }));
+      } catch (err) {
+        // It could not be opened after all (a chapter freed to Google Drive that could not
+        // be fetched back, the laptop gone meanwhile): held below, saying why.
+        const why = err instanceof HttpError ? openFailure(err.code) : null;
+        if (!why) throw err;
+        const still = state.now;
+        if (!still || still.book.id !== ended.book.id || still.index !== ended.index || acts !== mine) return;
+        st = why;
+      }
+    }
+    // A chapter without audio: playing stops here (it no longer skips ahead) and says
+    // why. The place is this chapter's last second, to go on from.
+    await place(now, Math.max(0, (state.duration || now.lines.seconds || 1) - 1), true);
+    hold(now.book, next.index, st, !rest);
   } catch {
     // The next chapter cannot be opened: the book stops here.
   } finally {
@@ -245,11 +387,59 @@ function continuing(): boolean {
   return advancing || Boolean(restore?.play);
 }
 
-/** The chapters that can be played: with audio on the laptop, or offline those on the phone. */
-function usableFrom(now: Now): (c: Chapter) => boolean {
-  if (!now.offline) return playable;
-  const have = localIndexes(now.book.id);
-  return (c) => have.has(c.index);
+/**
+ * Playing stops before a chapter without audio and says why. While that chapter is
+ * being rendered the laptop is asked every few seconds, and once it is there it plays
+ * (`resume`: it was going on by itself).
+ */
+function hold(book: BookRef, index: number, st: AudioState, resume: boolean) {
+  set({ held: { book, index, state: st, resume } });
+  scheduleWait();
+}
+
+function scheduleWait() {
+  if (waitTimer) clearTimeout(waitTimer);
+  waitTimer = null;
+  const held = state.held;
+  if (!held || !waitsByItself(held.state)) return;
+  // Also with the screen off: that is how listening goes on by itself.
+  waitTimer = setTimeout(() => {
+    waitTimer = null;
+    checkHeld().finally(scheduleWait);
+  }, WAIT_MS);
+}
+
+/** Asks the laptop about the chapter playing waits for; plays it once it has audio. */
+export async function checkHeld(): Promise<void> {
+  const held = state.held;
+  if (!held) return;
+  let book: Book;
+  try {
+    book = await api<Book>(`/api/books/${held.book.id}`, { timeoutMs: BOOK_TIMEOUT_MS });
+  } catch {
+    return; // the laptop cannot be reached: asked again later
+  }
+  if (state.held !== held) return; // something else was chosen meanwhile
+  const c = book.chapters.find((x) => x.index === held.index);
+  if (!c) return dropHeld();
+  const st = audioState(book, c, false, playableIndexes(book.id));
+  if (st.kind === "play") {
+    set({ held: null });
+    if (held.resume) await openChapter(book, held.index, { autoplay: true });
+    else if (state.now?.book.id === book.id) set({ now: { ...state.now, book } });
+    return;
+  }
+  set({ held: { ...held, book, state: st } });
+  // Asked after "Render this next" or an analysis too, not only by the wait's own timer:
+  // a chapter that waits by itself now (queued) is asked after from here on.
+  scheduleWait();
+}
+
+/** Lets go of a chapter playing waited for (another one was chosen, or the user closed it). */
+export function dropHeld() {
+  if (!state.held) return;
+  set({ held: null });
+  scheduleWait();
 }
 
 /**
@@ -265,28 +455,30 @@ export async function refreshBook(): Promise<void> {
 }
 
 /**
- * The nearest chapter that can be played before or after `from`. When the chapter right
- * beside it has no audio in the list held, the laptop is asked for the list again first,
- * so that a chapter rendered meanwhile is not passed over.
+ * Opens the chapter before or after the one open (passing over those rendered with
+ * nothing to read). One without audio is not skipped: playing stops there and says why.
  */
-async function neighbour(from: Now, side: "prev" | "next"): Promise<Chapter | null> {
-  const usable = usableFrom(from);
-  const find = (book: BookRef) => neighbours(book.chapters, from.index, usable)[side];
-  const near = beside(from.book.chapters, from.index, side === "next" ? 1 : -1);
-  if (from.offline || !near || usable(near)) return find(from.book);
-  await refreshBook().catch(() => {}); // the laptop cannot be reached: by the list held
-  const now = state.now;
-  return find(now && now.book.id === from.book.id ? now.book : from.book);
-}
-
-/** Opens the nearest chapter with audio before or after the one open, if there is one. */
-export async function openNeighbour(side: "prev" | "next", opts: { autoplay?: boolean } = {}): Promise<void> {
+export async function openNeighbour(side: "prev" | "next", opts: { autoplay?: boolean; follow?: boolean } = {}): Promise<void> {
   const from = state.now;
   if (!from) return;
-  const to = await neighbour(from, side);
+  await refreshBook().catch(() => {}); // one without audio may have been rendered since
   const now = state.now;
-  if (!to || !now || now.book.id !== from.book.id || now.index !== from.index) return;
-  await openChapter(now.book, to.index, opts);
+  if (!now || now.book.id !== from.book.id || now.index !== from.index) return;
+  const to = chapterBeside(now.book.chapters, now.index, side === "next" ? 1 : -1);
+  if (!to) return;
+  const st = audioState(now.book, to, now.offline, playableIndexes(now.book.id));
+  if (st.kind === "play") return openChapter(now.book, to.index, opts);
+  if (opts.follow) return holdAt(now.book, to.index, st);
+  // Playing stops here: the chapter open does not play on under the card (nor get cut
+  // off by the held one once that is rendered).
+  silence();
+  hold(now.book, to.index, st, Boolean(opts.autoplay));
+}
+
+/** Playing stops (before a chapter without audio): one still loading does not start either. */
+function silence() {
+  if (restore) restore = { ...restore, play: false };
+  pause();
 }
 
 async function ensurePlayer(): Promise<AudioPlayer> {
@@ -298,10 +490,11 @@ async function ensurePlayer(): Promise<AudioPlayer> {
   });
   player = createAudioPlayer(null, { updateInterval: 500, keepAudioSessionActive: true });
   player.addListener("playbackStatusUpdate", onStatus);
-  const saved = Number(await AsyncStorage.getItem(RATE_KEY));
-  if (RATES.includes(saved)) {
-    player.setPlaybackRate(saved);
-    set({ rate: saved });
+  const saved = await AsyncStorage.getItem(RATE_KEY);
+  if (saved !== null) {
+    const rate = validRate(Number(saved)); // a speed kept by an older version is on the slider too
+    player.setPlaybackRate(rate);
+    set({ rate });
   }
   return player;
 }
@@ -314,43 +507,88 @@ export function setChapterNamer(namer: (c: Chapter) => string) {
 /**
  * Opens a chapter. Online: the laptop's current lines, played from the phone when the
  * downloaded copy has the same signature, else streamed. Offline: the downloaded copy.
+ * It starts at `at` seconds when given, else at the listening place if that is in this
+ * chapter, else at its start. `at` can be worked out from the chapter's lines once they
+ * are read (where a page's first line starts); null from it: no line starts there, and
+ * the next chapter plays from its start.
+ * `follow`: the reader follows the voice from this chapter on (see listen).
  */
-export async function openChapter(book: BookRef, index: number, opts: { autoplay?: boolean } = {}): Promise<void> {
+export type StartAt = number | ((lines: Lines) => number | null);
+
+export async function openChapter(
+  book: BookRef,
+  index: number,
+  opts: { autoplay?: boolean; at?: StartAt; follow?: boolean } = {},
+): Promise<void> {
   const my = ++seq;
+  let settled = () => {};
+  opening = { seq: my, id: book.id, index, done: new Promise<void>((resolve) => (settled = resolve)) };
+  try {
+    await openIn(my, book, index, opts);
+  } finally {
+    // Also when it could not be opened: the chapter left plays on, and goes on by itself
+    // (a chapter that ended meanwhile waited for this, see finished).
+    if (opening?.seq === my) opening = null;
+    settled();
+  }
+}
+
+async function openIn(
+  my: number,
+  book: BookRef,
+  index: number,
+  opts: { autoplay?: boolean; at?: StartAt; follow?: boolean },
+): Promise<void> {
+  dropHeld();
+  if (BOOK_ID_RE.test(book.id)) markOpened(book.id).catch(() => {}); // the shelf's "last read"
   await savePosition(true, true);
   const p = await ensurePlayer();
-  const local = await localChapter(book.id, index);
+  let local = await localChapter(book.id, index);
   let lines: Lines;
   let offline = false;
   try {
     lines = await api<Lines>(`/api/books/${book.id}/chapters/${index}/lines`);
   } catch (err) {
-    if (!(err instanceof HttpError) || err.code !== "network" || !local) throw err;
+    if (!(err instanceof HttpError) || err.code !== "network") throw err;
+    // The laptop cannot be reached: the copy on the phone, else one freed to Google Drive
+    // (fetched back here; a failure says why, as HttpError(0, "drive_…")).
+    if (!local && onDrive(book.id, index)) local = await fetchFromDrive(book.id, index);
+    if (!local) throw err;
     lines = local.lines;
     offline = true;
   }
   if (my !== seq) return;
   const chapter = book.chapters.find((c) => c.index === index);
   const useLocal = Boolean(local && local.lines.signature === lines.signature);
-  // The book has one position: this chapter resumes there if that is where it is.
-  const pos = await getPosition(book.id);
-  const at = pos && pos.chapter === index ? (pos.seconds ?? paragraphStart(lines.runs, pos.paragraph)) : 0;
+  // This chapter resumes at the listening place if that is where it is.
+  const pos = await getPosition(book.id, "listening");
+  const resumed = pos && pos.chapter === index ? (pos.seconds ?? paragraphStart(lines.runs, pos.paragraph)) : 0;
+  const asked = typeof opts.at === "function" ? opts.at(lines) : opts.at;
+  const onward = asked === null; // nothing to play here: the next chapter
+  const at = typeof asked === "number" && Number.isFinite(asked) ? Math.max(0, asked) : resumed;
   if (my !== seq) return;
+  // Following starts here, after the chapter left has stored its place (as the listening
+  // place only: the reader is elsewhere) and once this one can open: else the reading
+  // place would be set to the voice left, and stay there if this chapter cannot open.
+  if (opts.follow) followEvent(book.id, "listen");
   const title = chapter ? chapterTitle(chapter) : String(index);
   const now: Now = { book, index, title, lines, source: useLocal ? "local" : "stream", offline };
   set({ now, currentTime: at, duration: lines.seconds || 0, loading: true });
-  // Opening a chapter moves the book's position to it, before any audio has played.
-  if (!pos || pos.chapter !== index) place(now, at, true).catch(() => {});
+  if (opening?.seq === my) opening = null; // from here, state.now says it
+  // Opening a chapter moves the listening place to it, before any audio has played
+  // (unless nothing plays here: the next chapter's opening, or the hold there, says where).
+  if (!onward && (opts.at !== undefined || !pos || pos.chapter !== index)) place(now, at, true).catch(() => {});
   if (!offline) autoDownload(book, index).catch(() => {});
-  restore = { seq: my, at, play: Boolean(opts.autoplay) };
+  else fetchAheadFromDrive(book, index).catch(() => {}); // chapters freed to Drive come back
+  restore = { seq: my, at, play: Boolean(opts.autoplay) && !onward };
   p.replace(useLocal ? { uri: local!.uri } : streamSource(book.id, index, lines.signature));
   p.setActiveForLockScreen(
     true,
     { title, artist: book.title },
     { showSeekBackward: true, showSeekForward: true, seekBackwardIntervalSeconds: 15, seekForwardIntervalSeconds: 15 },
   );
-  AsyncStorage.setItem(LAST_KEY, JSON.stringify({ id: book.id, index }));
   schedulePoll();
+  if (onward) await openNeighbour("next", { autoplay: opts.autoplay, follow: opts.follow });
 }
 
 function streamSource(id: string, index: number, signature: string) {
@@ -425,9 +663,8 @@ export function pause() {
 }
 
 /**
- * Stores where the audio is now, before the reader opens at the book's position: while
- * it plays, the last store can be a few seconds behind. Silent, it stores only over its
- * own position (see place).
+ * Stores where the audio is now: while it plays, the last store can be a few seconds
+ * behind. Silent, it stores only over its own position (see place).
  */
 export function savePlace(): Promise<void> {
   return savePosition(true, true);
@@ -460,21 +697,22 @@ async function moveTo(t: number, play: boolean) {
     // Stamped by the position it moves from, not by the clock alone: one from a device
     // whose clock runs ahead is not "newer". A move stored after this one is stamped
     // later than that position (positions.ts), so `place` lets it stand.
-    const from = heldPosition(state.now.book.id)?.updated ?? 0;
+    const from = heldPosition(state.now.book.id, "listening")?.updated ?? 0;
     restore = { ...restore, at, play: restore.play || play, movedAt: Math.max(Date.now(), from) };
     set({ currentTime: restore.at });
     return;
   }
   const my = seq;
   const end = player.duration > 0 ? player.duration - 0.1 : t;
-  await jump(Math.max(0, Math.min(t, end)));
+  const to = Math.max(0, Math.min(t, end));
+  await jump(to);
   if (my !== seq) return;
   if (play) {
     if (!player.playing) stretch = null; // whatever silenced it, this is the listener's own start
     pausing = false; // a pause the player had not reported yet is over too
     player.play();
   }
-  savePosition(true);
+  savePosition(true, false, to);
 }
 
 /** Seeks to `at`, which is shown at once: the player's reports confirm it when it is there. */
@@ -487,7 +725,84 @@ async function jump(at: number) {
   if (jumps === mine) jumpHeldUntil = 0;
 }
 
-/** Plays a line from its start (it was tapped in the text). */
+/**
+ * Listening from a place in a chapter (the reader: its headphone button, "listen from
+ * here", "listen from this page", the contents; a chapter tapped in a list): plays
+ * `book`'s chapter from `at` seconds, and the reader follows the voice. Without `at` it
+ * goes on at the listening place if that is in this chapter, else from its start. The
+ * chapter must have audio here (see audioState); one that is open already is only moved in.
+ */
+export async function listen(book: BookRef, index: number, at?: StartAt): Promise<void> {
+  await replaceOther(book.id);
+  const now = state.now;
+  if (now && player && now.book.id === book.id && now.index === index && !state.held) {
+    const asked = typeof at === "function" ? at(now.lines) : at;
+    if (asked === null) return openNeighbour("next", { autoplay: true, follow: true });
+    followEvent(book.id, "listen");
+    if (asked !== undefined) await moveTo(asked, true);
+    else if (!player.playing) toggle();
+    return;
+  }
+  await openChapter(book, index, { autoplay: true, at, follow: true });
+}
+
+/**
+ * Listening was asked for a chapter without audio (see audioState): playing stops there
+ * and says why, the reader following it; it goes on by itself once the chapter is
+ * rendered when that is under way.
+ */
+export async function holdAt(book: BookRef, index: number, st: AudioState): Promise<void> {
+  await replaceOther(book.id);
+  const now = state.now;
+  if (now && now.book.id === book.id && now.index !== index) {
+    // Another chapter of the book is loaded: its place is stored (before the reader
+    // follows: as the listening place only), and it is let go. Loaded, the reader would
+    // follow its voice instead of the chapter held, and its pause would be stored as the
+    // reading place too.
+    await savePlace().catch(() => {});
+    const still = state.now;
+    if (still && still.book.id === now.book.id && still.index === now.index) unload();
+  } else silence();
+  followEvent(book.id, "listen");
+  hold(book, index, st, true);
+}
+
+/** One player: another book loaded is stopped first, its listening place kept. */
+async function replaceOther(id: string) {
+  const other = state.now ?? state.held;
+  if (!other || other.book.id === id) return;
+  await savePlace().catch(() => {});
+  if ((state.now ?? state.held)?.book.id !== id) stop();
+}
+
+/**
+ * Listening where the book's voice was last (the continue card): its listening place,
+ * else its reading place. A chapter without audio there is held with its reason, for
+ * the reader to show. `offline`: the laptop cannot be reached.
+ */
+export async function resume(book: BookRef, offline: boolean): Promise<void> {
+  const pos = (await getPosition(book.id, "listening")) ?? (await getPosition(book.id, "reading"));
+  const c = book.chapters.find((x) => x.index === pos?.chapter) ?? book.chapters[0];
+  if (!c) return;
+  const st = audioState(book, c, offline, playableIndexes(book.id));
+  if (st.kind !== "play") return holdAt(book, c.index, st);
+  await replaceOther(book.id);
+  const now = state.now;
+  if (now && player && now.book.id === book.id && now.index === c.index && !state.held) {
+    followEvent(book.id, "listen");
+    if (!player.playing) toggle();
+    return;
+  }
+  // Its second; a place without one (the reading place, a book only read so far) starts
+  // at the first line of its paragraph, not at the chapter's start.
+  const at: StartAt | undefined =
+    pos && pos.chapter === c.index
+      ? (pos.seconds ?? ((lines: Lines) => paragraphStart(lines.runs, pos.paragraph)))
+      : undefined;
+  await openChapter(book, c.index, { autoplay: true, at, follow: true });
+}
+
+/** To the start of a line of the chapter open (the long-press menu's line, the panel). */
 export function playLine(index: number) {
   const run = state.now?.lines.runs[index];
   if (run) moveTo(run.start + LINE_NUDGE, true);
@@ -525,32 +840,49 @@ export function checkSleep() {
   player?.pause();
 }
 
-export function setRate(rate: number) {
-  if (!RATES.includes(rate)) return;
+/** Sets the speed (0.75x to 2x in 0.05x steps, decision 10). */
+export function setRate(value: number) {
+  const rate = validRate(value);
+  if (rate === state.rate) return;
   player?.setPlaybackRate(rate);
   set({ rate });
   AsyncStorage.setItem(RATE_KEY, String(rate));
 }
 
-/** The chapter played last (to offer it again after the app restarts). */
-export async function lastPlayed(): Promise<{ id: string; index: number } | null> {
-  try {
-    const v = JSON.parse((await AsyncStorage.getItem(LAST_KEY)) || "null");
-    return v && typeof v.id === "string" && Number.isInteger(v.index) ? v : null;
-  } catch {
-    return null;
-  }
+/**
+ * Stores where the audio is, then stops (the listen panel's Stop, the mini bar's close):
+ * stop() alone forgets the chapter at once, and the pause's report then stores nothing,
+ * so the place could be a few seconds behind. A chapter opened meanwhile is left playing.
+ */
+export async function stopHere(): Promise<void> {
+  const closing = state.now;
+  if (!closing) return stop(); // only a chapter waited for: nothing to store
+  await savePlace().catch(() => {});
+  // The same chapter, not the same object: lines refreshed meanwhile replace it.
+  const now = state.now;
+  if (now && now.book.id === closing.book.id && now.index === closing.index) stop();
 }
 
-/** Stops and forgets the chapter (on unpairing). */
+/** Stops and forgets the chapter (unpairing, a book deleted; see also stopHere). */
 export function stop() {
+  unload();
+  if (waitTimer) clearTimeout(waitTimer);
+  waitTimer = null;
+  set({ sleep: SLEEP_OFF, follow: null, held: null });
+}
+
+/** Lets go of the chapter loaded, keeping what playing waits for and the following. */
+function unload() {
   seq++;
   restore = null;
   if (player) {
     player.pause();
     player.clearLockScreenControls();
+    // Let go of the source too: a paused stream keeps its connection, and with it the
+    // chapter file open on the laptop, which then cannot move the book to its trash.
+    player.replace(null);
   }
-  set({ now: null, playing: false, currentTime: 0, duration: 0, sleep: SLEEP_OFF });
+  set({ now: null, playing: false, currentTime: 0, duration: 0 });
 }
 
 AppState.addEventListener("change", (s) => {

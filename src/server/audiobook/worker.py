@@ -20,7 +20,7 @@ from pathlib import Path
 
 from . import attribution
 from .jobqueue import JobQueue
-from .library import BookNotFound, Library
+from .library import BookDeleting, BookNotFound, Library
 
 log = logging.getLogger(__name__)
 KIND = "attribute"
@@ -137,6 +137,23 @@ class AttributionWorker:
                 time.sleep(1)
 
     def _run(self, job_id: int, book_id: str) -> None:
+        """Run a claimed job while holding its book (see Library.delete): a book being
+        deleted is not started, and a delete waits until the job has returned (after the
+        DeepSeek answer under way, since the request itself cannot be cut short)."""
+        try:
+            self.library.enter(book_id)
+        except BookNotFound:
+            self._finish(job_id, "failed", "no_book")
+            return
+        except BookDeleting:
+            self._finish(job_id, "cancelled")
+            return
+        try:
+            self._job(job_id, book_id)
+        finally:
+            self.library.leave(book_id)
+
+    def _job(self, job_id: int, book_id: str) -> None:
         def cancelled() -> bool:
             if self._stop.is_set():
                 return True

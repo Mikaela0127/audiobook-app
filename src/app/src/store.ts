@@ -5,11 +5,12 @@
 import { File } from "expo-file-system";
 
 import { api } from "./api";
-import { bookDir, readJson, root, saveBook, writeJson } from "./downloads";
+import { bookDir, keptBookDir, readJson, removalCount, root, saveBook, writeJson } from "./downloads";
 import { BOOK_ID_RE, SIGNATURE_RE } from "./format";
 import { validText } from "./offline";
-import { getPosition, syncPosition } from "./positions";
-import type { Book, BookSummary, BookText, Cast } from "./types";
+import { syncPosition, unsynced } from "./positions";
+import { validGroups } from "./shelfdata";
+import type { Book, BookSummary, BookText, Cast, ShelfGroup } from "./types";
 
 const TEXT_TIMEOUT_MS = 120_000; // a whole book: a few MB over the tailnet
 
@@ -24,10 +25,20 @@ export async function localLibrary(): Promise<BookSummary[] | null> {
     : null;
 }
 
-let libraryJson = "";
+/** The shelf's groups kept with the list (none before R1c). */
+export async function localGroups(): Promise<ShelfGroup[]> {
+  const data = await readJson<{ groups?: unknown }>(libraryFile());
+  return validGroups(data?.groups);
+}
 
-export async function saveLibrary(books: BookSummary[]): Promise<void> {
-  const json = JSON.stringify({ books });
+let libraryJson = "";
+let savedGroups: ShelfGroup[] | null = null;
+
+/** Keeps the list; without `groups` (Studio's list) the groups kept before stay. */
+export async function saveLibrary(books: BookSummary[], groups?: ShelfGroup[]): Promise<void> {
+  const kept = groups ?? savedGroups ?? (await localGroups());
+  savedGroups = kept;
+  const json = JSON.stringify({ books, groups: kept });
   if (json === libraryJson) return;
   root().create({ intermediates: true, idempotent: true });
   await writeJson(libraryFile(), json);
@@ -65,8 +76,9 @@ export async function localText(id: string): Promise<BookText | null> {
   return text;
 }
 
-/** Fetches the text unless the phone has the laptop's version. Returns whether it changed. */
-export async function syncText(id: string): Promise<boolean> {
+/** Fetches the text unless the phone has the laptop's version. Returns whether it changed.
+ *  Nothing is kept when the book is removed from the phone meanwhile (see keptBookDir). */
+export async function syncText(id: string, removals = removalCount(id)): Promise<boolean> {
   const have = await localTextVersion(id);
   const data = await api<BookText | { version: string; unchanged: true }>(
     `/api/books/${id}/text${have ? "?have=" + have : ""}`,
@@ -74,13 +86,18 @@ export async function syncText(id: string): Promise<boolean> {
   );
   if (have && data && "unchanged" in data && data.version === have) return false;
   if (!validText(data)) throw new Error("bad text");
-  bookDir(id).create({ intermediates: true, idempotent: true });
+  if (!keptBookDir(id, removals)) return false;
   // The version goes first and comes back last: a cut-off write leaves no version, so
   // the text is fetched again instead of being read half-written.
   const meta = textMeta(id);
-  if (meta.exists) meta.delete();
-  await writeJson(textFile(id), data);
-  await writeJson(meta, { version: data.version });
+  try {
+    if (meta.exists) meta.delete();
+    await writeJson(textFile(id), data);
+    await writeJson(meta, { version: data.version });
+  } catch (err) {
+    if (removalCount(id) !== removals) return false; // the folder went meanwhile
+    throw err;
+  }
   if (textCache?.id === id) textCache = { id, text: data };
   return true;
 }
@@ -94,9 +111,15 @@ export async function localCast(id: string): Promise<Cast | null> {
   return cast && Array.isArray(cast.characters) ? cast : null;
 }
 
-export async function saveCast(id: string, cast: Cast): Promise<void> {
-  bookDir(id).create({ intermediates: true, idempotent: true });
-  await writeJson(castFile(id), cast);
+/** `removals`: removalCount(id) read before the cast was asked for (see keptBookDir). */
+export async function saveCast(id: string, cast: Cast, removals = removalCount(id)): Promise<void> {
+  if (!keptBookDir(id, removals)) return;
+  try {
+    await writeJson(castFile(id), cast);
+  } catch (err) {
+    if (removalCount(id) !== removals) return; // the folder went meanwhile
+    throw err;
+  }
 }
 
 // --- keeping books current -------------------------------------------------------------------
@@ -104,12 +127,14 @@ export async function saveCast(id: string, cast: Cast): Promise<void> {
 /**
  * Everything of a book the phone keeps besides audio, given the book as the laptop just
  * sent it: text, cast, and the position (both ways). Throws on the first failure (the
- * laptop went away); what was done stays.
+ * laptop went away); what was done stays. `removals` is removalCount(book.id) read before
+ * the book was asked for: a book removed from the phone meanwhile gets no folder back.
  */
-export async function syncBookData(book: Book): Promise<void> {
-  await saveBook(book);
-  await syncText(book.id);
-  if (book.attribution.chapters_done > 0) await saveCast(book.id, await api<Cast>(`/api/books/${book.id}/cast`));
+export async function syncBookData(book: Book, removals = removalCount(book.id)): Promise<void> {
+  await saveBook(book, removals);
+  await syncText(book.id, removals);
+  if (book.attribution.chapters_done > 0)
+    await saveCast(book.id, await api<Cast>(`/api/books/${book.id}/cast`), removals);
   await syncPosition(book.id);
 }
 
@@ -123,14 +148,15 @@ export function syncBooks(books: BookSummary[]): Promise<void> {
     try {
       for (const { id } of books) {
         if (!BOOK_ID_RE.test(id)) continue; // never put a malformed id into a request path
-        if (syncedThisRun.has(id)) {
+        // A book restored from the trash lost its text on the phone: fetched again.
+        if (syncedThisRun.has(id) && (await localTextVersion(id))) {
           // Later in the same run only a position the laptop has not seen (set while it
           // was off) is worth a request.
-          const pos = await getPosition(id);
-          if (pos && !pos.synced) await syncPosition(id);
+          if (await unsynced(id)) await syncPosition(id);
           continue;
         }
-        await syncBookData(await api<Book>(`/api/books/${id}`));
+        const removals = removalCount(id);
+        await syncBookData(await api<Book>(`/api/books/${id}`), removals);
         syncedThisRun.add(id);
       }
     } catch {

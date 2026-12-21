@@ -6,6 +6,8 @@
 //   <documents>/books/<book id>/ch-<i>.mp3      a chapter's audio
 //   <documents>/books/<book id>/ch-<i>.json     its lines (runs, names); written after the
 //                                               MP3, so a .json always matches its .mp3
+//   <documents>/books/<book id>/drive.json      its copies on Google Drive (drive.ts); a
+//                                               chapter freed to Drive keeps its .json only
 // App-private storage: other apps cannot read it, and Android backup is off (app.json).
 import { Directory, File, Paths } from "expo-file-system";
 import { useSyncExternalStore } from "react";
@@ -37,6 +39,11 @@ function checkIndex(index: number) {
 const mp3 = (id: string, index: number) => (checkIndex(index), new File(bookDir(id), `ch-${index}.mp3`));
 const linesFile = (id: string, index: number) => (checkIndex(index), new File(bookDir(id), `ch-${index}.json`));
 
+/** A chapter's audio and lines files on the phone (they may not exist). */
+export function chapterFiles(id: string, index: number): { audio: File; lines: File } {
+  return { audio: mp3(id, index), lines: linesFile(id, index) };
+}
+
 export async function readJson<T>(file: File): Promise<T | null> {
   try {
     return file.exists ? (JSON.parse(await file.text()) as T) : null;
@@ -67,7 +74,7 @@ export function writeJson(file: File, data: unknown): Promise<void> {
   return run;
 }
 
-function validLines(data: Lines | null): data is Lines {
+export function validLines(data: Lines | null): data is Lines {
   return Boolean(data && Array.isArray(data.runs) && SIGNATURE_RE.test(String(data.signature)));
 }
 
@@ -102,6 +109,25 @@ export function localIndexes(id: string): Set<number> {
   return out;
 }
 
+// Chapters that can be played here besides those on the phone: the ones freed to Google
+// Drive (drive.ts sets this; it is empty when not signed in).
+let extraPlayable: (id: string) => Set<number> = () => new Set();
+
+export function setExtraPlayable(fn: (id: string) => Set<number>): void {
+  extraPlayable = fn;
+}
+
+/** Chapters that play without the laptop: on the phone, or fetched back from Drive. */
+export function playableIndexes(id: string): Set<number> {
+  const out = localIndexes(id);
+  try {
+    for (const i of extraPlayable(id)) out.add(i);
+  } catch {
+    // Drive's records cannot be read: the phone's chapters only
+  }
+  return out;
+}
+
 /** Every book with data on the phone, with how many chapters have audio here. */
 export async function localBooks(): Promise<{ book: BookSnapshot; chapters: number; bytes: number }[]> {
   const dir = root();
@@ -120,12 +146,13 @@ export async function localBooks(): Promise<{ book: BookSnapshot; chapters: numb
 
 const lastSaved = new Map<string, string>(); // book id -> the JSON written last
 
-/** Keeps the book as the laptop sent it (skipped when nothing changed since the last save). */
-export async function saveBook(book: Book): Promise<void> {
+/** Keeps the book as the laptop sent it (skipped when nothing changed since the last save).
+ *  `removals`: removalCount(book.id) read before the book was asked for (see keptBookDir). */
+export async function saveBook(book: Book, removals = removalCount(book.id)): Promise<void> {
   const json = JSON.stringify(book);
   if (lastSaved.get(book.id) === json) return;
-  const dir = bookDir(book.id);
-  dir.create({ intermediates: true, idempotent: true });
+  const dir = keptBookDir(book.id, removals);
+  if (!dir) return;
   await writeJson(new File(dir, "book.json"), json);
   lastSaved.set(book.id, json);
 }
@@ -148,6 +175,43 @@ export function removeAudio(id: string): void {
   notify();
 }
 
+/**
+ * Removes everything the phone keeps of a book: its audio, text, cast, stored copy and
+ * cover (the book was deleted on the laptop; restored, it is fetched again). The reading
+ * place stays, so a restored book opens where it was left.
+ */
+export function removeBook(id: string): void {
+  if (progress?.running && progress.bookId === id) cancelDownload();
+  lastSaved.delete(id); // or a restored book's copy would be taken as saved already
+  removals.set(id, removalCount(id) + 1);
+  const dir = bookDir(id);
+  if (dir.exists) dir.delete();
+  notify();
+}
+
+const removals = new Map<string, number>(); // book id -> times removeBook ran for it
+
+/** How often the book was removed from the phone: one that writes into a book's folder
+ *  after awaiting something (covers.ts, store.ts) compares it, so it never recreates the
+ *  folder. */
+export function removalCount(id: string): number {
+  return removals.get(id) ?? 0;
+}
+
+/**
+ * The book's folder, created, for a write that awaited the laptop after reading `removals`
+ * (removalCount); null, creating nothing, when the book was removed from the phone
+ * meanwhile: the folder would come back holding a deleted book's text or cast. No await
+ * between the check and the create; a removal later deletes the folder with what is in
+ * it, and writeJson never creates it again.
+ */
+export function keptBookDir(id: string, removals: number): Directory | null {
+  if (removalCount(id) !== removals) return null;
+  const dir = bookDir(id);
+  dir.create({ intermediates: true, idempotent: true });
+  return dir;
+}
+
 // --- downloading ---------------------------------------------------------------------
 
 export type Progress = { bookId: string; done: number; total: number; error: string | null; running: boolean };
@@ -158,6 +222,23 @@ const listeners = new Set<() => void>();
 
 function notify() {
   listeners.forEach((l) => l());
+}
+
+/** Tells the lists that what is on the phone changed (a chapter freed or fetched back). */
+export function notifyLocalChange(): void {
+  notify();
+}
+
+/** The book whose chapters are being downloaded from the laptop now, or null. */
+export function downloadingBook(): string | null {
+  return progress?.running ? progress.bookId : null;
+}
+
+// Called after each chapter that arrived from the laptop (drive.ts: copy it to Drive).
+let afterChapter: () => void = () => {};
+
+export function setAfterDownload(fn: () => void): void {
+  afterChapter = fn;
 }
 
 function setProgress(p: Progress | null) {
@@ -260,6 +341,11 @@ export async function download(book: BookSnapshot, chapters: Chapter[], opts: { 
       if (cancelled) break;
       await downloadChapter(book.id, c.index);
       done++;
+      try {
+        afterChapter();
+      } catch {
+        // the Drive copy is not the download's concern
+      }
       setProgress({ bookId: book.id, done, total: chapters.length, error: null, running: true });
     }
     setProgress({ bookId: book.id, done, total: chapters.length, error: null, running: false });
@@ -300,4 +386,27 @@ export async function autoDownload(book: BookSnapshot, current: number): Promise
 
 export function cancelDownload(): void {
   cancelled = true;
+}
+
+/**
+ * Cancels the download of a book, if one is running, and waits (up to `timeoutMs`) until
+ * the chapter it is fetching has arrived. Before the book is deleted: the laptop keeps a
+ * file open while sending it, and Windows refuses to move a folder with a file open.
+ */
+export function stopDownloading(id: string, timeoutMs = 30_000): Promise<void> {
+  if (!(progress?.running && progress.bookId === id)) return Promise.resolve();
+  cancelDownload();
+  return new Promise((resolve) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = () => {
+      clearTimeout(timer);
+      listeners.delete(check);
+      resolve();
+    };
+    const check = () => {
+      if (!(progress?.running && progress.bookId === id)) finish();
+    };
+    listeners.add(check);
+    timer = setTimeout(finish, timeoutMs);
+  });
 }

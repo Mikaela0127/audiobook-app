@@ -6,7 +6,38 @@ export type Job = { state: JobState; error: string | null; done?: number; total?
 
 export type Queue = { paused: boolean; jobs: { queued: number; running: number } };
 
-export type BookSummary = { id: string; title: string; chapter_count: number; stage: string };
+/** Where a book stands in making its audiobook (the book list's summary, see list_books). */
+export type Production = {
+  analysed: number; // chapters with a cast
+  audio: number; // chapters with audio
+  audio_updated: string | null; // ISO time the newest chapter audio was written
+  attribution: JobState; // the latest cast detection job
+  render: Job; // the render job: running, queued, or how the last one ended
+  approved: boolean; // the trial chapter was approved: the rest renders
+};
+
+export type BookSummary = {
+  id: string;
+  title: string;
+  chapter_count: number;
+  stage: string;
+  created?: string | null; // ISO time of the upload
+  chars?: number;
+  production?: Production; // missing from a laptop older than the shelf
+  // The shelf as arranged on the laptop (all missing from a laptop older than R1c).
+  original_title?: string; // the uploaded title; `title` is the one shown
+  author?: string | null;
+  group?: string | null; // a ShelfGroup id
+  pinned?: boolean;
+  order?: number | null; // place in the manual order; null: never placed
+  cover?: string | null; // version of the cover picture; null: none (made from the title)
+};
+
+/** A shelf group (GET /api/books answers `{books, groups}`, groups in their order). */
+export type ShelfGroup = { id: string; name: string; order: number };
+
+/** A deleted book in the laptop's trash (GET /api/trash). */
+export type TrashBook = { id: string; title: string; deleted: string | null; size: number };
 
 export type Chapter = {
   index: number;
@@ -42,8 +73,14 @@ export type Book = {
     estimate_cny_offpeak: number;
     cny_per_1k_chars_peak: number;
   };
-  render: { job: Job; approved: boolean; first: number };
+  // order: the book's chapters with a render job, in the order the laptop takes them
+  // (missing from a laptop older than "render this next").
+  render: { job: Job; approved: boolean; first: number; order?: RenderSlot[] };
 };
+
+/** A chapter with a render job: the running one, or one waiting its turn. */
+// raised: already ahead of every book's read-ahead (render this next, or a flag).
+export type RenderSlot = { chapter: number; state: "queued" | "running"; raised?: boolean };
 
 export type CastMember = {
   name: string;

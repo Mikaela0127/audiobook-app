@@ -173,7 +173,7 @@ def test_upload_then_list_and_get(client, settings):
 
 
 def test_upload_title_is_cleaned_and_never_a_path(client, settings):
-    r = upload(client, title="../../etc/passwd‮\n")
+    r = upload(client, title="../../etc/passwd\u202e\n")
     book_id = r.json()["id"]
     assert client.get(f"/api/books/{book_id}").json()["title"] == "../../etc/passwd"
     assert sorted(p.name for p in settings.root.iterdir()) == sorted(["_server", book_id])
@@ -624,18 +624,65 @@ def test_bookmarks_that_cannot_be_read_are_an_error_not_an_empty_list(tmp_path, 
     assert [b["paragraph"] for b in library.bookmarks(book_id)] == [1]
 
 
-def test_bookmarks_have_a_limit_and_old_removals_make_room(tmp_path, monkeypatch):
+def test_bookmarks_have_a_limit_and_old_removals_are_dropped(tmp_path, monkeypatch):
     monkeypatch.setattr("audiobook.library.MAX_BOOKMARKS", 3)
+    monkeypatch.setattr("audiobook.library.MAX_REMOVALS", 1)
     library = Library(tmp_path)
     book_id = library.create("第一章 开端\n他走进房间。\n", "t")
     library.merge_bookmarks(book_id, [mark(0, n, updated=10 + n, deleted=n < 3) for n in range(5)])
     stored = json.loads((tmp_path / book_id / "bookmarks.json").read_text(encoding="utf-8"))["bookmarks"]
-    # Two set, three removed: only the newest removal still has room.
+    # Two set, three removed: only the newest removal is kept.
     assert [(b["paragraph"], b["deleted"]) for b in stored] == [(2, True), (3, False), (4, False)]
     library.merge_bookmarks(book_id, [mark(0, 5, updated=50, deleted=False)])
     with pytest.raises(TooManyBookmarks):
         library.merge_bookmarks(book_id, [mark(0, 6, updated=60, deleted=False)])
     assert [b["paragraph"] for b in library.bookmarks(book_id)] == [3, 4, 5]  # nothing was stored
+
+
+def test_a_dropped_removal_is_not_brought_back_by_an_older_set(tmp_path, monkeypatch):
+    monkeypatch.setattr("audiobook.library.MAX_REMOVALS", 1)
+    library = Library(tmp_path)
+    book_id = library.create("第一章 开端\n他走进房间。\n", "t")
+    # The removals of paragraphs 0 and 1 (times 10 and 11) are dropped.
+    library.merge_bookmarks(book_id, [mark(0, n, updated=10 + n, deleted=n < 3) for n in range(5)])
+    path = tmp_path / book_id / "bookmarks.json"
+    assert json.loads(path.read_text(encoding="utf-8"))["evicted_before"] == 11
+    # An offline device sends the "set" it made before those removals: it stays removed.
+    for old in (mark(0, 0, updated=5, deleted=False), mark(0, 1, updated=11, deleted=False)):
+        assert [b["paragraph"] for b in library.merge_bookmarks(book_id, [old])] == [3, 4]
+    # A set made after them still lands.
+    assert [b["paragraph"] for b in library.merge_bookmarks(
+        book_id, [mark(0, 0, updated=40, deleted=False)])] == [0, 3, 4]
+
+
+def test_removals_are_not_dropped_for_room_while_the_bookmarks_are_near_the_limit(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr("audiobook.library.MAX_BOOKMARKS", 3)
+    library = Library(tmp_path)
+    book_id = library.create("第一章 开端\n他走进房间。\n", "t")
+    library.merge_bookmarks(book_id, [mark(0, n, updated=10, deleted=False) for n in range(2)])
+    # A few sets and removals with the bookmarks at the limit.
+    for change in (mark(0, 2, updated=90, deleted=False), mark(0, 2, updated=100, deleted=True),
+                   mark(0, 3, updated=150, deleted=False), mark(0, 3, updated=160, deleted=True)):
+        library.merge_bookmarks(book_id, [change])
+    path = tmp_path / book_id / "bookmarks.json"
+    assert json.loads(path.read_text(encoding="utf-8"))["evicted_before"] == 0
+    # A set an offline device made before those removals, on another paragraph, lands.
+    assert [b["paragraph"] for b in library.merge_bookmarks(
+        book_id, [mark(0, 4, updated=50, deleted=False)])] == [0, 1, 4]
+
+
+def test_a_removal_watermark_beyond_the_clock_yields(tmp_path):
+    library = Library(tmp_path)
+    book_id = library.create("第一章 开端\n他走进房间。\n", "t")
+    path = tmp_path / book_id / "bookmarks.json"
+    # The laptop's clock went back: a watermark no client may claim now does not block.
+    path.write_text(json.dumps({"version": 2, "evicted_before": 10**12, "bookmarks": []}), "utf-8")
+    assert library.merge_bookmarks(book_id, [mark(0, 1, updated=1_000, deleted=False)],
+                                   now_ms=1_000) != []
+    # A damaged watermark counts as none.
+    path.write_text(json.dumps({"version": 2, "evicted_before": "x", "bookmarks": []}), "utf-8")
+    assert library.merge_bookmarks(book_id, [mark(0, 0, updated=1, deleted=False)]) != []
 
 
 # --- queue -------------------------------------------------------------------------

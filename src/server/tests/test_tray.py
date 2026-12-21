@@ -1,5 +1,6 @@
 """Tray supervisor, setup runner and tailnet cache (audiobook/tray.py), without a GUI."""
 
+import subprocess
 import sys
 import time
 
@@ -9,6 +10,45 @@ from audiobook import tray
 
 SLEEP = [sys.executable, "-c", "import time; time.sleep(60)"]
 CRASH = [sys.executable, "-c", "raise SystemExit(3)"]
+
+
+@pytest.fixture(autouse=True)
+def reap_children(monkeypatch):
+    """Every supervisor and setup runner a test makes is closed afterwards, and every
+    child started is ended and waited for, even when the test failed before its close()
+    or never closed it."""
+    started, owners = [], []
+
+    class Tracked(subprocess.Popen):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            started.append(self)
+
+    def tracking(cls):
+        real = cls.__init__
+
+        def init(self, *args, **kwargs):
+            real(self, *args, **kwargs)
+            owners.append(self)
+        monkeypatch.setattr(cls, "__init__", init)
+
+    monkeypatch.setattr(tray.subprocess, "Popen", Tracked)
+    tracking(tray.ServerSupervisor)
+    tracking(tray.SetupRunner)
+    yield
+    for owner in owners:
+        owner.close()
+    # A setup runner starts its child on a thread of its own, possibly only now: closed,
+    # it ends that child at once, and it stops "running" once the child was waited for.
+    deadline = time.monotonic() + 10
+    for owner in owners:
+        while (isinstance(owner, tray.SetupRunner) and owner.status()["state"] == "running"
+               and time.monotonic() < deadline):
+            time.sleep(0.02)
+    for proc in started:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=10)
 
 
 class Clock:

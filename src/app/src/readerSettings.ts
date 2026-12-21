@@ -1,6 +1,8 @@
-// How the reader shows text (mode, size, line spacing, theme, keeping the screen on):
-// kept on this phone only, read from storage once per run of the app and held in memory
-// after that. Every screen using the hook follows a change at once.
+// How the reader shows text (the layout, colours, tapping, the screen, auto page turn, what
+// is shown around the page; see ReaderSettings in reader.ts): the same for every book, kept
+// on this phone only, read from storage once per run of the app and held in memory after
+// that. Settings stored by an older app load with defaults for what they lack
+// (validSettings). Every screen using the hook follows a change at once.
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { useEffect, useSyncExternalStore } from "react";
 

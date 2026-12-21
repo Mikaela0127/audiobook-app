@@ -12,6 +12,9 @@ this server's own origin.
 from __future__ import annotations
 
 import asyncio
+import logging
+import sqlite3
+import threading
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -22,19 +25,23 @@ from urllib.parse import unquote
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, model_validator
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import attribution, render, voices
+from . import attribution, render, renderorder, voices
+from . import shelf as shelves
 from .gpu import Gpu, default_specs
 from .gpuworker import KIND as VOICES, RENDER, GpuWorker
 from .auth import COOKIE_MAX_AGE, COOKIE_NAME, MIN_TOKEN_CHARS, token_matches
 from .guard import PairLimiter, RequestGuard
 from .jobqueue import JobQueue
 from .library import MAX_UPDATED_MS, BookNotFound, Library, TooManyBookmarks, _dump
+from .library import BOOK_ID_RE, DELETE_WAIT, BookBusy, BookDeleting, BookExists
 from .textio import MAX_PARAGRAPHS, TextError, clean_title, decode_upload
 from .worker import KIND as ATTRIBUTE, AttributionWorker, default_client
+
+log = logging.getLogger(__name__)
 
 MiB = 1024 * 1024
 DEFAULT_WEB_DIR = Path(__file__).resolve().parents[2] / "web"
@@ -64,6 +71,8 @@ class Settings:
     # Makes the GPU model hosts (tests pass fakes); None: the TTS envs under ~/tts.
     gpu_factory: Callable[[], Gpu] | None = None
     run_worker: bool = True
+    # How long deleting a book waits for the workers to leave it (tests shorten it).
+    delete_wait: float = DELETE_WAIT
 
     @property
     def state_dir(self) -> Path:
@@ -117,6 +126,20 @@ class PositionIn(BaseModel):
     updated: StrictInt = Field(ge=0, le=MAX_UPDATED_MS)  # the client's clock, ms since 1970
 
 
+class PlacesIn(BaseModel):
+    """The two places of a book (see Library.set_places): where the user reads and where
+    the user listens. Either or both; each is kept only if it is newer than the stored one."""
+    model_config = ConfigDict(extra="forbid")
+    reading: PositionIn | None = None
+    listening: PositionIn | None = None
+
+    @model_validator(mode="after")
+    def _some_place(self):
+        if self.reading is None and self.listening is None:
+            raise ValueError("no place")
+        return self
+
+
 MAX_BOOKMARK_CHANGES = 100  # per request: a small body (see guard.MAX_SMALL_BODY)
 
 
@@ -142,6 +165,57 @@ class PickIn(BaseModel):
     n: int = Field(ge=1, le=voices.CANDIDATES)
 
 
+GROUP_ID_PATTERN = r"^[0-9a-f]{8}$"
+MAX_ORDERED_BOOKS = 900  # per request: a small body (see guard.MAX_SMALL_BODY)
+
+
+class ShelfBookIn(BaseModel):
+    """A change to how a book shows on the shelf: only the fields sent change; null or
+    an empty string clears one (the display title then is the uploaded title again)."""
+    model_config = ConfigDict(extra="forbid")
+    title: str | None = Field(default=None, max_length=1000)
+    author: str | None = Field(default=None, max_length=1000)
+    group: str | None = Field(default=None, pattern=GROUP_ID_PATTERN)
+    pinned: StrictBool | None = None
+
+
+class ShelfOrderIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    books: list[str] = Field(max_length=MAX_ORDERED_BOOKS)
+
+
+class TrashEmptyIn(BaseModel):
+    """The books the client showed when the user confirmed emptying the trash: only those
+    go, never one deleted meanwhile (from another device)."""
+    model_config = ConfigDict(extra="forbid")
+    books: list[str] = Field(max_length=MAX_ORDERED_BOOKS)
+
+    @model_validator(mode="after")
+    def _book_ids(self):
+        if not all(BOOK_ID_RE.fullmatch(b) for b in self.books):
+            raise ValueError("bad book id")
+        return self
+
+
+class GroupIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=200)
+
+
+class GroupOrderIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    groups: list[str] = Field(max_length=shelves.MAX_GROUPS)
+
+
+class Refused(Exception):
+    """Answered as {"error": code} with this status."""
+
+    def __init__(self, status: int, code: str):
+        super().__init__(code)
+        self.status = status
+        self.code = code
+
+
 def _error(status: int, code: str) -> JSONResponse:
     return JSONResponse({"error": code}, status_code=status)
 
@@ -151,8 +225,13 @@ def create_app(settings: Settings, token: str):
         raise ValueError("access token missing or too short")
     library = Library(settings.root)
     queue = JobQueue(settings.state_dir / "queue.sqlite3")
+    shelf = shelves.Shelf(settings.state_dir)
     pair_limiter = PairLimiter()
     upload_slot = asyncio.Semaphore(1)  # one upload at a time; more get 429
+    # Held while a position is written and the queue re-ordered from it, and while
+    # approval re-orders: every re-order uses the newest reading place, and a move is
+    # judged against the place written just before it.
+    render_order = threading.Lock()
     worker = AttributionWorker(library, queue, settings.attribution_client)
     gpu_worker = GpuWorker(library, queue, settings.gpu_factory
                            or (lambda: Gpu(default_specs(), settings.state_dir)))
@@ -178,6 +257,10 @@ def create_app(settings: Settings, token: str):
         # would make the default handler fail to encode its own response.
         return _error(422, "invalid")
 
+    @app.exception_handler(Refused)
+    async def refused(request: Request, exc: Refused) -> JSONResponse:
+        return _error(exc.status, exc.code)
+
     def require_token(request: Request) -> None:
         if not token_matches(token, request.cookies.get(COOKIE_NAME)):
             raise HTTPException(status_code=401, detail="unauthorised")
@@ -192,6 +275,23 @@ def create_app(settings: Settings, token: str):
         # url.scheme is the real connection's (https in production; proxy headers are off).
         if origin is not None and origin != f"{request.url.scheme}://{host}":
             raise HTTPException(status_code=403, detail="cross-origin request")
+
+    def hold_book(book_id: str):
+        """For every route that writes into a book's folder or queues work for it: the
+        request holds the book while it runs, so a delete waits for it, and it is refused
+        while the book is being deleted (see Library.delete)."""
+        try:
+            library.enter(book_id)
+        except BookNotFound:
+            raise HTTPException(status_code=404, detail="no such book") from None
+        except BookDeleting:
+            raise Refused(409, "deleting") from None
+        try:
+            yield
+        finally:
+            library.leave(book_id)
+
+    book_write = [Depends(require_same_origin), Depends(hold_book)]
 
     # --- public: pairing -------------------------------------------------------------
 
@@ -222,7 +322,39 @@ def create_app(settings: Settings, token: str):
 
     @api.get("/books")
     def list_books() -> dict:
-        return {"books": library.list()}
+        """Every book with a production summary for the shelf and Studio: a few small
+        files per book and three queries in all, never a book's chapters or audio index."""
+        books = library.list()
+        try:
+            arranged = shelf.read()
+        except OSError:
+            arranged = shelves.validate(None)  # the file stays busy: listed unarranged
+        for book in books:
+            try:
+                folder = library.folder(book["id"])
+            except BookNotFound:
+                folder = None
+            shelves.decorate(book, arranged["books"].get(book["id"], {}),
+                             shelves.cover_version(folder) if folder else None)
+        latest_attribution = queue.latest_by_book(ATTRIBUTE)
+        active_render = queue.active_by_book(RENDER)
+        latest_render = queue.latest_by_book(RENDER)
+        for book in books:
+            try:
+                folder = library.folder(book["id"])
+                audio = render.audio_overview(folder)
+                book["production"] = {
+                    "analysed": len(attribution.done_chapters(folder)),
+                    "audio": audio["chapters"],
+                    "audio_updated": audio["updated"],
+                    "attribution": (latest_attribution.get(book["id"]) or {}).get("state", "none"),
+                    "render": render_job(book["id"], active_render.get(book["id"], []),
+                                         latest_render.get(book["id"])),
+                    "approved": bool(render.read_book_state(folder).get("approved")),
+                }
+            except (OSError, ValueError, BookNotFound):
+                continue  # removed or damaged meanwhile: listed without it
+        return {"books": books, "groups": arranged["groups"]}
 
     @api.post("/books", status_code=201, dependencies=[Depends(require_same_origin)])
     async def upload_book(request: Request):
@@ -266,6 +398,12 @@ def create_app(settings: Settings, token: str):
     def get_book(book_id: str) -> dict:
         book = book_info(book_id)
         folder = book_folder(book_id)
+        try:
+            entry = shelf.read()["books"].get(book_id, {})
+        except OSError:
+            entry = {}
+        book["title"] = entry.get("title") or book["title"]  # as the shelf shows it
+        book["author"] = entry.get("author")
         done = attribution.done_chapters(folder)
         for chapter in book["chapters"]:
             chapter["attributed"] = chapter["index"] in done
@@ -296,17 +434,50 @@ def create_app(settings: Settings, token: str):
         except BookNotFound:
             raise HTTPException(status_code=404, detail="no such book") from None
 
-    @api.post("/books/{book_id}/position", dependencies=[Depends(require_same_origin)])
+    # A client that knows one place (older apps, the web UI) uses /position; the app
+    # keeps two places per book (reading and listening) and uses /places.
+    @api.post("/books/{book_id}/position", dependencies=book_write)
     def set_position(book_id: str, body: PositionIn):
-        if body.chapter not in chapter_indexes(book_id):
+        indexes = chapter_indexes(book_id)
+        if body.chapter not in indexes:
             return _error(400, "bad_chapter")
-        position = body.model_dump()
-        if position["seconds"] is not None:
-            position["seconds"] = round(position["seconds"], 2)
+        position = rounded(body)
         try:
-            return {"position": library.set_position(book_id, position)}
+            with render_order:
+                before = reading_chapter(book_id)
+                stored = library.set_position(book_id, position)
+                after = reading_chapter(book_id)
+                if after is not None:
+                    follow_reading_place(book_id, indexes, before, after)
         except BookNotFound:
             raise HTTPException(status_code=404, detail="no such book") from None
+        return {"position": stored}
+
+    @api.get("/books/{book_id}/places")
+    def get_places(book_id: str) -> dict:
+        try:
+            return library.places(book_id)
+        except BookNotFound:
+            raise HTTPException(status_code=404, detail="no such book") from None
+
+    @api.post("/books/{book_id}/places", dependencies=book_write)
+    def set_places(book_id: str, body: PlacesIn):
+        indexes = chapter_indexes(book_id)
+        given = {place: getattr(body, place) for place in ("reading", "listening")
+                 if getattr(body, place) is not None}
+        if any(p.chapter not in indexes for p in given.values()):
+            return _error(400, "bad_chapter")
+        try:
+            with render_order:
+                before = reading_chapter(book_id)
+                stored = library.set_places(book_id, {k: rounded(p) for k, p in given.items()})
+                # The render order follows the reading place only (decision 6).
+                after = stored["reading"]["chapter"] if stored["reading"] else None
+                if after is not None:
+                    follow_reading_place(book_id, indexes, before, after)
+        except BookNotFound:
+            raise HTTPException(status_code=404, detail="no such book") from None
+        return stored
 
     @api.get("/books/{book_id}/bookmarks")
     def get_bookmarks(book_id: str) -> dict:
@@ -315,7 +486,7 @@ def create_app(settings: Settings, token: str):
         except BookNotFound:
             raise HTTPException(status_code=404, detail="no such book") from None
 
-    @api.post("/books/{book_id}/bookmarks", dependencies=[Depends(require_same_origin)])
+    @api.post("/books/{book_id}/bookmarks", dependencies=book_write)
     def merge_bookmarks(book_id: str, body: BookmarksIn):
         # A bookmark is set only in a chapter of the book; removing is always possible.
         known = set(chapter_indexes(book_id))
@@ -329,24 +500,85 @@ def create_app(settings: Settings, token: str):
 
     # --- chapter audio ----------------------------------------------------------------
 
-    def render_state(book_id: str, folder: Path, chapters: list[dict]) -> dict:
-        jobs = queue.active(RENDER, book_id)
+    def render_job(book_id: str, jobs: list[dict], latest: dict | None) -> dict:
+        """A book's render job as the clients see it: the running one with its progress,
+        else the next queued, else how the last one ended. `jobs`: active, oldest first."""
         running = next((j for j in jobs if j["state"] == "running"), None)
-        latest = queue.latest(RENDER, book_id)
         progress = gpu_worker.progress.get(book_id, {})
         job = {"state": running["state"] if running else jobs[0]["state"] if jobs else
                (latest["state"] if latest else "none"),
                "error": latest["error"] if latest and not jobs else None}
         if running and progress.get("job") == running["id"]:
             job.update(done=progress["done"], total=progress["total"])
+        return job
+
+    def render_state(book_id: str, folder: Path, chapters: list[dict]) -> dict:
+        jobs = queue.active(RENDER, book_id)
+        job = render_job(book_id, jobs, queue.latest(RENDER, book_id))
         return {"job": job, "approved": bool(render.read_book_state(folder).get("approved")),
                 "first": render.first_chapter(chapters, attribution.done_chapters(folder))
-                if chapters else None}
+                if chapters else None,
+                "order": render_order_of(jobs)}
+
+    def render_order_of(jobs: list[dict]) -> list[dict]:
+        """The book's chapters with a render job, in the order the worker takes them: the
+        running one, then the queued ones by priority and age (as claim_any picks).
+        `raised`: the job already runs before every book's read-ahead (render this next or
+        a flag), so asking again moves nothing. Other books' jobs are not in this list, so
+        the first waiting chapter here is not necessarily the next one the GPU takes."""
+        jobs = sorted(jobs, key=lambda j: (j["state"] != "running", -j["priority"], j["id"]))
+        out: dict[int, dict] = {}
+        for j in jobs:
+            for index in job_chapters(j):
+                out.setdefault(index, {"chapter": index, "state": j["state"],
+                                       "raised": j["priority"] >= renderorder.NEXT})
+        return list(out.values())
+
+    def job_chapters(job: dict) -> list[int]:
+        chapters = job["payload"].get("chapters")
+        return [i for i in chapters if type(i) is int] if isinstance(chapters, list) else []
+
+    def rounded(body: PositionIn) -> dict:
+        position = body.model_dump()
+        if position["seconds"] is not None:
+            position["seconds"] = round(position["seconds"], 2)
+        return position
+
+    def reading_chapter(book_id: str) -> int | None:
+        """The chapter of the book's reading place, or None (none yet, unreadable, or the
+        book went away: then the queue keeps book order). Never the listening place: the
+        audio is made ahead of what the user reads."""
+        try:
+            reading = library.places(book_id)["reading"]
+        except (OSError, BookNotFound):
+            return None
+        return reading["chapter"] if reading else None
+
+    def reorder_ahead(book_id: str, indexes: list[int], reading: int | None) -> None:
+        """Re-order the book's queued read-ahead jobs from the reading place. The caller
+        holds render_order."""
+        ranks = renderorder.ranks(indexes, reading)
+        queue.reorder(RENDER, book_id, renderorder.AHEAD, lambda c: ranks.get(c, len(ranks)))
+
+    def follow_reading_place(book_id: str, indexes: list[int], before: int | None,
+                             after: int) -> None:
+        """After a position write (under render_order): re-order the queue when the
+        reading place moved far. The position is kept either way, so a failure here is
+        only logged."""
+        if before == after:
+            return
+        try:
+            waiting = {index for j in queue.active(RENDER, book_id) if j["state"] == "queued"
+                       for index in job_chapters(j)}
+            if waiting and renderorder.moved_far(indexes, before, after, waiting):
+                reorder_ahead(book_id, indexes, after)
+        except (sqlite3.Error, OSError):
+            log.exception("render order: re-order of %s failed", book_id)
 
     def chapter_indexes(book_id: str) -> list[int]:
         return [c["index"] for c in book_info(book_id)["chapters"]]
 
-    @api.post("/books/{book_id}/render", dependencies=[Depends(require_same_origin)])
+    @api.post("/books/{book_id}/render", dependencies=book_write)
     def control_render(book_id: str, body: RenderIn):
         folder = book_folder(book_id)
         chapters = book_info(book_id)["chapters"]
@@ -371,12 +603,18 @@ def create_app(settings: Settings, token: str):
                 render.approve(folder)
                 # One job per chapter: a flag or a new voice waits for one chapter at
                 # most, and each chapter is planned with the voices of the moment.
-                # Chapters already up to date finish at once (nothing to do).
+                # Chapters already up to date finish at once (nothing to do). They are
+                # queued from the reading place on (decision 6), and the jobs already
+                # queued are put in the same order.
                 info = render.chapter_audio_info(folder)
-                for c in chapters:
-                    behind = c["index"] not in info or info[c["index"]]["stale"]
-                    if behind and c["index"] in done and (c["index"],) not in queued:
-                        queue.add(RENDER, book_id, {"chapters": [c["index"]], "ahead": True})
+                indexes = [c["index"] for c in chapters]
+                for index in renderorder.reading_order(indexes, reading_chapter(book_id)):
+                    behind = index not in info or info[index]["stale"]
+                    if behind and index in done and (index,) not in queued:
+                        queue.add(RENDER, book_id, {"chapters": [index], "ahead": True},
+                                  priority=renderorder.AHEAD)
+                with render_order:
+                    reorder_ahead(book_id, indexes, reading_chapter(book_id))
         gpu_worker.wake()
         return render_state(book_id, folder, chapters)
 
@@ -392,6 +630,28 @@ def create_app(settings: Settings, token: str):
         if path is None:
             raise HTTPException(status_code=404, detail="not rendered")
         return FileResponse(path, media_type="audio/mpeg", headers={"Cache-Control": "no-cache"})
+
+    @api.post("/books/{book_id}/chapters/{index}/render-next", dependencies=book_write)
+    def render_next(book_id: str, index: int):
+        """"Render this next" (decision 6): the chapter's render job, made if missing, goes
+        to the front of the book's render jobs, before every book's read-ahead (a flag's
+        re-render and any book's waiting trial chapter still come first). It queues work for
+        the book, so it holds the book like every write route (a delete refuses it).
+        Answers the book's render state."""
+        folder = chapter_or_404(book_id, index)
+        chapters = book_info(book_id)["chapters"]
+        if index not in attribution.done_chapters(folder):
+            return _error(409, "no_cast")
+        with voices.STATE_LOCK:  # the same lock as approval's "already queued?" check
+            if not render.read_book_state(folder).get("approved"):
+                return _error(409, "not_approved")
+            info = render.chapter_audio_info(folder).get(index)
+            if info is not None and not info["stale"]:
+                return _error(409, "up_to_date")
+            queue.move_to_front(RENDER, book_id, index, renderorder.NEXT,
+                                {"chapters": [index], "ahead": True})
+        gpu_worker.wake()
+        return render_state(book_id, folder, chapters)
 
     @api.get("/books/{book_id}/chapters/{index}/lines")
     def chapter_lines(book_id: str, index: int):
@@ -414,7 +674,7 @@ def create_app(settings: Settings, token: str):
         data["pending"] = pending
         return data
 
-    @api.post("/books/{book_id}/chapters/{index}/flag", dependencies=[Depends(require_same_origin)])
+    @api.post("/books/{book_id}/chapters/{index}/flag", dependencies=book_write)
     def flag_line(book_id: str, index: int, body: FlagIn):
         folder = chapter_or_404(book_id, index)
         data = render.read_index(folder, index)
@@ -433,7 +693,7 @@ def create_app(settings: Settings, token: str):
         gpu_worker.wake()
         return {"queued": True}
 
-    @api.post("/books/{book_id}/attribution", dependencies=[Depends(require_same_origin)])
+    @api.post("/books/{book_id}/attribution", dependencies=book_write)
     def control_attribution(book_id: str, body: AttributionControl) -> dict:
         folder = book_folder(book_id)
         chapters = book_info(book_id)["chapters"]
@@ -475,7 +735,7 @@ def create_app(settings: Settings, token: str):
         folder = book_folder(book_id)
         return voices_state(book_id, folder)
 
-    @api.post("/books/{book_id}/voices", dependencies=[Depends(require_same_origin)])
+    @api.post("/books/{book_id}/voices", dependencies=book_write)
     def control_voices(book_id: str, body: AttributionIn):
         folder = book_folder(book_id)
         if body.action == "stop":
@@ -507,7 +767,7 @@ def create_app(settings: Settings, token: str):
                 queue.add(VOICES, book_id, {"batch": True, "rounds": rounds})
                 gpu_worker.wake()
 
-    @api.post("/books/{book_id}/voices/describe", dependencies=[Depends(require_same_origin)])
+    @api.post("/books/{book_id}/voices/describe", dependencies=book_write)
     def describe_voice(book_id: str, body: DescribeIn):
         folder = book_folder(book_id)
         if not attribution.done_chapters(folder):
@@ -526,7 +786,7 @@ def create_app(settings: Settings, token: str):
         gpu_worker.wake()
         return voices_state(book_id, folder)
 
-    @api.post("/books/{book_id}/voices/pick", dependencies=[Depends(require_same_origin)])
+    @api.post("/books/{book_id}/voices/pick", dependencies=book_write)
     def pick_voice(book_id: str, body: PickIn):
         folder = book_folder(book_id)
         if body.character not in main_ids(folder):
@@ -552,6 +812,147 @@ def create_app(settings: Settings, token: str):
     @api.get("/books/{book_id}/cast")
     def get_cast(book_id: str) -> dict:
         return attribution.cast(book_folder(book_id))
+
+    # --- the shelf: arrangement, covers, delete and trash --------------------------------
+
+    def shelf_change(op, *args):
+        try:
+            return op(*args)
+        except shelves.ShelfError as exc:
+            raise Refused(404 if exc.code == "no_group" else 409 if exc.code == "too_many_groups"
+                          else 422, exc.code) from None
+
+    def shelf_state() -> dict:
+        return {"groups": shelf.read()["groups"]}
+
+    @api.post("/books/{book_id}/shelf", dependencies=book_write)
+    def set_shelf(book_id: str, body: ShelfBookIn) -> dict:
+        changes = {k: getattr(body, k) for k in body.model_fields_set}
+        if "pinned" in changes and changes["pinned"] is None:
+            changes["pinned"] = False
+        return {"shelf": shelf_change(shelf.update_book, book_id, changes)}
+
+    @api.post("/shelf/order", dependencies=[Depends(require_same_origin)])
+    def set_shelf_order(body: ShelfOrderIn) -> dict:
+        # Only live books: nothing the client sends becomes an entry for a book that is
+        # not there.
+        live = {b["id"] for b in library.list()}
+        shelf.set_order([b for b in body.books if BOOK_ID_RE.fullmatch(b) and b in live])
+        return {"ok": True}
+
+    @api.post("/shelf/groups", dependencies=[Depends(require_same_origin)])
+    def add_group(body: GroupIn) -> dict:
+        group = shelf_change(shelf.add_group, body.name)
+        return {"group": group, **shelf_state()}
+
+    @api.post("/shelf/groups/order", dependencies=[Depends(require_same_origin)])
+    def order_groups(body: GroupOrderIn) -> dict:
+        shelf.order_groups(body.groups)
+        return shelf_state()
+
+    @api.post("/shelf/groups/{group_id}", dependencies=[Depends(require_same_origin)])
+    def rename_group(group_id: str, body: GroupIn) -> dict:
+        shelf_change(shelf.rename_group, group_id, body.name)
+        return shelf_state()
+
+    @api.post("/shelf/groups/{group_id}/delete", dependencies=[Depends(require_same_origin)])
+    def delete_group(group_id: str) -> dict:
+        shelf_change(shelf.delete_group, group_id)
+        return shelf_state()
+
+    @api.get("/books/{book_id}/cover")
+    def get_cover(book_id: str):
+        found = shelves.cover(book_folder(book_id))
+        if found is None:
+            raise HTTPException(status_code=404, detail="no cover")
+        return FileResponse(found[0], media_type=found[1])
+
+    def store_cover(book_id: str, data: bytes | None) -> dict:
+        with library.hold(book_id) as folder:
+            if data is None:
+                shelves.remove_cover(folder)
+            else:
+                shelves.save_cover(folder, data)
+            return {"cover": shelves.cover_version(folder)}
+
+    def cover_change(book_id: str, data: bytes | None) -> dict:
+        try:
+            return store_cover(book_id, data)
+        except BookNotFound:
+            raise HTTPException(status_code=404, detail="no such book") from None
+        except BookDeleting:
+            raise Refused(409, "deleting") from None
+        except PermissionError:
+            raise Refused(409, "book_busy") from None  # the old cover stayed in use
+
+    @api.post("/books/{book_id}/cover", dependencies=[Depends(require_same_origin)])
+    async def upload_cover(book_id: str, request: Request):
+        # Read and capped by RequestGuard (MAX_COVER_BODY), checked again here.
+        data = b"".join([chunk async for chunk in request.stream()])
+        if len(data) > shelves.MAX_COVER_BYTES:
+            return _error(413, "too_large")
+        if shelves.image_type(data) is None:
+            return _error(415, "not_image")
+        return await run_in_threadpool(cover_change, book_id, data)
+
+    @api.post("/books/{book_id}/cover/remove", dependencies=[Depends(require_same_origin)])
+    def remove_cover(book_id: str) -> dict:
+        return cover_change(book_id, None)
+
+    @api.post("/books/{book_id}/delete", dependencies=[Depends(require_same_origin)])
+    def delete_book(book_id: str) -> dict:
+        try:
+            title = shelf.read()["books"].get(book_id, {}).get("title")
+        except OSError:
+            title = None
+
+        def cancel() -> None:
+            queue.cancel_book(book_id)
+            worker.wake()  # a worker waiting between jobs has nothing to do with it,
+            gpu_worker.wake()  # but one paused mid-job notices the cancel sooner
+
+        try:
+            return {"deleted": library.delete(book_id, cancel, title, settings.delete_wait)}
+        except BookNotFound:
+            raise HTTPException(status_code=404, detail="no such book") from None
+        except BookBusy:
+            return _error(409, "book_busy")
+
+    @api.get("/trash")
+    def list_trash() -> dict:
+        return {"books": library.trash()}
+
+    @api.post("/trash/empty", dependencies=[Depends(require_same_origin)])
+    def empty_trash(body: TrashEmptyIn | None = None) -> dict:
+        # Without a list (an older client) everything in the trash goes.
+        removed, left = library.empty_trash(None if body is None else set(body.books))
+        shelf.forget(removed)
+        if left:
+            return _error(409, "book_busy")  # the rest is gone; the list shows what stayed
+        return {"removed": len(removed)}
+
+    @api.post("/trash/{book_id}/restore", dependencies=[Depends(require_same_origin)])
+    def restore_book(book_id: str) -> dict:
+        try:
+            library.restore(book_id)
+        except BookNotFound:
+            raise HTTPException(status_code=404, detail="not in the trash") from None
+        except BookExists:
+            return _error(409, "book_exists")
+        except BookBusy:
+            return _error(409, "book_busy")
+        return {"restored": book_id}
+
+    @api.post("/trash/{book_id}/delete", dependencies=[Depends(require_same_origin)])
+    def purge_book(book_id: str) -> dict:
+        try:
+            library.purge(book_id)
+        except BookNotFound:
+            raise HTTPException(status_code=404, detail="not in the trash") from None
+        except BookBusy:
+            return _error(409, "book_busy")
+        shelf.forget([book_id])
+        return {"removed": 1}
 
     @api.get("/queue")
     def queue_status() -> dict:

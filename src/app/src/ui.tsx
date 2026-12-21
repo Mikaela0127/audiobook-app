@@ -6,6 +6,7 @@ import type { ReactNode } from "react";
 import {
   ActivityIndicator,
   Animated,
+  Modal,
   Pressable,
   StyleSheet,
   Text,
@@ -191,8 +192,82 @@ export function Segmented<K extends string>({
   );
 }
 
+export type SheetAction = { label: string; onPress: () => void; danger?: boolean; disabled?: boolean };
+
+/**
+ * A menu sliding up from the bottom (a book's long-press menu): a title, the actions, and
+ * Cancel. Back or a tap outside closes it; an action closes it before it runs.
+ */
+export function ActionSheet({
+  title,
+  note,
+  actions,
+  onClose,
+  cancel,
+}: {
+  title: string;
+  note?: string;
+  actions: SheetAction[];
+  onClose: () => void;
+  cancel: string;
+}) {
+  return (
+    <Modal transparent animationType="slide" visible onRequestClose={onClose}>
+      <Pressable style={styles.sheetBack} onPress={onClose} accessibilityLabel={cancel} />
+      <View style={styles.sheet}>
+        <Text style={base.h3} numberOfLines={2} accessibilityRole="header">
+          {title}
+        </Text>
+        {note ? <Text style={base.muted}>{note}</Text> : null}
+        <View style={styles.sheetList}>
+          {actions.map((a) => (
+            <Pressable
+              key={a.label}
+              disabled={a.disabled}
+              accessibilityRole="button"
+              accessibilityState={{ disabled: Boolean(a.disabled) }}
+              onPress={() => {
+                onClose();
+                a.onPress();
+              }}
+              style={({ pressed }) => [styles.sheetItem, pressed && styles.rowPressed]}
+            >
+              <Text style={[base.body, a.danger && { color: color.warn }, a.disabled && { color: color.muted }]}>
+                {a.label}
+              </Text>
+            </Pressable>
+          ))}
+          <Pressable
+            accessibilityRole="button"
+            onPress={onClose}
+            style={({ pressed }) => [styles.sheetItem, pressed && styles.rowPressed]}
+          >
+            <Text style={[base.body, { color: color.muted }]}>{cancel}</Text>
+          </Pressable>
+        </View>
+      </View>
+    </Modal>
+  );
+}
+
 export const styles = StyleSheet.create({
   titleBox: { gap: 6, paddingTop: 8, paddingBottom: 18 },
+  sheetBack: { flex: 1, backgroundColor: "rgba(36, 34, 41, 0.28)" },
+  sheet: {
+    gap: 6,
+    paddingHorizontal: space.page,
+    paddingTop: 18,
+    paddingBottom: 28,
+    backgroundColor: color.surface,
+    borderTopLeftRadius: radius.control,
+    borderTopRightRadius: radius.control,
+  },
+  sheetList: { marginTop: 8, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: color.border },
+  sheetItem: {
+    paddingVertical: 14,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: color.border,
+  },
   button: {
     minHeight: 40,
     paddingHorizontal: 14,

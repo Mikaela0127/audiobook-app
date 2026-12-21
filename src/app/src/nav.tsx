@@ -1,25 +1,30 @@
-// Navigation: three tabs (Books, Playing, Settings), and a stack inside Books
-// (library -> book -> cast / voices / reader). The Android back button pops the stack,
-// then returns to Books, then leaves the app.
+// Navigation: three bottom tabs (Shelf, Studio, Me), each with its own back stack (the rules
+// are in navstate.ts). The Android back button pops the tab's stack, returns to the shelf,
+// then leaves the app.
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { BackHandler } from "react-native";
 
 import { HttpError } from "./api";
 import { hasKey, translate } from "./i18n";
+import * as N from "./navstate";
 import type { Lang } from "./strings";
 
-export type Tab = "books" | "playing" | "settings";
-export type Route = { name: "library" } | { name: "book" | "cast" | "voices" | "reader"; id: string };
+export type { Page, Route, Tab } from "./navstate";
 
 type Nav = {
-  tab: Tab;
-  setTab: (tab: Tab) => void;
-  route: Route;
-  push: (route: Route) => void;
+  tab: N.Tab;
+  /** A tab tapped: its stack as it was left; tapped again while shown, its first page. */
+  setTab: (tab: N.Tab) => void;
+  route: N.Route;
+  /** The page back leads to within the tab; null at the tab's first page. */
+  below: N.Route | null;
+  push: (route: N.Page) => void;
   pop: () => void;
-  /** Opens a book's reader from any tab, on top of that book's page: "back" leads there. */
+  /** Opens a book's reader on the shelf, from anywhere. */
   openReader: (id: string) => void;
+  /** Opens a book's production page in Studio. */
+  openStudio: (id: string) => void;
   /** The pairing was refused (401): back to the pairing screen. */
   unpaired: () => void;
 };
@@ -27,45 +32,40 @@ type Nav = {
 const Ctx = createContext<Nav | null>(null);
 
 export function NavProvider({ children, onUnpaired }: { children: ReactNode; onUnpaired: () => void }) {
-  const [tab, setTab] = useState<Tab>("books");
-  const [stack, setStack] = useState<Route[]>([{ name: "library" }]);
-  const push = useCallback((route: Route) => {
-    setTab("books");
-    setStack((s) => [...s, route]);
-  }, []);
-  const pop = useCallback(() => setStack((s) => (s.length > 1 ? s.slice(0, -1) : s)), []);
-  const openReader = useCallback((id: string) => {
-    setTab("books");
-    setStack((s) => {
-      const top = s[s.length - 1];
-      if (top.name === "reader" && top.id === id) return s;
-      // Above the book's page if the stack has it, else the stack becomes library -> book.
-      const at = s.findIndex((r) => r.name === "book" && r.id === id);
-      const below: Route[] = at >= 0 ? s.slice(0, at + 1) : [s[0], { name: "book", id }];
-      return [...below, { name: "reader", id }];
-    });
-  }, []);
-  const shown = useRef({ tab, stack });
-  shown.current = { tab, stack };
+  const [state, setState] = useState<N.NavState>(N.initialNav);
+  const setTab = useCallback((tab: N.Tab) => setState((s) => N.selectTab(s, tab)), []);
+  const push = useCallback((route: N.Page) => setState((s) => N.push(s, route)), []);
+  const pop = useCallback(() => setState(N.pop), []);
+  const openReader = useCallback((id: string) => setState((s) => N.openReader(s, id)), []);
+  const openStudio = useCallback((id: string) => setState((s) => N.openStudio(s, id)), []);
+  const shown = useRef(state);
+  shown.current = state;
   useEffect(() => {
     // Added once and never again: listeners are asked last-added first, so one that a
     // screen adds later (the reader closes its menu or a sheet) is asked before this one.
     const sub = BackHandler.addEventListener("hardwareBackPress", () => {
-      if (shown.current.tab !== "books") {
-        setTab("books");
-        return true;
-      }
-      if (shown.current.stack.length > 1) {
-        pop();
-        return true;
-      }
-      return false;
+      // Decided on what is shown; a second press before the re-render goes one step further.
+      const next = N.back(shown.current);
+      if (!next) return false;
+      shown.current = next;
+      setState((s) => N.back(s) ?? s);
+      return true;
     });
     return () => sub.remove();
-  }, [pop]);
+  }, []);
   const value = useMemo<Nav>(
-    () => ({ tab, setTab, route: stack[stack.length - 1], push, pop, openReader, unpaired: onUnpaired }),
-    [tab, stack, push, pop, openReader, onUnpaired],
+    () => ({
+      tab: state.tab,
+      setTab,
+      route: N.top(state),
+      below: N.below(state),
+      push,
+      pop,
+      openReader,
+      openStudio,
+      unpaired: onUnpaired,
+    }),
+    [state, setTab, push, pop, openReader, openStudio, onUnpaired],
   );
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

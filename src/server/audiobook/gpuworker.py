@@ -18,7 +18,7 @@ import wave
 from . import render, voices
 from .gpu import Gpu, GpuError
 from .jobqueue import JobQueue
-from .library import BookNotFound, Library
+from .library import BookDeleting, BookNotFound, Library
 from .worker import _Lock
 
 log = logging.getLogger(__name__)
@@ -107,6 +107,22 @@ class GpuWorker:
             self._wake.clear()
 
     def _run(self, job_id: int, kind: str, book_id: str) -> None:
+        """Run a claimed job while holding its book (see Library.delete): a book being
+        deleted is not started, and a delete waits until the job has returned."""
+        try:
+            self.library.enter(book_id)
+        except BookNotFound:
+            self.queue.finish(job_id, "failed", "no_book")
+            return
+        except BookDeleting:
+            self.queue.finish(job_id, "cancelled")
+            return
+        try:
+            self._job(job_id, kind, book_id)
+        finally:
+            self.library.leave(book_id)
+
+    def _job(self, job_id: int, kind: str, book_id: str) -> None:
         try:
             book = self.library.folder(book_id)
         except BookNotFound:

@@ -44,7 +44,7 @@
   function pickLanguage() {
     try {
       const saved = localStorage.getItem(LANG_STORAGE);
-      if (saved && window.I18N[saved]) return saved;
+      if (saved && Object.hasOwn(window.I18N, saved)) return saved;
     } catch {
       /* localStorage unavailable */
     }
@@ -73,7 +73,7 @@
 
   $("#lang").addEventListener("change", () => {
     const next = $("#lang").value;
-    if (!window.I18N[next]) return;
+    if (!Object.hasOwn(window.I18N, next)) return;
     lang = next;
     try {
       localStorage.setItem(LANG_STORAGE, lang);

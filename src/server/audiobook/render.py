@@ -25,6 +25,7 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 
 from . import attribution, voices
@@ -407,6 +408,27 @@ def fixes_digest(book: Path, index: int) -> str:
     if not fixes["speakers"] and not fixes["takes"]:
         return ""
     return hashlib.sha256(json.dumps(fixes, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+
+
+def audio_overview(book: Path) -> dict:
+    """For the book list, without reading any index: how many chapters have an audio
+    index, and when the newest one was written (ISO 8601, UTC; None without audio). An
+    index whose mp3 went missing is counted too, which chapter_audio_info leaves out."""
+    folder = audio_dir(book)
+    count, newest = 0, None
+    if folder.is_dir():
+        for path in folder.glob("ch-*.json"):
+            if not re.fullmatch(r"ch-(\d{5,})\.json", path.name):
+                continue
+            try:
+                mtime = path.stat().st_mtime
+            except OSError:
+                continue  # removed meanwhile
+            count += 1
+            newest = mtime if newest is None else max(newest, mtime)
+    updated = (datetime.fromtimestamp(newest, timezone.utc).isoformat(timespec="seconds")
+               if newest is not None else None)
+    return {"chapters": count, "updated": updated}
 
 
 def chapter_audio_info(book: Path) -> dict[int, dict]:
