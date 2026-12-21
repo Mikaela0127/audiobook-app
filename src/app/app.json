@@ -2,14 +2,14 @@
   "expo": {
     "name": "Audiobooks",
     "slug": "audiobook-app",
-    "version": "0.2.0",
+    "version": "0.2.1",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "light",
     "backgroundColor": "#f7f7fa",
     "android": {
       "package": "io.github.mikaela0127.audiobooks",
-      "versionCode": 2,
+      "versionCode": 3,
       "adaptiveIcon": {
         "backgroundColor": "#f7f7fa",
         "foregroundImage": "./assets/android-icon-foreground.png"
