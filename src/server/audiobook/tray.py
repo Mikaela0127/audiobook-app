@@ -6,6 +6,8 @@ Process layout (runs in the user's interactive logon session under pythonw):
       ├─ tray icon (pystray): Open control panel · Pause/Resume rendering · Restart server · Quit
       ├─ control panel HTTP server (uvicorn on 127.0.0.1:<panel_port> in a daemon thread)
       ├─ child: python -m audiobook.serve  (tailnet HTTPS server, supervised with back-off)
+      ├─ backup thread: copies finished chapters into a folder the user picks (backup.py)
+      ├─ on-demand child: powershell, the Windows folder dialog for that folder
       └─ on-demand child: powershell ... windows\\setup-tts.ps1  (voice-model installer)
 
 Running inside the user's interactive session makes Windows Credential Manager available
@@ -17,6 +19,7 @@ panel key, access token and DeepSeek API key) are never written to ``tray.log``.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import importlib.metadata
 import logging
@@ -36,6 +39,7 @@ from typing import Any
 
 from . import auth, panel, serve, tailnet
 from .attribution import KEYRING_KEY_USER, KEYRING_SERVICE
+from .backup import Backup
 from .jobqueue import JobQueue
 
 log = logging.getLogger("audiobook.tray")
@@ -51,6 +55,36 @@ STOP_TIMEOUT_SECONDS = 10.0
 MONITOR_POLL_SECONDS = 1.0
 TAILNET_CACHE_SECONDS = 10.0
 SETUP_LOG_MAX_LINES = 500
+FOLDER_DIALOG_SECONDS = 600.0
+POWERSHELL = (Path(os.environ.get("SystemRoot") or r"C:\Windows")
+              / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe")
+
+# The folder dialog, in a process of its own (it needs a single-threaded apartment). The
+# start folder comes in and the picked one goes out as base64 of UTF-8, so no path is ever
+# part of a command and no console code page can damage it. The dialog is above the browser
+# only because its owner is a topmost window that is really shown (fully transparent).
+FOLDER_DIALOG = """
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+$utf8 = [Text.Encoding]::UTF8
+$owner = New-Object System.Windows.Forms.Form -Property @{
+  TopMost = $true; ShowInTaskbar = $false; Opacity = 0; FormBorderStyle = 'None'
+  StartPosition = 'CenterScreen'; Width = 1; Height = 1
+}
+$owner.Show()
+$owner.Activate()
+$dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+$dialog.Description = 'Audiobooks: backup folder'
+if ($env:AUDIOBOOK_START_FOLDER) {
+  try {
+    $dialog.SelectedPath = $utf8.GetString([Convert]::FromBase64String($env:AUDIOBOOK_START_FOLDER))
+  } catch { }  # a start folder it refuses: start at the top instead
+}
+if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
+  [Console]::Out.Write([Convert]::ToBase64String($utf8.GetBytes($dialog.SelectedPath)))
+}
+$owner.Close()
+"""
 
 
 def default_tts_root() -> Path:
@@ -70,6 +104,28 @@ def panel_key_path() -> Path:
 
 def _creationflags() -> int:
     return subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+
+
+def pick_folder(current: str | None) -> str | None:
+    """Show the Windows folder dialog; the folder picked, or None when cancelled."""
+    env = {**os.environ,
+           "AUDIOBOOK_START_FOLDER": base64.b64encode((current or "").encode("utf-8")).decode("ascii")}
+    try:
+        result = subprocess.run(
+            [str(POWERSHELL), "-NoProfile", "-NonInteractive", "-STA", "-EncodedCommand",
+             base64.b64encode(FOLDER_DIALOG.encode("utf-16-le")).decode("ascii")],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            timeout=FOLDER_DIALOG_SECONDS,
+            creationflags=_creationflags(),
+        )
+    except subprocess.TimeoutExpired:
+        return None  # left open: closed, as if cancelled
+    if result.returncode != 0:
+        raise OSError(f"the folder dialog ended with exit code {result.returncode}")
+    return base64.b64decode(result.stdout.strip(), validate=True).decode("utf-8") or None
 
 
 def _configure_logging(log_file: Path) -> None:
@@ -152,8 +208,8 @@ def _stop_process(proc: subprocess.Popen[Any], timeout: float = STOP_TIMEOUT_SEC
         return
     try:
         proc.terminate()
-    except OSError:
-        return
+    except OSError as exc:  # it may still be running: wait, then kill, all the same
+        log.warning("cannot terminate the server child (pid %s): %s", proc.pid, exc)
     try:
         proc.wait(timeout=timeout)
         return
@@ -561,6 +617,7 @@ def main() -> int:
     tts_dir = default_tts_root()
     supervisor: ServerSupervisor | None = None
     setup: SetupRunner | None = None
+    backup: Backup | None = None
     panel_server: Any = None
     panel_thread: threading.Thread | None = None
     stop_watcher = threading.Event()
@@ -569,6 +626,8 @@ def main() -> int:
         queue = JobQueue(state_dir / "queue.sqlite3")
         supervisor = ServerSupervisor()
         setup = SetupRunner(tts_dir)
+        if sys.platform == "win32":  # the folder dialog is Windows only
+            backup = Backup(root, pick=pick_folder)
         settings = panel.PanelSettings(
             secret=secret,
             port=port,
@@ -579,6 +638,7 @@ def main() -> int:
             supervisor=supervisor,
             setup=setup,
             tailnet_identity=cached_tailnet_identity(),
+            backup=backup,
         )
         config = uvicorn.Config(
             panel.create_panel(settings),
@@ -612,6 +672,8 @@ def main() -> int:
         key_written = True
         log.info("control panel listening on http://127.0.0.1:%d/", port)
         supervisor.start()
+        if backup is not None:
+            backup.start()
 
         url = _panel_url(port, secret)
         if _needs_initial_setup(tts_dir):
@@ -671,6 +733,8 @@ def main() -> int:
         stop_watcher.set()
         if setup is not None:
             setup.close()
+        if backup is not None:
+            backup.stop()
         if supervisor is not None:
             supervisor.close()
         if panel_server is not None:

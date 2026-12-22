@@ -4,7 +4,7 @@
 
 在自己的 GPU 电脑上，把中文小说（TXT、EPUB、DOCX、HTML 或 Markdown）制作成多角色配音的有声书：每个角色都有自己的声音，用手机即可收听。
 
-这是一个面向个人自用的单用户项目：由一台配备 NVIDIA GPU 的 Windows 笔记本完成全部运算，手机通过 [Tailscale](https://tailscale.com) 与它直接通信。除了角色分析步骤会把各章文本发送给 DeepSeek API 之外，小说文本和音频都保留在你自己的设备上。
+这是一个面向个人自用的单用户项目：由一台配备 NVIDIA GPU 的 Windows 笔记本完成全部运算，手机通过 [Tailscale](https://tailscale.com) 与它直接通信。除了角色分析步骤会把各章文本发送给 DeepSeek API，以及你把可选的备份指向会同步到云端的文件夹之外，小说文本和音频都保留在你自己的设备上。
 
 ## 工作原理
 
@@ -29,7 +29,7 @@ phone (web page or Android app) ──HTTPS over Tailscale──> laptop: FastAP
 
 | 路径 | 说明 |
 |---|---|
-| `src/server/` | Python 3.12 服务器（FastAPI、uv）：API、任务队列、角色分析、GPU 工作进程 |
+| `src/server/` | Python 3.12 服务器（FastAPI、uv）：API、任务队列、角色分析、GPU 工作进程、带本机控制面板的托盘图标 |
 | `src/server/windows/` | 笔记本端使用的防火墙规则与计划任务脚本 |
 | `src/web/` | 手机端网页界面：纯 HTML、CSS 和 JS，由服务器直接提供 |
 | `src/app/` | 使用同一套 API 的 Android 应用（Expo、TypeScript）：支持带锁屏控制的后台播放、离线下载、二维码配对 |
@@ -60,13 +60,27 @@ phone (web page or Android app) ──HTTPS over Tailscale──> laptop: FastAP
    .venv\Scripts\audiobook-token.exe new
    .venv\Scripts\python.exe -m keyring set audiobook-app deepseek-api-key
    ```
-5. 将服务器注册为登录时自动启动的计划任务，并立即启动它：
-   ```
-   powershell -NoProfile -ExecutionPolicy Bypass -File windows\register-task.ps1
-   Start-ScheduledTask audiobook-server
-   ```
+5. 启动服务器。以下两种方式任选其一，不要同时使用（会争用同一个端口）：
+   - **带托盘图标和控制面板**（下文的文件夹备份需要用到）：在 `server\` 下运行 `.venv\Scripts\pythonw.exe -m audiobook.tray`，它会启动并看护服务器。Windows 11 可能会把新图标收在 `^` 箭头里；如果没有图标，请查看 `%USERPROFILE%\audiobooks\_server\tray.log`。
+
+     要在登录时自动启动，请按 Win+R 打开 `shell:startup`，在里面创建快捷方式，目标为 `"%USERPROFILE%\tts\audiobook-app\server\.venv\Scripts\pythonw.exe" -m audiobook.tray`。
+
+     如果之前注册过计划任务，请先在管理员 PowerShell 中运行 `Stop-ScheduledTask audiobook-server` 和 `Disable-ScheduledTask audiobook-server`。
+   - **计划任务**，没有图标，登录时自动启动：
+     ```
+     powershell -NoProfile -ExecutionPolicy Bypass -File windows\register-task.ps1
+     Start-ScheduledTask audiobook-server
+     ```
 
 `audiobook-token.exe new` 会显示一个二维码。用手机扫描即可打开 `https://<laptop>.<tailnet>.ts.net:8443/` 并完成浏览器配对。之后可运行 `.venv\Scripts\audiobook-token.exe show` 再次查看。
+
+## 备份已完成的章节
+
+控制面板（右键点击托盘图标，选择“Open control panel”）可以把每个渲染完成的章节以 MP3 格式复制到你选择的文件夹。选一个由 Google Drive 桌面版、OneDrive 或 NAS 客户端同步的文件夹，备份就会自动上传，本应用不需要登录任何账号。选择文件夹之前，此功能不会启用。
+
+- 文件名格式为 `Audiobooks/<书名> [<ID>]/<序号> <章节名>.mp3`，任何播放器都能播放。
+- 每份副本都会先与原文件核对，再改为正式文件名。
+- 重新渲染的章节会替换原来的副本。在应用中删除书籍不会删除副本。备份是单向的：应用不会从中读回音频。
 
 ## Android 应用
 
@@ -83,6 +97,7 @@ phone (web page or Android app) ──HTTPS over Tailscale──> laptop: FastAP
 - 使用 Tailscale 证书提供 HTTPS，并在证书到期前自动重新获取。
 - 加入同一 tailnet 是第一道关卡，随机访问令牌是第二道关卡：令牌在笔记本上存于 Windows 凭据管理器，在手机上存于 Cookie（网页端）或 Android 密钥库（应用端）。配对二维码将令牌放在 URL 片段中，浏览器发起请求时不会发送该部分；页面读取并向服务器验证通过后，会将其从地址栏移除。
 - 上传文件限制大小且仅按纯文本读取；书籍 ID 和文件名均由服务器生成。
+- 控制面板只监听 `127.0.0.1`，并且需要每次启动时重新生成的密钥才能访问。
 - DeepSeek 密钥仅保存在笔记本上，绝不会发送到手机或写入日志。
 - 模型返回的内容一律视为不可信输入：ID、名称和标签都会经过校验与长度限制。
 
@@ -95,7 +110,7 @@ cd src/app && npm install && npm test && npx tsc --noEmit
 
 ## 当前状态
 
-单台笔记本配合单部手机的端到端流程已全部跑通：上传、角色分析、候选声音试听、章节渲染、标记句子、网页界面和 Android 应用。尚未实现：渲染速度优化以及任何多用户功能。
+单台笔记本配合单部手机的端到端流程已全部跑通：上传、角色分析、候选声音试听、章节渲染、标记句子、文件夹备份、网页界面和 Android 应用。尚未实现：渲染速度优化以及任何多用户功能。
 
 ## 许可证
 

@@ -256,6 +256,80 @@ def paragraphs(text: str) -> list[str]:
     return [p for p in (line.strip() for line in text.split("\n")) if p]
 
 
+# A paragraph longer than this is cut (see split_long). Real paragraphs stay far below it;
+# files without line breaks have one paragraph for the whole book, which no screen can draw
+# and which is too long to send for speaker labels.
+MAX_PARAGRAPH_CHARS = 2000
+_PIECE_CHARS = 500  # a cut comes at the first good place after this many characters
+_SPACES = re.compile("[ \t\u3000\u00a0]{2,}")
+_QUOTES = {"“": "”", "「": "」"}  # the pairs quotes.quote_spans knows
+_ENDS = frozenset("。！？!?…")
+_CLOSERS = frozenset("”」』’）)")
+_WEAK = frozenset("，、；：,; ")
+
+
+def _at_gaps(line: str) -> list[str]:
+    """The line cut where paragraphs were joined with their indents: two or more
+    full-width spaces, or four or more of any kind."""
+    parts, start = [], 0
+    for m in _SPACES.finditer(line):
+        if len(m.group()) >= 4 or m.group().count("\u3000") >= 2:
+            parts.append(line[start:m.start()])
+            start = m.end()
+    parts.append(line[start:])
+    # Stripped as when the text is read back: a piece of other spaces is no paragraph.
+    return [p for p in (part.strip() for part in parts) if p]
+
+
+def _at_sentences(line: str) -> list[str]:
+    """The line cut after sentences outside quotes. Only where MAX_PARAGRAPH_CHARS pass
+    without one is it cut inside a quote, at a comma, or anywhere."""
+    parts: list[str] = []
+    start = i = inside = weak = 0
+    closer = None
+    ended = False
+    while i < len(line):
+        c = line[i]
+        i += 1
+        if closer is None:
+            closer = _QUOTES.get(c)
+        elif c == closer:
+            closer = None
+        ended = c in _ENDS or (ended and c in _CLOSERS) or (c == "." and line[i:i + 1] == " ")
+        cut = 0
+        if ended and line[i:i + 1] not in _ENDS | _CLOSERS:
+            if closer is None and i - start >= _PIECE_CHARS:
+                cut = i
+            inside = i
+        elif c in _WEAK:
+            weak = i
+        if not cut and i - start >= MAX_PARAGRAPH_CHARS:
+            cut = inside or weak or i
+        if cut:
+            parts.append(line[start:cut])
+            start = i = cut
+            inside = weak = 0
+            closer, ended = None, False
+    parts.append(line[start:])
+    return [p for p in (part.strip() for part in parts) if p]
+
+
+def split_long(paras: list[str]) -> tuple[list[str], list[int]]:
+    """The paragraphs with those over MAX_PARAGRAPH_CHARS cut, and where each one starts in
+    the new list. Only spaces at the cuts are lost. For new books only: places, bookmarks
+    and audio refer to paragraph numbers."""
+    out: list[str] = []
+    first: list[int] = []
+    for para in paras:
+        first.append(len(out))
+        if len(para) <= MAX_PARAGRAPH_CHARS:
+            out.append(para)
+            continue
+        for part in _at_gaps(para):
+            out.extend([part] if len(part) <= MAX_PARAGRAPH_CHARS else _at_sentences(part))
+    return out, first
+
+
 def decode_upload(data: bytes | bytearray) -> str:
     """Bytes from the phone -> normalised text, or raise TextError."""
     if not data:

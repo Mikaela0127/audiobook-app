@@ -9,7 +9,7 @@ import { Pressable, StyleSheet, Text, View } from "react-native";
 import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { loadSession } from "./src/api";
-import { startDrive } from "./src/drive";
+import { startCloud } from "./src/cloud";
 import { I18nProvider, useI18n } from "./src/i18n";
 import { NavProvider, useNav, type Route, type Tab } from "./src/nav";
 import { TABS } from "./src/navstate";
@@ -71,8 +71,8 @@ function Root() {
 
 function Shell({ onUnpaired }: { onUnpaired: () => void }) {
   const nav = useNav();
-  // Google Drive copies: the account signed in last, if any (nothing runs without one).
-  useEffect(() => startDrive(), []);
+  // An add-on's cloud copies, if it was built with one.
+  useEffect(() => startCloud(), []);
   // The reader has the screen to itself: no now-playing bar, no tabs.
   if (nav.route.name === "reader") return <ReaderScreen key={nav.route.id} id={nav.route.id} />;
   return (

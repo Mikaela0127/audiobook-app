@@ -1,6 +1,6 @@
 {
   "name": "audiobook-app",
-  "version": "0.2.2",
+  "version": "0.2.5",
   "license": "MIT",
   "private": true,
   "main": "index.ts",
@@ -12,7 +12,6 @@
   },
   "dependencies": {
     "@react-native-async-storage/async-storage": "2.2.0",
-    "@react-native-google-signin/google-signin": "^17.0.0",
     "expo": "~58.1.4",
     "expo-asset": "~58.0.21",
     "expo-audio": "~58.0.12",

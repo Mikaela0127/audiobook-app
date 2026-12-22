@@ -295,7 +295,9 @@
     renderModelPresence($("#tts-design"), Boolean(tts.design));
     syncSetupStateFromStatus(data.setup || "idle");
 
-    // Card 5: Server controls & log refresh when state transition occurs
+    renderBackup(data.backup);
+
+    // Card 6: Server controls & log refresh when state transition occurs
     $("#srv-start").disabled = srvState === "running" || srvState === "starting";
     $("#srv-stop").disabled = srvState === "stopped";
     $("#srv-restart").disabled = false;
@@ -305,6 +307,45 @@
       lastServerKey = serverKey;
       loadLog();
     }
+  }
+
+  // Card 5: Backup folder
+  function renderBackup(backup) {
+    $("#card-backup").hidden = !backup;
+    if (!backup) return;
+    const badge = $("#backup-badge");
+    badge.textContent = backup.on ? t("backupOn") : t("backupOff");
+    badge.classList.toggle("ok", Boolean(backup.on));
+
+    const line = $("#backup-folder");
+    line.textContent = "";
+    line.hidden = !backup.folder;
+    if (backup.folder) {
+      const code = document.createElement("code");
+      code.textContent = backup.folder;
+      line.appendChild(code);
+    }
+
+    const counted = backup.on && typeof backup.total === "number";
+    const count = $("#backup-count");
+    count.hidden = !counted;
+    if (counted) {
+      const done = backup.copied >= backup.total;
+      count.textContent = t(backup.running ? "backupCopying" : done ? "backupUpToDate" : "backupCopied",
+        { n: backup.copied, total: backup.total });
+    }
+
+    const choose = $("#backup-choose");
+    choose.textContent = backup.choosing ? t("backupChoosing") : t(backup.folder ? "backupChange" : "backupChoose");
+    choose.disabled = Boolean(backup.choosing);
+    choose.classList.toggle("plain", Boolean(backup.folder));
+    $("#backup-on").hidden = Boolean(backup.on) || !backup.folder;
+    $("#backup-copy").hidden = !backup.on;
+    $("#backup-copy").disabled = Boolean(backup.running);
+    $("#backup-off").hidden = !backup.on;
+
+    const error = backup.choose_error || (backup.on ? backup.error : null);
+    setMsg($("#backup-msg"), error ? errorText({ code: error }) : "");
   }
 
   function renderModelPresence(el, present) {
@@ -577,6 +618,21 @@
       updateInstallButtonState();
     }
   });
+
+  for (const action of ["choose", "on", "copy", "off"]) {
+    const btn = $("#backup-" + action);
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      try {
+        await request("/api/backup", { method: "POST", body: { action } });
+        btn.disabled = false;
+        await loadStatus();
+      } catch (err) {
+        btn.disabled = false;
+        if (err.status !== 401) setMsg($("#backup-msg"), errorText(err));
+      }
+    });
+  }
 
   async function serverAction(action) {
     setMsg($("#server-msg"), "");

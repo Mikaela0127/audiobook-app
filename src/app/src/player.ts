@@ -14,8 +14,8 @@ import { AppState } from "react-native";
 import { useRef, useSyncExternalStore } from "react";
 
 import { api, authHeaders, HttpError, url } from "./api";
+import { fetchAheadFromCloud, fetchFromCloud, onCloud, setPlayingHere } from "./cloud";
 import { autoDownload, localChapter, playableIndexes } from "./downloads";
-import { fetchAheadFromDrive, fetchFromDrive, onDrive, setPlayingHere } from "./drive";
 import {
   lasting,
   lineAfter,
@@ -85,6 +85,7 @@ const PUSH_EVERY_MS = 30_000; // the laptop hears of the position this often whi
 const POLL_MS = 5000;
 const WAIT_MS = 15_000; // how often a chapter being rendered is asked after, to go on to it
 const BOOK_TIMEOUT_MS = 8000; // the next chapter waits for the chapter list no longer than this
+const SPARE_WAIT_MS = 4000; // a chapter that plays without the laptop waits this long for it
 const JUMP_HOLD_MS = 400;
 const SAME_SPOT_S = 0.5; // a silent player this close to the time it stored has not moved
 const RATE_KEY = "rate";
@@ -122,7 +123,7 @@ let chapterTitle: (c: Chapter) => string = (c) => c.title;
 // `done`: settles when that open has, opened or not.
 let opening: { seq: number; id: string; index: number; done: Promise<void> } | null = null;
 
-// Freeing space on Drive's behalf leaves alone the MP3 the player has open, or is opening:
+// Freeing space (cloud.tsx) leaves alone the MP3 the player has open, or is opening:
 // the player reopens a file by its path on a seek.
 setPlayingHere((id, index) => {
   const now = state.now;
@@ -361,7 +362,7 @@ async function finished() {
       try {
         return void (await openChapter(now.book, next.index, { autoplay: !rest }));
       } catch (err) {
-        // It could not be opened after all (a chapter freed to Google Drive that could not
+        // It could not be opened after all (a chapter kept only in the cloud that could not
         // be fetched back, the laptop gone meanwhile): held below, saying why.
         const why = err instanceof HttpError ? openFailure(err.code) : null;
         if (!why) throw err;
@@ -547,12 +548,15 @@ async function openIn(
   let lines: Lines;
   let offline = false;
   try {
-    lines = await api<Lines>(`/api/books/${book.id}/chapters/${index}/lines`);
+    // A chapter that plays without the laptop does not wait long for it: turned off, it
+    // answers nothing at all, and every chapter would start after the full wait.
+    const spare = local !== null || onCloud(book.id, index);
+    lines = await api<Lines>(`/api/books/${book.id}/chapters/${index}/lines`, spare ? { timeoutMs: SPARE_WAIT_MS } : {});
   } catch (err) {
     if (!(err instanceof HttpError) || err.code !== "network") throw err;
-    // The laptop cannot be reached: the copy on the phone, else one freed to Google Drive
-    // (fetched back here; a failure says why, as HttpError(0, "drive_…")).
-    if (!local && onDrive(book.id, index)) local = await fetchFromDrive(book.id, index);
+    // The laptop cannot be reached: the copy on the phone, else one kept only in
+    // the cloud (fetched back here; a failure says why, as HttpError(0, <why>)).
+    if (!local && onCloud(book.id, index)) local = await fetchFromCloud(book.id, index);
     if (!local) throw err;
     lines = local.lines;
     offline = true;
@@ -579,7 +583,7 @@ async function openIn(
   // (unless nothing plays here: the next chapter's opening, or the hold there, says where).
   if (!onward && (opts.at !== undefined || !pos || pos.chapter !== index)) place(now, at, true).catch(() => {});
   if (!offline) autoDownload(book, index).catch(() => {});
-  else fetchAheadFromDrive(book, index).catch(() => {}); // chapters freed to Drive come back
+  else fetchAheadFromCloud(book, index).catch(() => {}); // chapters kept only in the cloud come back
   restore = { seq: my, at, play: Boolean(opts.autoplay) && !onward };
   p.replace(useLocal ? { uri: local!.uri } : streamSource(book.id, index, lines.signature));
   p.setActiveForLockScreen(

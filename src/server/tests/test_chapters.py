@@ -395,3 +395,16 @@ def test_repeated_heading_with_a_question_mark():
 def test_name_only_in_the_first_print():
     paras = ["第1章 雾", "一。", "2.第2章 港", "第2章", "二。"]
     assert [(c.title, paras[c.start:c.end]) for c in split_chapters(paras)] == [("第1章 雾", ["一。"]), ("第2章 港", ["二。"])]
+
+
+def test_a_new_book_without_line_breaks_gets_paragraphs(tmp_path):
+    from audiobook.library import Library
+
+    long = "雾很大，他没有回头。" * 400
+    library = Library(tmp_path)
+    book_id = library.create(f"第一章 雾\n{long}\n第二章 港\n一。\n", "书", [(0, "第一章 雾"), (2, "第二章 港")])
+    chapters = library.chapters(book_id)
+    assert [c.title for c in chapters] == ["第一章 雾", "第二章 港"]
+    paras = paragraphs((library.folder(book_id) / "source.txt").read_text("utf-8"))
+    assert "".join(paras[chapters[0].start:chapters[0].end]) == long
+    assert max(map(len, paras)) <= 2000 and paras[chapters[1].start:chapters[1].end] == ["一。"]

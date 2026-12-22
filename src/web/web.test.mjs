@@ -82,6 +82,13 @@ test("a reader move made before the laptop answered does not beat the laptop's n
   assert.equal(L.reconcilePlaces(none, none, { reading: null, listening: null }).reading, none.reading);
 });
 
+test("an early move stands over a newer laptop place only when it left the paragraph", () => {
+  const opened = { chapter: 1, paragraph: 1, offset: 4 };
+  assert.equal(L.earlyMoveStands(opened, { chapter: 1, paragraph: 1, offset: 60 }), false);
+  assert.equal(L.earlyMoveStands(opened, { chapter: 1, paragraph: 2, offset: 0 }), true);
+  assert.equal(L.earlyMoveStands(opened, { chapter: 5, paragraph: 1, offset: 4 }), true);
+});
+
 test("an exchange answers for the reading place unless it moved while the request was out", () => {
   // A reader opened early at a place stamped 100; the listening place moves (seconds
   // are saved) while the first request is out, so the run goes on to a second round.

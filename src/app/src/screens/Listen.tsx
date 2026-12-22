@@ -495,8 +495,8 @@ export function AudioCard({ look, held, name, book, onStudio }: CardProps) {
               ? t("audioApproval")
               : st.kind === "offline"
                 ? t("audioOffline", { name })
-                : st.kind === "drive"
-                  ? t("audioDrive", { name, why: errorText(lang, new HttpError(0, st.code)) })
+                : st.kind === "cloud"
+                  ? t("audioCloud", { name, why: errorText(lang, new HttpError(0, st.code)) })
                   : t("audioUnrendered", { name });
   const cost = st.kind === "unanalysed" && book ? analysisCost(book) : null;
   return (

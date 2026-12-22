@@ -114,6 +114,23 @@
       <pre id="setup-log" class="log" hidden></pre>
     </section>
 
+    <section id="card-backup" class="card" hidden>
+      <div class="card-head">
+        <h2 data-i18n="backupTitle"></h2>
+        <span id="backup-badge" class="tag"></span>
+      </div>
+      <p class="muted small" data-i18n="backupHelp"></p>
+      <p id="backup-folder"></p>
+      <p id="backup-count" class="muted small" hidden></p>
+      <div class="actions">
+        <button type="button" id="backup-choose"></button>
+        <button type="button" id="backup-on" data-i18n="backupTurnOn" hidden></button>
+        <button type="button" id="backup-copy" class="plain" data-i18n="backupCopyNow" hidden></button>
+        <button type="button" id="backup-off" class="plain" data-i18n="backupTurnOff" hidden></button>
+      </div>
+      <p id="backup-msg" class="msg warn" role="status" hidden></p>
+    </section>
+
     <section id="card-server" class="card">
       <div class="card-head">
         <h2 data-i18n="serverCardTitle"></h2>

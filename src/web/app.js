@@ -90,6 +90,11 @@ const Logic = (() => {
   const readerMovedPlaces = (prev, place, now, early) =>
     movedPlaces(prev, "reading", { ...place, seconds: null }, early ? 0 : now);
 
+  // Whether an early move stands although the laptop has a newer place (as reader.ts): one
+  // out of the paragraph the reader opened at (`opened`) is the user's own; a smaller one
+  // gives way, and the reader goes to the laptop's place.
+  const earlyMoveStands = (opened, early) => early.chapter !== opened.chapter || early.paragraph !== opened.paragraph;
+
   // What a POST to /places carries: the places the laptop has not seen. null: nothing.
   function placesToSend(places, only = PLACE_NAMES) {
     const out = {};
@@ -1090,6 +1095,7 @@ const Logic = (() => {
     storedPlaces,
     movedPlaces,
     readerMovedPlaces,
+    earlyMoveStands,
     placesToSend,
     reconcilePlaces,
     answeredFor,
@@ -1211,6 +1217,7 @@ function startPage() {
     storedPlaces,
     movedPlaces,
     readerMovedPlaces,
+    earlyMoveStands,
     placesToSend,
     reconcilePlaces,
     answeredFor,
@@ -1654,8 +1661,9 @@ function startPage() {
   // The laptop's reading place is known to reader `r` (an exchange answered for it while
   // `r` was early, or the run under way when it opened ended; `ok` false: it failed).
   // Once per opening: early moves end, and a newer reading place the laptop gave goes on
-  // screen, unless the user has moved since. A move made early lost to it on the laptop
-  // when the laptop's is newer than where the reader opened: the reader goes there too.
+  // screen, unless the user has moved since. A move made early has lost to it: a small one
+  // stays lost and the reader goes there; one out of the paragraph the reader opened at is
+  // stored again, now with the present time, so it stands.
   function readingHeard(r, ok) {
     if (r !== reader || r.heard) return;
     r.heard = true;
@@ -1663,7 +1671,13 @@ function startPage() {
     if (!ok || (r.moved && !r.earlyMoved) || following()) return;
     const p = getPlaces(r.id).reading;
     const here = r.place;
-    if (p && (p.chapter !== here.chapter || p.paragraph !== here.paragraph || p.offset !== here.offset)) openAt(p);
+    if (!p || (p.chapter === here.chapter && p.paragraph === here.paragraph && p.offset === here.offset)) return;
+    if (r.earlyMoved && r.start.every((s) => earlyMoveStands(s, here))) {
+      setPlace(r.id, "reading", { ...here, seconds: null });
+      syncSoon(r.id);
+      return;
+    }
+    openAt(p);
   }
 
   // When each book was last opened in this browser, for the shelf.
@@ -3381,11 +3395,11 @@ function startPage() {
     reader.moved = true;
     reader.place = placeNow();
     ownTop = stage.scrollTop;
+    if (reader.early) reader.earlyMoved = true; // also when it came back to the place held
     const { id, place } = reader;
     const held = getPlaces(id).reading;
     if (!held || held.chapter !== place.chapter || held.paragraph !== place.paragraph || held.offset !== place.offset) {
       // Before the laptop's places came, a move does not outrank a newer one it holds.
-      if (reader.early) reader.earlyMoved = true;
       putPlaces(id, readerMovedPlaces(getPlaces(id), place, Date.now(), reader.early));
       syncSoon(id);
     }
@@ -3889,8 +3903,11 @@ function startPage() {
   function openAt(place) {
     clearTimeout(restTimer);
     restTimer = null;
-    showPlace(pullIn(reader.text.chapters, place));
-    reader.place = placeNow();
+    const { chapter, paragraph, offset } = pullIn(reader.text.chapters, place);
+    showPlace({ chapter, paragraph, offset });
+    // The place asked for, not the start of its page: laid out anew (right after the first
+    // opening, say), the page with this very character is shown again.
+    reader.place = { chapter, paragraph, offset };
     showChrome();
   }
 
@@ -3938,6 +3955,9 @@ function startPage() {
     const places = getPlaces(id);
     const first = { chapter: text.chapters[0].index, paragraph: 0, offset: 0 };
     openAt((atVoice ? places.listening : places.reading || places.listening) || first);
+    // What an early move is measured from: the place, and the start of the page it is on
+    // (moves are stored as page starts, which may lie in the paragraph before).
+    opened.start = [opened.place, placeNow()];
     // The book is being heard: follow the voice when it is on screen (or when asked to
     // go to it), else offer the way back to it.
     if (L && L.id === id) {

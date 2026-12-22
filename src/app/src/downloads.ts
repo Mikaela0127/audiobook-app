@@ -6,8 +6,7 @@
 //   <documents>/books/<book id>/ch-<i>.mp3      a chapter's audio
 //   <documents>/books/<book id>/ch-<i>.json     its lines (runs, names); written after the
 //                                               MP3, so a .json always matches its .mp3
-//   <documents>/books/<book id>/drive.json      its copies on Google Drive (drive.ts); a
-//                                               chapter freed to Drive keeps its .json only
+// With an add-on (cloud.tsx), a chapter kept only in the cloud has its .json here alone.
 // App-private storage: other apps cannot read it, and Android backup is off (app.json).
 import { Directory, File, Paths } from "expo-file-system";
 import { useSyncExternalStore } from "react";
@@ -109,21 +108,21 @@ export function localIndexes(id: string): Set<number> {
   return out;
 }
 
-// Chapters that can be played here besides those on the phone: the ones freed to Google
-// Drive (drive.ts sets this; it is empty when not signed in).
+// Chapters that can be played here besides those on the phone: the ones kept
+// only in the cloud (an add-on sets this).
 let extraPlayable: (id: string) => Set<number> = () => new Set();
 
 export function setExtraPlayable(fn: (id: string) => Set<number>): void {
   extraPlayable = fn;
 }
 
-/** Chapters that play without the laptop: on the phone, or fetched back from Drive. */
+/** Chapters that play without the laptop: on the phone, or fetched back from the cloud. */
 export function playableIndexes(id: string): Set<number> {
   const out = localIndexes(id);
   try {
     for (const i of extraPlayable(id)) out.add(i);
   } catch {
-    // Drive's records cannot be read: the phone's chapters only
+    // the add-on's records cannot be read: the phone's chapters only
   }
   return out;
 }
@@ -234,7 +233,7 @@ export function downloadingBook(): string | null {
   return progress?.running ? progress.bookId : null;
 }
 
-// Called after each chapter that arrived from the laptop (drive.ts: copy it to Drive).
+// Called after each chapter that arrived from the laptop (an add-on copies it).
 let afterChapter: () => void = () => {};
 
 export function setAfterDownload(fn: () => void): void {
@@ -344,7 +343,7 @@ export async function download(book: BookSnapshot, chapters: Chapter[], opts: { 
       try {
         afterChapter();
       } catch {
-        // the Drive copy is not the download's concern
+        // the cloud copy is not the download's concern
       }
       setProgress({ bookId: book.id, done, total: chapters.length, error: null, running: true });
     }

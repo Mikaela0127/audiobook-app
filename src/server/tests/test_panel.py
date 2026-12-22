@@ -229,3 +229,50 @@ def test_short_secret_is_refused(tmp_path):
                             server_port=8443, version="x", supervisor=FakeSupervisor(),
                             setup=FakeSetup(), tailnet_identity=lambda: ("a", "b"),
                             keyring_get=lambda *a: None, keyring_set=lambda *a: None)
+
+
+def test_backup_actions(tmp_path):
+    from audiobook.backup import BackupError
+
+    class FakeBackup:
+        calls, open = [], False
+
+        def status(self):
+            return {"on": False}
+
+        def choose(self):
+            return not self.open
+
+        def turn_on(self):
+            raise BackupError("folder_missing")
+
+        def turn_off(self):
+            self.calls.append("off")
+
+        def wake(self):
+            self.calls.append("copy")
+
+    fake = FakeBackup()
+    settings = panel.PanelSettings(
+        secret=SECRET, port=PORT, root=tmp_path / "books", tts_root=tmp_path / "tts",
+        server_port=8443, version="0.2.0", supervisor=FakeSupervisor(), setup=FakeSetup(),
+        tailnet_identity=lambda: ("laptop.example.ts.net", "100.101.102.103"),
+        keyring_get=lambda *a: None, keyring_set=lambda *a: None, backup=fake)
+    client = TestClient(panel.create_panel(settings), base_url=f"http://{HOST}")
+    assert get(client, "/api/status").json()["backup"] == {"on": False}
+    assert post(client, "/api/backup", {"action": "choose"}).status_code == 204
+    fake.open = True
+    assert post(client, "/api/backup", {"action": "choose"}).json() == {"error": "dialog_open"}
+    assert post(client, "/api/backup", {"action": "on"}).json() == {"error": "folder_missing"}
+    for action in ("off", "copy"):
+        assert post(client, "/api/backup", {"action": action}).status_code == 204
+    assert fake.calls == ["off", "copy"]
+    # A path from the page is never taken.
+    assert post(client, "/api/backup", {"folder": "/tmp"}).status_code == 400
+    assert client.post("/api/backup", json={"action": "off"}).status_code == 401
+
+
+def test_backup_without_a_tray(env):
+    client, *_ = env
+    assert get(client, "/api/status").json()["backup"] is None
+    assert post(client, "/api/backup", {"action": "choose"}).status_code == 400

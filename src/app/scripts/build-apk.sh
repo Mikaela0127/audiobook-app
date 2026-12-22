@@ -6,7 +6,7 @@
 # an external disk image that this script mounts when needed.
 #
 # Runs in the build folder outside iCloud (scripts/sync.sh copies the source there first).
-# Usage: src/app/scripts/build-apk.sh
+# Usage: src/app/scripts/build-apk.sh [add-on]   (see sync.sh)
 # Output: <build folder>/android/app/build/outputs/apk/release/app-release.apk
 set -euo pipefail
 
@@ -48,11 +48,11 @@ if [ -n "${GRADLE_USER_HOME:-}" ]; then
   export GRADLE_USER_HOME
 fi
 
-"$HERE/sync.sh"
-cd "${APP_BUILD_DIR:-$HOME/.cache/audiobook-app/app-build}"
+"$HERE/sync.sh" "$@"
+cd "${APP_BUILD_DIR:-$HOME/.cache/audiobook-app/app-build}${1:+-$1}"
 
 if [ ! -d node_modules ]; then
-  echo "node_modules is missing. Run npm install (or npm ci) first." >&2
+  echo "node_modules is missing. Run npm install in $PWD first." >&2
   exit 1
 fi
 

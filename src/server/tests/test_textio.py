@@ -1,11 +1,12 @@
 """Decoding and normalising uploads."""
 
 import codecs
+import time
 import unicodedata
 
 import pytest
 
-from audiobook.textio import TextError, clean_title, decode_upload
+from audiobook.textio import MAX_PARAGRAPH_CHARS, TextError, clean_title, decode_upload, split_long
 
 SAMPLE = "第一章 开端\n他走进房间。\n"
 
@@ -227,3 +228,59 @@ def test_too_many_lines_rejected_before_normalising(monkeypatch):
     with pytest.raises(TextError) as info:
         decode_upload(b"a\r" * 10)  # CR-only line endings count too
     assert info.value.code == "too_many_lines"
+
+
+SENTENCE = "雾很大，他没有回头，只是把灯放在了门口。"
+
+
+def joined(parts):
+    return "".join("".join(parts).split())
+
+
+def test_ordinary_paragraphs_are_not_cut():
+    paras = ["第一章", "雾" * MAX_PARAGRAPH_CHARS, SENTENCE]
+    assert split_long(paras) == (paras, [0, 1, 2])
+
+
+def test_a_book_without_line_breaks_is_cut_after_sentences():
+    text = SENTENCE * 400
+    parts, first = split_long(["序", text, "完"])
+    assert (first[0], first[1], parts[first[2]]) == (0, 1, "完")
+    assert "".join(parts[1:-1]) == text
+    assert all(len(p) <= MAX_PARAGRAPH_CHARS and p.endswith("。") for p in parts[1:-1])
+
+
+def test_joined_paragraphs_are_cut_at_their_indents():
+    text = "\u3000\u3000".join(["第一章 雾港", SENTENCE * 60, "第二章 来信", SENTENCE * 60])
+    assert split_long([text])[0][0] == "第一章 雾港"
+    assert "第二章 来信" in split_long([text])[0]
+
+
+def test_a_quote_is_not_cut_and_its_marks_stay_with_it():
+    quote = "他说：“" + SENTENCE * 40 + "”"
+    parts, _ = split_long([SENTENCE * 30 + quote + SENTENCE * 80])
+    assert all(p.count("“") == p.count("”") for p in parts)
+    assert joined(parts) == SENTENCE * 30 + quote + SENTENCE * 80
+
+
+@pytest.mark.parametrize("text", [
+    "雾" * 9000, "雾，" * 4500, "“" + SENTENCE * 400, "fog " * 3000 + ".", "……" * 4000, "\u3000 " * 5000 + "雾" * 3000 + "\u3000 " * 9])
+def test_text_without_a_good_place_is_cut_all_the_same(text):
+    parts, _ = split_long([text])
+    assert joined(parts) == "".join(text.split())
+    assert all(0 < len(p) <= MAX_PARAGRAPH_CHARS for p in parts)
+
+
+def test_cutting_takes_time_in_proportion_to_the_text():
+    start = time.perf_counter()
+    split_long(["“" + "雾" * 1_000_000, "\u3000 " * 500_000 + "雾" * 1_000_000, "“雾。" * 400_000])
+    assert time.perf_counter() - start < 10
+
+
+def test_split_long_pieces_read_back_as_the_same_paragraphs():
+    # Other Unicode spaces between two indents are no paragraph of their own: they would
+    # vanish when the text is read back, and every later number would be off by one.
+    line = "a" * 1000 + "\u3000\u3000\u2003\u3000\u3000" + "\u2003" + "b" * 1001
+    out, first = split_long([line, "end"])
+    assert out == [p.strip() for p in out if p.strip()]
+    assert out[first[1]] == "end" and first[1] == 2

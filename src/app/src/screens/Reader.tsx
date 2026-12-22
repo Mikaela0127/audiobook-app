@@ -462,7 +462,7 @@ function Reading({ id, text, start, systemDark }: ReadingProps) {
   useEffect(() => {
     const refresh = () => {
       try {
-        setHave(playableIndexes(id)); // on the phone, or freed to Google Drive
+        setHave(playableIndexes(id)); // on the phone, or in the cloud
       } catch {
         setHave(new Set());
       }

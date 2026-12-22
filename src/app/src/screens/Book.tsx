@@ -22,8 +22,7 @@ import {
   useDownloads,
   type BookSnapshot,
 } from "../downloads";
-import { driveIndexes } from "../drive";
-import { useDriveAuth } from "../driveAuth";
+import { askFreeUp, cloudIndexes, useCloudSignedIn } from "../cloud";
 import { clock, playable } from "../format";
 import { useI18n } from "../i18n";
 import { errorText, isNetwork, isUnauthorised, useNav } from "../nav";
@@ -36,7 +35,6 @@ import { color, space } from "../theme";
 import type { Book, Chapter } from "../types";
 import { Body, Button, Card, CardHead, Link, Loading, Muted, Progress, Row, Title, Warn } from "../ui";
 import { useRemote } from "../useRemote";
-import { askFreeUp } from "./DriveCard";
 import { useStageText } from "./Studio";
 
 type Data = { book: Book };
@@ -92,8 +90,8 @@ export function BookScreen({ id }: { id: string }) {
   }, [id, fresh]);
   const [snapshot, setSnapshot] = useState<BookSnapshot | null>(null);
   const [have, setHave] = useState<Set<number>>(new Set());
-  const [freed, setFreed] = useState<Set<number>>(new Set()); // on Drive only: plays from there
-  const account = useDriveAuth().email;
+  const [freed, setFreed] = useState<Set<number>>(new Set()); // in the cloud only: plays from there
+  const signedIn = useCloudSignedIn();
   const [playError, setPlayError] = useState("");
   const [nextError, setNextError] = useState("");
   const chapterName = useChapterName();
@@ -101,7 +99,7 @@ export function BookScreen({ id }: { id: string }) {
     const refresh = () => {
       setHave(localIndexes(id));
       try {
-        setFreed(driveIndexes(id));
+        setFreed(cloudIndexes(id));
       } catch {
         setFreed(new Set());
       }
@@ -109,7 +107,7 @@ export function BookScreen({ id }: { id: string }) {
     };
     refresh();
     return onLocalChange(refresh);
-  }, [id, account]);
+  }, [id, signedIn]);
 
   const offline = isNetwork(remote.error);
   const stored: BookSnapshot | null = remote.data?.book ?? snapshot;
@@ -161,7 +159,7 @@ export function BookScreen({ id }: { id: string }) {
         <Title meta={t("chapterCount", { n: fmt(stored.chapters.length) })}>{stored.title}</Title>
         <Warn>{t("offlineBook")}</Warn>
         <Button label={t("retry")} onPress={remote.reload} style={styles.left} />
-        {account && have.size > 0 ? <Link label={t("driveFree")} onPress={() => askFreeUp(lang, [id])} /> : null}
+        {signedIn && have.size > 0 ? <Link label={t("cloudFree")} onPress={() => askFreeUp(lang, [id])} /> : null}
         {resume(stored, (c) => have.has(c.index) || freed.has(c.index))}
         {hasText ? read(stored) : null}
         {hasText ? <Muted>{t("textOnPhone")}</Muted> : null}
@@ -291,7 +289,7 @@ export function ErrorBox({ error, reload }: { error: unknown; reload: () => Prom
 
 function Downloads({ book, have, hasText }: { book: Book; have: Set<number>; hasText: boolean }) {
   const { t, fmt, lang } = useI18n();
-  const signedIn = Boolean(useDriveAuth().email);
+  const signedIn = useCloudSignedIn();
   const progress = useDownloads();
   const [stale, setStale] = useState<Chapter[]>([]);
   const mine = progress?.bookId === book.id ? progress : null;
@@ -333,7 +331,7 @@ function Downloads({ book, have, hasText }: { book: Book; have: Set<number>; has
             />
           ) : null}
           {have.size > 0 && signedIn ? (
-            <Link label={t("driveFree")} onPress={() => askFreeUp(lang, [book.id])} />
+            <Link label={t("cloudFree")} onPress={() => askFreeUp(lang, [book.id])} />
           ) : null}
           {have.size > 0 ? (
             <Link

@@ -1,5 +1,5 @@
 // Me: the laptop this phone is paired with (and unpairing), language, fetching chapters
-// ahead, what is downloaded on the phone (and freed to Google Drive), the Drive copies,
+// ahead, what is downloaded on the phone (and freed to a cloud copy), the cloud copies,
 // the laptop's trash, and the version.
 import Constants from "expo-constants";
 import { useEffect, useState } from "react";
@@ -14,8 +14,7 @@ import {
   setAutoDownload,
   type BookSnapshot,
 } from "../downloads";
-import { driveIndexes } from "../drive";
-import { useDriveAuth } from "../driveAuth";
+import { askFreeUp, CloudCard, cloudIndexes, useCloudSignedIn } from "../cloud";
 import { bytes } from "../format";
 import { useI18n } from "../i18n";
 import { AUTO_CHOICES } from "../offline";
@@ -23,20 +22,19 @@ import { stop } from "../player";
 import { LANG_NAMES, LANGS, type Lang } from "../strings";
 import { space } from "../theme";
 import { Body, Card, CardHead, Link, Muted, Row, Segmented, Title } from "../ui";
-import { askFreeUp, DriveCard } from "./DriveCard";
 import { TrashCard } from "./Trash";
 
 export function MeScreen({ onUnpaired }: { onUnpaired: () => void }) {
   const { t, fmt, lang, setLang } = useI18n();
   const [local, setLocal] = useState<{ book: BookSnapshot; chapters: number; bytes: number; freed: number }[]>([]);
-  const signedIn = Boolean(useDriveAuth().email);
+  const signedIn = useCloudSignedIn();
   const [auto, setAuto] = useState<number | null>(null);
   useEffect(() => {
-    // Books with audio here or freed to Drive: a book's text and cast alone are not listed
+    // Books with audio here or kept only in the cloud: a book's text and cast alone are not listed
     // (they are small).
     const freedOf = (id: string) => {
       try {
-        return driveIndexes(id, true).size;
+        return cloudIndexes(id, true).size;
       } catch {
         return 0;
       }
@@ -115,11 +113,11 @@ export function MeScreen({ onUnpaired }: { onUnpaired: () => void }) {
                     <Body>{book.title}</Body>
                     <Muted>
                       {t("chapterCount", { n: fmt(chapters) })} · {bytes(size, lang)}
-                      {freed > 0 ? ` · ${t("driveFreedCount", { n: fmt(freed) })}` : ""}
+                      {freed > 0 ? ` · ${t("cloudOnlyCount", { n: fmt(freed) })}` : ""}
                     </Muted>
                   </View>
                   {signedIn && chapters > 0 ? (
-                    <Link label={t("driveFreeShort")} onPress={() => askFreeUp(lang, [book.id])} />
+                    <Link label={t("cloudFreeShort")} onPress={() => askFreeUp(lang, [book.id])} />
                   ) : null}
                   <Link
                     label={t("remove")}
@@ -136,7 +134,7 @@ export function MeScreen({ onUnpaired }: { onUnpaired: () => void }) {
           </>
         )}
       </Card>
-      <DriveCard bookIds={local.filter((l) => l.chapters > 0).map((l) => l.book.id)} />
+      <CloudCard bookIds={local.filter((l) => l.chapters > 0).map((l) => l.book.id)} />
       <TrashCard />
       <Card>
         <CardHead title={t("meAbout")} />

@@ -481,7 +481,7 @@ export type AudioState =
   | { kind: "play" }
   | { kind: "empty" } // rendered, nothing to read: passed over
   | { kind: "offline" } // not on the phone, and the laptop cannot be reached
-  | { kind: "drive"; code: string } // freed to Google Drive, and fetching it back failed (why)
+  | { kind: "cloud"; code: string } // kept only in the cloud (an add-on), and fetching it back failed (why)
   | { kind: "rendering" } // waits, and goes on by itself
   | { kind: "queued" } // the same
   | { kind: "analysing" } // its cast is being worked out
@@ -520,12 +520,12 @@ export function audioState(
 
 /**
  * Why a chapter that should have played could not be opened, as a hold, from the error's
- * code: a Drive fetch that failed ("drive_…") says why; an unreachable laptop is
+ * code: an add-on's fetch that failed ("drive_…") says why; an unreachable laptop is
  * "offline". Null: any other failure (not held).
  */
 export function openFailure(code: unknown): AudioState | null {
   if (typeof code !== "string") return null;
-  if (/^drive_[a-z_]+$/.test(code)) return { kind: "drive", code };
+  if (/^drive_[a-z_]+$/.test(code)) return { kind: "cloud", code };
   if (code === "network") return { kind: "offline" };
   return null;
 }

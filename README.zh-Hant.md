@@ -4,7 +4,7 @@
 
 在自己的 GPU 電腦上，把中文小說（TXT、EPUB、DOCX、HTML 或 Markdown）製作成多角色配音的有聲書：每個角色都有自己的聲音，用手機即可收聽。
 
-這是一個供個人自用的單使用者專案：由一台配備 NVIDIA GPU 的 Windows 筆電負責所有運算，手機透過 [Tailscale](https://tailscale.com) 直接與它連線。除了角色分析步驟會將各章文字傳送至 DeepSeek API 之外，書籍文字與音訊都保留在你自己的裝置上。
+這是一個供個人自用的單使用者專案：由一台配備 NVIDIA GPU 的 Windows 筆電負責所有運算，手機透過 [Tailscale](https://tailscale.com) 直接與它連線。除了角色分析步驟會將各章文字傳送至 DeepSeek API，以及你把選用的備份指向會同步到雲端的資料夾之外，書籍文字與音訊都保留在你自己的裝置上。
 
 ## 運作方式
 
@@ -29,7 +29,7 @@ phone (web page or Android app) ──HTTPS over Tailscale──> laptop: FastAP
 
 | 路徑 | 說明 |
 |---|---|
-| `src/server/` | Python 3.12 伺服器（FastAPI、uv）：API、工作佇列、角色分析、GPU 工作行程 |
+| `src/server/` | Python 3.12 伺服器（FastAPI、uv）：API、工作佇列、角色分析、GPU 工作行程、附本機控制面板的系統匣圖示 |
 | `src/server/windows/` | 筆電端使用的防火牆規則與排程工作指令碼 |
 | `src/web/` | 手機端網頁介面：純 HTML、CSS 與 JS，由伺服器直接提供 |
 | `src/app/` | 使用同一套 API 的 Android 應用程式（Expo、TypeScript）：支援含鎖定畫面控制的背景播放、離線下載、QR 碼配對 |
@@ -60,13 +60,27 @@ phone (web page or Android app) ──HTTPS over Tailscale──> laptop: FastAP
    .venv\Scripts\audiobook-token.exe new
    .venv\Scripts\python.exe -m keyring set audiobook-app deepseek-api-key
    ```
-5. 將伺服器註冊為登入時自動啟動的排程工作，並立即啟動：
-   ```
-   powershell -NoProfile -ExecutionPolicy Bypass -File windows\register-task.ps1
-   Start-ScheduledTask audiobook-server
-   ```
+5. 啟動伺服器。以下兩種方式擇一，不要同時使用（會搶用同一個連接埠）：
+   - **含系統匣圖示與控制面板**（下文的資料夾備份需要用到）：在 `server\` 下執行 `.venv\Scripts\pythonw.exe -m audiobook.tray`，它會啟動並看顧伺服器。Windows 11 可能會把新圖示收在 `^` 箭頭裡；如果沒有圖示，請查看 `%USERPROFILE%\audiobooks\_server\tray.log`。
+
+     若要在登入時自動啟動，請按 Win+R 開啟 `shell:startup`，在裡面建立捷徑，目標為 `"%USERPROFILE%\tts\audiobook-app\server\.venv\Scripts\pythonw.exe" -m audiobook.tray`。
+
+     如果之前註冊過排程工作，請先在系統管理員 PowerShell 中執行 `Stop-ScheduledTask audiobook-server` 和 `Disable-ScheduledTask audiobook-server`。
+   - **排程工作**，沒有圖示，登入時自動啟動：
+     ```
+     powershell -NoProfile -ExecutionPolicy Bypass -File windows\register-task.ps1
+     Start-ScheduledTask audiobook-server
+     ```
 
 `audiobook-token.exe new` 會顯示一組 QR 碼。用手機掃描後會開啟 `https://<laptop>.<tailnet>.ts.net:8443/` 並完成瀏覽器配對。之後可執行 `.venv\Scripts\audiobook-token.exe show` 再次顯示。
+
+## 備份已完成的章節
+
+控制面板（在系統匣圖示上按右鍵，選「Open control panel」）可以把每個渲染完成的章節以 MP3 格式複製到你選擇的資料夾。選一個由電腦版 Google Drive、OneDrive 或 NAS 用戶端同步的資料夾，備份就會自動上傳，本應用程式不需要登入任何帳號。選擇資料夾之前，此功能不會啟用。
+
+- 檔名格式為 `Audiobooks/<書名> [<ID>]/<序號> <章節名>.mp3`，任何播放器都能播放。
+- 每份副本都會先與原檔核對，再改為正式檔名。
+- 重新渲染的章節會取代原本的副本。在應用程式中刪除書籍不會刪除副本。備份是單向的：應用程式不會從中讀回音訊。
 
 ## Android 應用程式
 
@@ -83,6 +97,7 @@ phone (web page or Android app) ──HTTPS over Tailscale──> laptop: FastAP
 - 使用 Tailscale 憑證提供 HTTPS，並在憑證到期前自動重新取得。
 - 同屬一個 tailnet 是第一道關卡，隨機存取權杖是第二道關卡：權杖在筆電上保存於 Windows 認證管理員，在手機上則存於 Cookie（網頁版）或 Android 金鑰庫（應用程式版）。配對 QR 碼會將權杖放在 URL 片段中，瀏覽器發送請求時不會附帶該部分；頁面讀取並向伺服器驗證後，就會將它從網址列移除。
 - 上傳檔案有大小上限且僅以純文字讀取；書籍 ID 與檔案名稱皆由伺服器產生。
+- 控制面板只監聽 `127.0.0.1`，而且需要每次啟動時重新產生的密鑰才能存取。
 - DeepSeek 金鑰只保留在筆電上，絕不會傳送到手機或寫入日誌。
 - 模型回傳的內容一律視為不可信輸入：ID、名稱與標籤皆會經過檢查與長度限制。
 
@@ -95,7 +110,7 @@ cd src/app && npm install && npm test && npx tsc --noEmit
 
 ## 目前狀態
 
-單台筆電搭配單支手機的端對端流程已完整可用：上傳、角色分析、候選聲音試聽、章節渲染、標記句子、網頁介面與 Android 應用程式。尚未實作：渲染速度最佳化，以及任何多使用者功能。
+單台筆電搭配單支手機的端對端流程已完整可用：上傳、角色分析、候選聲音試聽、章節渲染、標記句子、資料夾備份、網頁介面與 Android 應用程式。尚未實作：渲染速度最佳化，以及任何多使用者功能。
 
 ## 授權條款
 

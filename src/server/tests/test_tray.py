@@ -196,3 +196,27 @@ def test_close_ends_a_running_setup():
     runner.close()
     assert proc.poll() is not None
     assert runner.start() is False
+
+
+def test_a_child_that_cannot_be_terminated_is_still_killed():
+    calls = []
+
+    class Child:
+        pid = 1
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            raise PermissionError("denied")
+
+        def wait(self, timeout):
+            calls.append("wait")
+            if "kill" not in calls:
+                raise tray.subprocess.TimeoutExpired("serve", timeout)
+
+        def kill(self):
+            calls.append("kill")
+
+    tray._stop_process(Child(), timeout=0.01)
+    assert calls == ["wait", "kill", "wait"]

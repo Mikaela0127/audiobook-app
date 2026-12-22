@@ -359,10 +359,10 @@ test("a chapter without audio says why, by its state", () => {
 });
 
 test("a chapter that could not be opened is held, saying why", () => {
-  // A failed fetch from Google Drive keeps its reason, and does not wait by itself.
-  assert.deepEqual(openFailure("drive_offline"), { kind: "drive", code: "drive_offline" });
-  assert.deepEqual(openFailure("drive_missing"), { kind: "drive", code: "drive_missing" });
-  assert.equal(waitsByItself({ kind: "drive", code: "drive_check" }), false);
+  // A failed fetch from the cloud keeps its reason, and does not wait by itself.
+  assert.deepEqual(openFailure("drive_offline"), { kind: "cloud", code: "drive_offline" });
+  assert.deepEqual(openFailure("drive_missing"), { kind: "cloud", code: "drive_missing" });
+  assert.equal(waitsByItself({ kind: "cloud", code: "drive_check" }), false);
   // The laptop unreachable and nothing to fetch: as a chapter not on the phone.
   assert.deepEqual(openFailure("network"), { kind: "offline" });
   // Anything else is not held.

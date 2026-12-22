@@ -1,10 +1,11 @@
 // Language: picked in Settings, else from the phone's locale. t() looks a key up in the
-// app's own strings, then the web UI's, then English, and fills {name} placeholders.
+// app's own strings (and an add-on's), then the web UI's, then English, and fills {name} placeholders.
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { getLocales } from "expo-localization";
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
 
+import { CLOUD_STRINGS } from "./cloudStrings";
 import { APP_STRINGS, LANGS, type Lang } from "./strings";
 import WEB_STRINGS from "./strings.web.json";
 
@@ -20,13 +21,13 @@ export function phoneLanguage(): Lang {
 }
 
 export function translate(lang: Lang, key: string, vars: Record<string, string | number> = {}): string {
-  const text = APP_STRINGS[lang][key] ?? web[lang]?.[key] ?? APP_STRINGS.en[key] ?? web.en?.[key] ?? key;
+  const text = APP_STRINGS[lang][key] ?? CLOUD_STRINGS[lang][key] ?? web[lang]?.[key] ?? APP_STRINGS.en[key] ?? CLOUD_STRINGS.en[key] ?? web.en?.[key] ?? key;
   return text.replace(/\{(\w+)\}/g, (_, k: string) => (k in vars ? String(vars[k]) : ""));
 }
 
 /** Whether the shared strings have this key (used to map server error codes). */
 export function hasKey(key: string): boolean {
-  return key in APP_STRINGS.en || key in (web.en ?? {});
+  return key in APP_STRINGS.en || key in CLOUD_STRINGS.en || key in (web.en ?? {});
 }
 
 type I18n = {

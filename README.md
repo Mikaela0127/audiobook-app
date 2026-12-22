@@ -8,7 +8,8 @@ every character gets their own voice, and you listen on your phone.
 It is a personal, single-user project: one Windows laptop with an NVIDIA GPU does all
 the work, and the phone talks to it directly over [Tailscale](https://tailscale.com).
 Book text and audio stay on your own devices, except for the speaker-attribution step,
-which sends the text of each chapter to the DeepSeek API.
+which sends the text of each chapter to the DeepSeek API, and the optional backup, if you
+point it at a folder that syncs to a cloud.
 
 ## How it works
 
@@ -44,7 +45,7 @@ paused from the phone when the GPU is needed for something else.
 
 | Path | What |
 |---|---|
-| `src/server/` | Python 3.12 server (FastAPI, uv): API, job queue, attribution, GPU workers |
+| `src/server/` | Python 3.12 server (FastAPI, uv): API, job queue, attribution, GPU workers, tray icon with a local control panel |
 | `src/server/windows/` | Firewall rule and scheduled-task scripts for the laptop |
 | `src/web/` | The phone web UI: plain HTML, CSS and JS, served by the server |
 | `src/app/` | Android app (Expo, TypeScript) for the same API: background playback with lock-screen controls, offline downloads, QR pairing |
@@ -86,15 +87,38 @@ The paths below are the defaults. The server reads three environment variables:
    .venv\Scripts\audiobook-token.exe new
    .venv\Scripts\python.exe -m keyring set audiobook-app deepseek-api-key
    ```
-5. Register the server as a task that starts at logon, then start it now:
-   ```
-   powershell -NoProfile -ExecutionPolicy Bypass -File windows\register-task.ps1
-   Start-ScheduledTask audiobook-server
-   ```
+5. Start the server in one of two ways, not both (they would compete for the port):
+   - **With the tray icon and control panel** (needed for the folder backup below):
+     run `.venv\Scripts\pythonw.exe -m audiobook.tray` in `server\`. It starts and watches
+     the server. Windows 11 may hide the new icon behind the `^` arrow; if there is none,
+     look in `%USERPROFILE%\audiobooks\_server\tray.log`.
+
+     To start it at logon, press Win+R, open `shell:startup` and create a shortcut there to
+     `"%USERPROFILE%\tts\audiobook-app\server\.venv\Scripts\pythonw.exe" -m audiobook.tray`.
+
+     If you registered the task before, first run `Stop-ScheduledTask audiobook-server` and
+     `Disable-ScheduledTask audiobook-server` in an elevated PowerShell.
+   - **As a scheduled task**, without an icon, started at logon:
+     ```
+     powershell -NoProfile -ExecutionPolicy Bypass -File windows\register-task.ps1
+     Start-ScheduledTask audiobook-server
+     ```
 
 `audiobook-token.exe new` shows a QR code. Scan it with the phone: it opens
 `https://<laptop>.<tailnet>.ts.net:8443/` and pairs the browser.
 `.venv\Scripts\audiobook-token.exe show` shows it again later.
+
+## Backing up finished chapters
+
+The control panel (right-click the tray icon, "Open control panel") can copy every finished
+chapter as an MP3 into a folder you pick. Choose a folder that Google Drive for desktop,
+OneDrive or a NAS client keeps in sync, and the copies reach the cloud without this app
+signing in anywhere. It is off until you pick a folder.
+
+- Files are named `Audiobooks/<title> [<id>]/<number> <chapter>.mp3` and play in any player.
+- Each copy is checked against the original before it gets its final name.
+- A chapter that is rendered again replaces its copy. Deleting a book in the app keeps its
+  copies. Copies are one way: the app does not read them back.
 
 ## The Android app
 
@@ -125,6 +149,7 @@ it sends the token.
   then removes it from the address bar.
 - Uploads are size-capped and read as text only; book ids and file names are made by the
   server.
+- The control panel listens on `127.0.0.1` only and needs a secret made anew at each start.
 - The DeepSeek key stays on the laptop and is never sent to the phone or written to logs.
 - Model answers are treated as untrusted input: ids, names and labels are checked and
   capped.
@@ -139,7 +164,7 @@ cd src/app && npm install && npm test && npx tsc --noEmit
 ## Status
 
 Working end to end on one laptop and one phone: upload, attribution, voice auditions,
-chapter rendering, flagging lines, the web UI and the Android app. Not done: rendering speed work, and anything multi-user.
+chapter rendering, flagging lines, the folder backup, the web UI and the Android app. Not done: rendering speed work, and anything multi-user.
 
 ## Licence
 

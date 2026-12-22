@@ -39,7 +39,7 @@ import {
   useDownloads,
   type BookSnapshot,
 } from "../downloads";
-import { useDriveAuth } from "../driveAuth";
+import { askFreeUp, useCloudSignedIn } from "../cloud";
 import { playable } from "../format";
 import { useI18n } from "../i18n";
 import { importHeaders, IMPORT_TYPES, MAX_IMPORT_BYTES } from "../importing";
@@ -99,7 +99,6 @@ import {
 } from "../ui";
 import { useRemote } from "../useRemote";
 import { useChapterName } from "./Book";
-import { askFreeUp } from "./DriveCard";
 import { FormSheet, GroupsSheet, Small } from "./ShelfEdit";
 import { summaryStage, useStageText } from "./Studio";
 
@@ -184,7 +183,7 @@ export function ShelfScreen() {
   const [working, setWorking] = useState(false); // a batch or a delete under way
   const [batchOpen, setBatchOpen] = useState(false);
   const downloads = useDownloads();
-  const signedIn = Boolean(useDriveAuth().email); // Google Drive: "Free up space"
+  const signedIn = useCloudSignedIn(); // "Free up space"
   const shown = useRef(true);
   const localSeq = useRef(0);
   const menuSeq = useRef(0);
@@ -312,7 +311,7 @@ export function ShelfScreen() {
     if (!snap || !e.position) return null;
     const c = snap.chapters.find((x) => x.index === e.position!.chapter);
     if (!c) return null;
-    // On the phone, or freed to Drive (fetched back when played without the laptop).
+    // On the phone, or kept only in the cloud (fetched back when played without the laptop).
     return playableIndexes(e.summary.id).has(c.index) || (live && playable(c)) ? c : null;
   };
   const canOpen = (e: Entry) => e.local.text || !offline;
@@ -444,7 +443,7 @@ export function ShelfScreen() {
     }
     if (e.local.downloaded > 0 && signedIn)
       out.push({
-        label: t("driveFree"),
+        label: t("cloudFree"),
         disabled: downloads?.running && downloads.bookId === id,
         onPress: () => askFreeUp(lang, [id]),
       });

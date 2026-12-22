@@ -28,7 +28,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .chapters import Chapter, chapters_from_heads, split_chapters
-from .textio import MAX_CHAPTERS, MAX_PARAGRAPHS, TextError, paragraphs
+from .textio import MAX_CHAPTERS, MAX_PARAGRAPHS, TextError, paragraphs, split_long
 
 BOOK_ID_RE = re.compile(r"\A[0-9a-f]{12}\Z")
 SCHEMA_VERSION = 1
@@ -281,6 +281,12 @@ class Library:
         paras = paragraphs(text)
         if len(paras) > MAX_PARAGRAPHS:
             raise TextError("too_many_lines", "the file has too many paragraphs")
+        pieces, first = split_long(paras)
+        if len(pieces) != len(paras):
+            paras, text = pieces, "\n".join(pieces) + "\n"
+            heads = [(first[i], title) for i, title in heads] if heads else heads
+            if len(paras) > MAX_PARAGRAPHS:
+                raise TextError("too_many_lines", "the file has too many paragraphs")
         chapters = chapters_from_heads(paras, heads) if heads else []
         if not any(c.kind == "chapter" for c in chapters):
             chapters = split_chapters(paras)

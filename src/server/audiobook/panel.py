@@ -37,6 +37,7 @@ from starlette.datastructures import Headers, MutableHeaders
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import auth
+from .backup import Backup, BackupError
 from .jobqueue import JobQueue
 
 KEY_HEADER = "x-audiobook-panel-key"
@@ -109,6 +110,7 @@ class PanelSettings:
     keyring_get: Callable[[str, str], str | None] = field(default=None)  # type: ignore[assignment]
     keyring_set: Callable[[str, str, str], None] = field(default=None)  # type: ignore[assignment]
     page_dir: Path = DEFAULT_PAGE_DIR
+    backup: Backup | None = None  # copies chapters into a folder; run by the tray
 
     def __post_init__(self):
         if not SECRET_RE.fullmatch(self.secret):
@@ -288,6 +290,7 @@ def create_panel(s: PanelSettings) -> PanelGuard:
             "paused": queue.is_paused(),
             "queue": queue.counts(),
             "setup": s.setup.status()["state"],
+            "backup": s.backup.status() if s.backup else None,
         }
 
     @app.post("/api/token", status_code=204)
@@ -332,6 +335,25 @@ def create_panel(s: PanelSettings) -> PanelGuard:
         if not isinstance(paused, bool):
             raise HTTPException(400, "bad_paused")
         queue.set_paused(paused)
+        return Response(status_code=204)
+
+    @app.post("/api/backup", status_code=204)
+    def backup(body: dict = Body(...)):
+        """The folder itself never comes from the page: "choose" opens the system's own
+        folder dialog on this computer, and only what is picked there is used."""
+        action = body.get("action") if isinstance(body, dict) else None
+        if s.backup is None or action not in ("choose", "on", "off", "copy"):
+            raise HTTPException(400, "bad_action")
+        if action == "choose":
+            if not s.backup.choose():
+                raise HTTPException(409, "dialog_open")
+        elif action in ("on", "off"):
+            try:
+                s.backup.turn_on() if action == "on" else s.backup.turn_off()
+            except BackupError as exc:
+                raise HTTPException(409, exc.code)
+        else:
+            s.backup.wake()
         return Response(status_code=204)
 
     @app.get("/api/log")

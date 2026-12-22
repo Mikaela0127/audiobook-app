@@ -13,6 +13,36 @@ $ErrorActionPreference = "Stop"
 # the Python packages). An existing checkout is left as it is.
 $IndexTtsCommit = "d9e41aac89fd00b3d71497fddb287b7f24613712"
 
+# The rest of the tested set, read from a working install on 2026-12-22: the model
+# revisions on Hugging Face and the package versions. A new install gets exactly these;
+# packages and Qwen models installed already are left as they are; the IndexTTS weights
+# are always brought to this revision.
+$IndexTtsWeightsRevision = "c39ce5ba981572cb187443877ff559dfb246ce63"
+$QwenModels = [ordered]@{
+    "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign" = "5ecdb67327fd37bb2e042aab12ff7391903235d3"
+    "Qwen/Qwen3-TTS-Tokenizer-12Hz"        = "7dd38ad4e9bad454aae9cd937d0cd577604fe229"
+}
+$NinjaVersion = "1.13.2"
+$TorchVersion = "2.11.0"
+$QwenConstraints = Join-Path $PSScriptRoot "qwen3-tts-constraints.txt"
+
+# Downloads sys.argv[1] at revision sys.argv[2] into the Hugging Face cache. A download of
+# a fixed revision does not say what "main" is, and the model is loaded by name, which
+# looks "main" up in the cache: it is set to this revision. Only run when the cache cannot
+# be loaded by name, so a "main" already there points at an unfinished download.
+$DownloadPinned = @'
+import sys
+from pathlib import Path
+from huggingface_hub import constants, snapshot_download
+from huggingface_hub.file_download import repo_folder_name
+repo, revision = sys.argv[1:3]
+snapshot_download(repo, revision=revision)
+ref = Path(constants.HF_HUB_CACHE) / repo_folder_name(repo_id=repo, repo_type='model') / 'refs' / 'main'
+ref.parent.mkdir(parents=True, exist_ok=True)
+ref.write_text(revision, encoding='utf-8')
+snapshot_download(repo, local_files_only=True)
+'@
+
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 
 # Isolate child uv / Python invocations from any activated parent virtual environment.
@@ -282,7 +312,7 @@ try {
     } else {
         Write-Step "Installing ninja into index-tts .venv..."
         Invoke-External -FilePath $uvExe -Arguments @(
-            "pip", "install", "--python", $indexPython, "ninja"
+            "pip", "install", "--python", $indexPython, "ninja==$NinjaVersion"
         ) -WorkingDirectory $indexDir -ErrorMessage "Failed to install ninja in index-tts"
     }
 
@@ -291,7 +321,8 @@ try {
     Write-Step "Downloading IndexTTS-2.5 weights (finished files are skipped)..."
     # --no-sync keeps ninja (installed above via uv pip) inside .venv.
     Invoke-External -FilePath $uvExe -Arguments @(
-        "run", "--no-sync", "hf", "download", "IndexTeam/IndexTTS-2.5", "--local-dir=checkpoints"
+        "run", "--no-sync", "hf", "download", "IndexTeam/IndexTTS-2.5",
+        "--revision", $IndexTtsWeightsRevision, "--local-dir=checkpoints"
     ) -WorkingDirectory $indexDir -ErrorMessage "Failed to download IndexTTS-2.5 weights"
     if (-not (Test-Path -LiteralPath $indexWeightsPath -PathType Leaf)) {
         throw "IndexTTS-2.5 download finished, but $indexWeightsPath is missing."
@@ -323,7 +354,7 @@ try {
         Write-Step "Installing torch and torchaudio (cu128) into qwen3-tts..."
         Invoke-External -FilePath $uvExe -Arguments @(
             "pip", "install", "--python", $qwenPython,
-            "torch", "torchaudio", "--index-url", "https://download.pytorch.org/whl/cu128"
+            "torch==$TorchVersion", "torchaudio==$TorchVersion", "--index-url", "https://download.pytorch.org/whl/cu128"
         ) -WorkingDirectory $qwenDir -ErrorMessage "Failed to install PyTorch cu128 in qwen3-tts"
     }
 
@@ -333,15 +364,16 @@ try {
         Write-Step "qwen-tts and huggingface-hub already installed; skipping."
     } else {
         Write-Step "Installing qwen-tts and huggingface-hub into qwen3-tts..."
+        if (-not (Test-Path -LiteralPath $QwenConstraints -PathType Leaf)) {
+            throw "$QwenConstraints is missing; reinstall the app."
+        }
         Invoke-External -FilePath $uvExe -Arguments @(
-            "pip", "install", "--python", $qwenPython, "qwen-tts", "huggingface-hub"
+            "pip", "install", "--python", $qwenPython, "-c", $QwenConstraints,
+            "qwen-tts", "huggingface-hub"
         ) -WorkingDirectory $qwenDir -ErrorMessage "Failed to install qwen-tts and huggingface-hub"
     }
 
-    foreach ($repoId in @(
-        "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
-        "Qwen/Qwen3-TTS-Tokenizer-12Hz"
-    )) {
+    foreach ($repoId in $QwenModels.Keys) {
         if (Test-Probe -FilePath $qwenPython -Arguments @(
             "-c",
             "import sys; from huggingface_hub import snapshot_download; snapshot_download(sys.argv[1], local_files_only=True)",
@@ -350,7 +382,7 @@ try {
             Write-Step "$repoId already cached; skipping download."
         } else {
             Write-Step "Downloading $repoId..."
-            Invoke-External -FilePath $qwenHf -Arguments @("download", $repoId) `
+            Invoke-External -FilePath $qwenPython -Arguments @("-c", $DownloadPinned, $repoId, $QwenModels[$repoId]) `
                 -WorkingDirectory $qwenDir -ErrorMessage "Failed to download $repoId"
         }
     }
