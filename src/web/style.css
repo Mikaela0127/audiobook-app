@@ -10,7 +10,7 @@
   --warn: #b25e09;
   font-family: system-ui, -apple-system, "Noto Sans SC", "Noto Sans TC", sans-serif;
   font-size: 17px;
-  --tabs-h: 3.3rem;
+  --tabs-h: 3.6rem;
   --mini-h: 3.6rem;
 }
 @media (prefers-color-scheme: dark) {
@@ -231,10 +231,18 @@ button.read-icon.on { color: var(--accent); }
 
 /* --- The tabs and the mini player --------------------------------------------------- */
 
-/* Shelf, Studio, Me at the foot of every view but the reader and pairing. */
-.tabbar { position: fixed; left: 0; right: 0; bottom: 0; z-index: 3; display: flex; justify-content: center; gap: .2rem; height: calc(var(--tabs-h) + env(safe-area-inset-bottom)); padding: .25rem max(.5rem, calc(50% - 20rem)) env(safe-area-inset-bottom); background: var(--card); border-top: 1px solid var(--line); }
-.tabbar button { flex: 1; padding: .3rem; border-radius: 8px; background: transparent; color: var(--muted); font-size: .92rem; }
-.tabbar button[aria-current="page"] { color: var(--accent); font-weight: 600; background: color-mix(in srgb, var(--accent) 12%, transparent); }
+/* Shelf, Studio, Me at the foot of every view but the reader and pairing: a white bar down
+   to the screen edge, in it a grey track whose pale surface slides to the current tab. */
+.tabbar { position: fixed; left: 0; right: 0; bottom: 0; z-index: 3; height: calc(var(--tabs-h) + env(safe-area-inset-bottom)); padding: .35rem max(1rem, calc(50% - 19rem)) calc(.35rem + env(safe-area-inset-bottom)); background: var(--card); border-top: 1px solid var(--line); }
+.tab-track { position: relative; isolation: isolate; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); height: 100%; padding: 4px; border-radius: 14px; background: color-mix(in srgb, var(--muted) 14%, var(--card)); }
+.tab-track::before { content: ""; position: absolute; z-index: -1; top: 4px; bottom: 4px; left: 4px; width: calc((100% - 8px) / 3); border-radius: 11px; background: color-mix(in srgb, var(--accent) 20%, var(--card)); box-shadow: 0 1px 4px rgba(0, 0, 0, .12); transition: transform 180ms ease; }
+.tabbar[data-active="studio"] .tab-track::before { transform: translateX(100%); }
+.tabbar[data-active="me"] .tab-track::before { transform: translateX(200%); }
+.tabbar:not([data-active]) .tab-track::before, .tabbar[data-active=""] .tab-track::before { opacity: 0; }
+.tabbar button { min-width: 0; padding: 0 .5rem; border-radius: 11px; background: transparent; color: color-mix(in srgb, var(--text) 30%, var(--muted)); font-size: .92rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tabbar button[aria-current="page"] { color: var(--text); font-weight: 600; }
+.tabbar button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+@media (prefers-reduced-motion: reduce) { .tab-track::before { transition: none; } }
 body.no-tabs .tabbar { display: none; }
 
 /* The book being heard, above the tabs, while another view is shown. */

@@ -468,3 +468,38 @@ test("jumpTarget: the Nth chapter's row, not counting the text before the first 
   assert.equal(L.jumpTarget("1", []), null);
   assert.equal(L.jumpTarget("1", ["preamble"]), null);
 });
+
+// --- importing a file ---------------------------------------------------------------------
+
+test("an imported file's title is its name without the book extension", () => {
+  for (const ext of ["txt", "epub", "docx", "html", "htm", "xhtml", "md", "markdown", "EPUB"]) {
+    assert.equal(L.importTitle("雾港 1.5." + ext), "雾港 1.5");
+  }
+  assert.equal(L.importTitle("notes.pdf"), "notes.pdf");
+  assert.equal(L.importTitle("a.txt.epub"), "a.txt");
+  assert.equal(L.MAX_IMPORT_BYTES, 67108864);
+});
+
+test("the file name header is ASCII, at most 255 characters, and keeps the extension", () => {
+  assert.equal(L.importFileName("雾 a.epub"), "%E9%9B%BE%20a.epub");
+  const long = decodeURIComponent(L.importFileName("𠀀".repeat(300) + ".markdown"));
+  assert.equal(Array.from(long).length, 255);
+  assert.ok(long.endsWith("𠀀.markdown"));
+  assert.equal(L.importFileName("x".repeat(300)).length, 255);
+});
+
+test("every import error has a text in all three languages, and none names a size", () => {
+  globalThis.window = {};
+  try {
+    require("./i18n.js");
+    for (const [lang, table] of Object.entries(globalThis.window.I18N)) {
+      for (const code of ["unsupported", "damaged", "pdf", "mobi", "drm", "no_text", "too_large"]) {
+        assert.ok(table["err." + code], lang + " " + code);
+        assert.doesNotMatch(table["err." + code], /64/);
+      }
+    }
+    assert.equal(Object.keys(globalThis.window.I18N).length, 3);
+  } finally {
+    delete globalThis.window;
+  }
+});

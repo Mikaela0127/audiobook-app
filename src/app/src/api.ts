@@ -126,7 +126,7 @@ export async function pair(pairing: Pairing): Promise<void> {
 }
 
 /**
- * An authenticated request with a binary body or answer (audio download, TXT upload),
+ * An authenticated request with a binary body or answer (audio download, book upload),
  * under the same rules as api(): no cookie jar, no redirects. The body is read here, so
  * the timeout always ends with the request, and any network failure is HttpError(0).
  */

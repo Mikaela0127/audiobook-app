@@ -16,6 +16,7 @@ import {
   TAG_COLOURS,
   tagColour,
 } from "./follow.ts";
+import { bookTitle, importHeaders } from "./importing.ts";
 import { beside, bytes, clock, neighbours, runAt, speakerName } from "./format.ts";
 import {
   AUTO_DEFAULT,
@@ -1590,4 +1591,15 @@ test("jumpTarget: the Nth chapter's row, not counting the text before the first 
   assert.equal(jumpTarget("1", ["whole"]), 0); // a book without headings is one chapter
   assert.equal(jumpTarget("1", []), null);
   assert.equal(jumpTarget("1", ["preamble"]), null);
+});
+
+test("an imported file's name gives the title and ASCII headers", () => {
+  assert.equal(bookTitle("雾港来信.epub"), "雾港来信");
+  assert.equal(bookTitle("a.b.TXT"), "a.b");
+  assert.equal(bookTitle("page.xhtml"), "page");
+  assert.equal(bookTitle("书.pdf"), "书.pdf");
+  const long = importHeaders("雾".repeat(400) + "\ud800.md");
+  assert.match(long["X-Book-File"], /^[\x21-\x7e]+$/);
+  assert.ok(decodeURIComponent(long["X-Book-File"]).endsWith(".md"));
+  assert.equal(decodeURIComponent(long["X-Book-Title"]).length, 200);
 });

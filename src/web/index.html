@@ -51,7 +51,7 @@
     <div class="shelf-tools">
       <input type="search" id="shelf-search" autocomplete="off" spellcheck="false" data-i18n-label="shelfSearch">
       <label class="upload" data-i18n-label="upload">
-        <input id="upload-input" type="file" accept=".txt,text/plain">
+        <input id="upload-input" type="file" accept=".txt,.epub,.docx,.html,.htm,.xhtml,.md,.markdown,text/plain,application/epub+zip,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/html,application/xhtml+xml,text/markdown,application/octet-stream">
         <span aria-hidden="true">+</span>
       </label>
     </div>
@@ -431,9 +431,11 @@
   <button type="button" id="mini-close" class="plain mini-close" data-i18n-label="miniClose">×</button>
 </div>
 <nav id="tabs" class="tabbar">
-  <button type="button" data-tab="shelf" data-i18n="tabShelf"></button>
-  <button type="button" data-tab="studio" data-i18n="tabStudio"></button>
-  <button type="button" data-tab="me" data-i18n="tabMe"></button>
+  <div class="tab-track">
+    <button type="button" data-tab="shelf" data-i18n="tabShelf"></button>
+    <button type="button" data-tab="studio" data-i18n="tabStudio"></button>
+    <button type="button" data-tab="me" data-i18n="tabMe"></button>
+  </div>
 </nav>
 
 <!-- A book's menu on the shelf (long-press or its ⋯ button) -->

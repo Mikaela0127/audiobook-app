@@ -35,16 +35,24 @@ from .gpu import Gpu, default_specs
 from .gpuworker import KIND as VOICES, RENDER, GpuWorker
 from .auth import COOKIE_MAX_AGE, COOKIE_NAME, MIN_TOKEN_CHARS, token_matches
 from .guard import PairLimiter, RequestGuard
+from .importers import Imported, read_upload
 from .jobqueue import JobQueue
 from .library import MAX_UPDATED_MS, BookNotFound, Library, TooManyBookmarks, _dump
 from .library import BOOK_ID_RE, DELETE_WAIT, BookBusy, BookDeleting, BookExists
-from .textio import MAX_PARAGRAPHS, TextError, clean_title, decode_upload
+from .textio import MAX_PARAGRAPHS, TextError, clean_title
 from .worker import KIND as ATTRIBUTE, AttributionWorker, default_client
 
 log = logging.getLogger(__name__)
 
 MiB = 1024 * 1024
 DEFAULT_WEB_DIR = Path(__file__).resolve().parents[2] / "web"
+
+MAX_FILE_NAME = 255
+# Status per TextError code of an upload; any other code is a 400.
+UPLOAD_ERRORS = {
+    **dict.fromkeys(("encoding", "not_text", "unsupported", "damaged", "pdf", "mobi", "drm"), 415),
+    "too_large": 413,
+}
 
 # The phone UI: a fixed list of files with fixed media types. No path from the request
 # ever reaches the file system (on Windows a path like \\host\share would make the OS
@@ -65,7 +73,7 @@ class Settings:
     root: Path  # books live in <root>/<book-id>/, server state in <root>/_server/
     allowed_hosts: list[str]
     web_dir: Path = field(default_factory=lambda: DEFAULT_WEB_DIR)
-    max_upload_bytes: int = 32 * MiB
+    max_upload_bytes: int = 64 * MiB
     # Makes the DeepSeek client for each attribution job (tests pass a fake).
     attribution_client: Callable[[], object] = default_client
     # Makes the GPU model hosts (tests pass fakes); None: the TTS envs under ~/tts.
@@ -356,6 +364,17 @@ def create_app(settings: Settings, token: str):
                 continue  # removed or damaged meanwhile: listed without it
         return {"books": books, "groups": arranged["groups"]}
 
+    def keep_extras(book_id: str, book: Imported) -> None:
+        """The cover and author from the file. The book is stored already, so a failure
+        here must not fail the upload."""
+        for value, keep in ((book.author, lambda: shelf.update_book(book_id, {"author": book.author})),
+                            (book.cover, lambda: store_cover(book_id, book.cover))):
+            try:
+                if value:
+                    keep()
+            except Exception as exc:
+                log.warning("author or cover of an upload not kept: %s", type(exc).__name__)
+
     @api.post("/books", status_code=201, dependencies=[Depends(require_same_origin)])
     async def upload_book(request: Request):
         if upload_slot.locked():
@@ -367,12 +386,16 @@ def create_app(settings: Settings, token: str):
             if len(data) > settings.max_upload_bytes:
                 return _error(413, "too_large")
             title = clean_title(unquote(request.headers.get("x-book-title", ""), errors="replace"))
+            # Only tells HTML and Markdown from plain text; never a path, never logged.
+            filename = unquote(request.headers.get("x-book-file", ""), errors="replace")[-MAX_FILE_NAME:]
             try:
-                text = await run_in_threadpool(decode_upload, data)
+                book = await run_in_threadpool(read_upload, data, filename)
                 del data
-                book_id = await run_in_threadpool(library.create, text, title)
+                book_id = await run_in_threadpool(
+                    library.create, book.text, book.title or title, book.heads)
             except TextError as exc:
-                return _error(415 if exc.code in ("encoding", "not_text") else 400, exc.code)
+                return _error(UPLOAD_ERRORS.get(exc.code, 400), exc.code)
+            await run_in_threadpool(keep_extras, book_id, book)
             return JSONResponse({"id": book_id}, status_code=201)
 
     def book_folder(book_id: str) -> Path:

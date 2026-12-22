@@ -105,16 +105,18 @@ if [ -z "$APKSIGNER" ]; then
   exit 1
 fi
 
-# Memory limits: one Gradle daemon capped at 3 GB, Kotlin daemon at 1 GB, two workers,
-# and only arm64-v8a (every recent Android phone) instead of four ABIs.
+# Memory limits: one Gradle JVM capped at 3 GB, two workers, and only arm64-v8a (every
+# recent Android phone) instead of four ABIs.
+# --no-daemon and in-process Kotlin compilation: the build's JVM exits when the build ends
+# (or fails) and leaves no Kotlin daemon behind. Never `gradlew --stop` here: it stops
+# every daemon of this Gradle version in GRADLE_USER_HOME, other projects' running
+# builds included when that cache is shared.
 cd android
-# Do not leave the Gradle daemon (and the Kotlin daemon it owns) holding RAM, even
-# when the build fails.
-trap './gradlew --stop >/dev/null 2>&1 || true' EXIT
 ./gradlew assembleRelease \
+  --no-daemon \
   --max-workers=2 \
   -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=768m" \
-  -Pkotlin.daemon.jvmargs="-Xmx1g" \
+  -Pkotlin.compiler.execution.strategy=in-process \
   -PreactNativeArchitectures=arm64-v8a
 
 APK=app/build/outputs/apk/release/app-release.apk

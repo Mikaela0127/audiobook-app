@@ -107,6 +107,7 @@ def test_system_prompt_does_not_change_with_the_list():
     a = at.user_message([], {}, part, 1, 1)
     b = at.user_message([at.clean_character({"id": "zhang-san", "name": "张三"})], {}, part, 1, 2)
     assert "zhang-san" in b and "part 1 of 2" in b and "zhang-san" not in a
+    assert [m for m in part.markers if m in a] == [] and "⟨1⟩" in a  # numbered 1..n
     assert "{" not in at.SYSTEM_PROMPT.split("Return only JSON")[0]
 
 
@@ -119,17 +120,24 @@ def test_parse_answer_keeps_only_valid_labels():
                         "gender": "male", "age_band": "old", "voice": "low", "minor": "yes"},
                        {"id": "Bad Id", "name": "x"}],
         "labels": {
-            "0.1.1": {"kind": "speech", "speaker": "zhang-san", "confidence": "high"},
-            "0.3.1": {"kind": "other"},
-            "0.3.2": {"kind": "speech", "speaker": "../etc"},
-            "9.9.9": {"kind": "speech", "speaker": "zhang-san"},
+            "1": "zhang-san", "2": "-", "3": "../etc", "4": "t:zhang-san", "5": "w:li-si",
+            "6": "x:zhang-san", "7": {"speaker": "zhang-san"}, "9": "zhang-san",
         },
     })
-    updates, labels = at.parse_answer(content, ["0.1.1", "0.3.1", "0.3.2"])
+    updates, labels = at.parse_answer(content, [f"0.{n}.1" for n in range(1, 9)])
     assert updates == [{"id": "zhang-san", "name": "张三", "aliases": ["老张"], "gender": "male",
                         "age_band": "unknown", "voice": "low", "minor": False}]
     assert labels == {"0.1.1": {"kind": "speech", "speaker": "zhang-san", "confidence": "high"},
-                      "0.3.1": {"kind": "other", "confidence": "low"}}
+                      "0.2.1": {"kind": "other", "confidence": "high"},
+                      "0.4.1": {"kind": "thought", "speaker": "zhang-san", "confidence": "high"},
+                      "0.5.1": {"kind": "written", "speaker": "li-si", "confidence": "high"}}
+
+
+def test_new_people_who_say_nothing_are_not_added():
+    known = [at.clean_character({"id": "a", "name": "甲"})]
+    updates = [at.clean_character({"id": i}) for i in ("a", "b", "c", "d")]
+    labels = {"m1": {"kind": "speech", "speaker": "b+c"}, "m2": {"kind": "other"}}
+    assert [u["id"] for u in at.drop_silent_newcomers(known, updates, labels)] == ["a", "b", "c"]
 
 
 @pytest.mark.parametrize("content", ["not json", "[]", "null"])
@@ -182,8 +190,7 @@ class FakeClient:
         if n in self.fail_on:
             raise self.fail_on[n]
         markers = [line.split("⟩")[0] for line in user.split("⟨")[1:]]
-        labels = {m: {"kind": "speech", "speaker": "zhang-san", "confidence": "high"}
-                  for m in markers}
+        labels = {m: "zhang-san" for m in markers}
         if self.drop and n == 1:
             labels = {}
         content = {"characters": [] if "zhang-san" in user.split("Chapter")[0] else
@@ -663,9 +670,9 @@ def test_repeated_failures_stop_the_job(tmp_path, monkeypatch):
 
 def test_second_ask_keeps_the_first_answers_labels(book):
     answers = iter([
-        {"labels": {"0.1.1": {"kind": "speech", "speaker": "a"}}},  # 1 of 2: ask again
+        {"labels": {"1": "a"}},  # 1 of 2: ask again
         {"labels": {}},
-        {"labels": {"1.1.1": {"kind": "other"}}},
+        {"labels": {"1": "-"}},
     ])
     client = FakeClient()
     client.complete = lambda s, u, w: at.Answer(json.dumps(next(answers)), {})
@@ -986,3 +993,9 @@ def test_a_stop_is_saved_even_with_damaged_options(book):
         at.run_book(book, client, never, lambda s: False)
     status = json.loads((book / "cast/status.json").read_text("utf-8"))
     assert status["usage"]["cost_cny"] > 0
+
+
+@pytest.mark.parametrize("slip", ["other", "t", "speech", "none", "unknown", "t:other", "zhang-san+null"])
+def test_a_slip_of_the_model_is_no_speaker(slip):
+    _, labels = at.parse_answer(json.dumps({"characters": [], "labels": {"1": slip, "2": "zhang-san"}}), ["0.1.1", "0.2.1"])
+    assert list(labels) == ["0.2.1"]

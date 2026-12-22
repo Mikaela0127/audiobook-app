@@ -1,9 +1,11 @@
 """Speaker attribution: DeepSeek labels who speaks every quote, chapter by chapter.
 
 The model gets the character list built so far and one chapter (or part of a long
-chapter) as numbered paragraphs with a marker before every quote, and returns a label
-per marker plus the people it adds or changes. It returns only labels, never text, so
-the book cannot be altered. Quotes are cut by `quotes.quote_spans` (quote-split/1).
+chapter) as numbered paragraphs with a marker before every quote, and returns a short
+label per marker plus the people it adds or changes. It returns only labels, never text,
+so the book cannot be altered. The model's thinking is off: on the checked test chapters
+it changed no label and was most of the cost (2026-12-22). Quotes are cut by
+`quotes.quote_spans` (quote-split/1).
 
 Results live in `<book>/cast/`:
 - `characters.json`: the character list (cast/0.1 `characters`);
@@ -54,9 +56,9 @@ MODEL = "deepseek-flash"
 # CNY per 1M tokens at peak (cache-hit input, cache-miss input, output); off-peak is half.
 # api-docs.deepseek.com/zh-cn/quick_start/pricing, read 2026-12-19.
 PRICE_PEAK_CNY = (0.04, 2.0, 8.0)
-# Peak cost per 1,000 characters of book text, reasoning included, measured on a whole
-# 49,720-character book on 2026-12-18 (56.2K tokens in, 66.8K out: about 0.62 CNY).
-COST_PER_1K_CHARS_CNY = 0.0125
+# Peak cost per 1,000 characters of book text, measured on two chapters (9,409 characters)
+# on 2026-12-22: 0.0033 and 0.0045 CNY, rounded up. A whole book is not measured yet.
+COST_PER_1K_CHARS_CNY = 0.005
 # Books attributed before the CNY prices kept a USD total; the two price lists differ by
 # this factor on every line, so the old total converts exactly.
 USD_TO_CNY_PRICE = 8.0 / 1.2
@@ -72,7 +74,7 @@ PEAK_MARGIN = timedelta(seconds=30)
 CHUNK_CHARS = 8000  # one request covers at most this much text, cut at paragraphs
 MAX_PART_CHARS = 4 * CHUNK_CHARS  # a single paragraph longer than this is not sent
 MAX_MARKERS_PER_PART = 300  # and at most this many quotes
-CALL_TIMEOUT = 300  # seconds per socket read; flash models reason 40-60 s on a chapter
+CALL_TIMEOUT = 300  # seconds per socket read; a chapter takes about 5 s
 CALL_DEADLINE = 600  # seconds for a whole answer
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 RETRY_WAITS = (10, 30, 60)  # seconds before each retry of a busy or unreachable API
@@ -86,7 +88,6 @@ PROMPT_LIST_CHARS = 40_000  # the character list sent with each request, at most
 PROMPT_ALIASES = 8  # aliases per character sent with each request
 MAX_CONSECUTIVE_FAILURES = 5  # failed chapters in a row (not refusals): stop the job
 
-KINDS = ("speech", "thought", "written", "other")
 GENDERS = ("male", "female", "unknown")
 AGE_BANDS = ("child", "teen", "young-adult", "adult", "middle-aged", "elderly", "unknown")
 ID_RE = re.compile(r"\A[a-z0-9]+(?:-[a-z0-9]+)*\Z")
@@ -94,6 +95,9 @@ MAX_ID_CHARS = 64
 
 _KINDS_TEXT = """- kind: "speech" (spoken aloud), "thought" (inner voice in quotes), "written" (a letter,
   edict or note in quotes), or "other" (a quoted term, title or name; nobody's words)."""
+_KIND_PREFIXES = {"t": "thought", "w": "written"}  # in an answer; speech has none
+# Shaped like a speaker id, but a slip of the model, not a person.
+_NOT_SPEAKERS = frozenset("t w speech thought written other none null unknown nobody".split())
 
 _HINTS = """Chinese dialogue often omits speech tags: use turn-taking, forms of address (a
 character is often addressed by an alias), who was just mentioned, and the content.
@@ -104,13 +108,12 @@ character gets one voice for the whole book, so each person must keep exactly on
 
 You get the character list built so far from earlier chapters (JSON; it may be empty)
 and one chapter, or one part of a long chapter, as numbered paragraphs. Every quoted
-passage is preceded by a marker like ⟨12.8.1⟩. For EVERY marker, decide:
+passage is preceded by a numbered marker like ⟨7⟩. For EVERY marker, decide:
 
 {_KINDS_TEXT}
 - speaker: for speech, thought and written, a character id. Use the id from the list
   when the speaker is already there. Otherwise add the person to the list under a new
   id (lowercase pinyin with hyphens, such as "zhang-san"). Omit for "other".
-- confidence: "high" or "low".
 
 Keep the list clean. One person is often called by a full name, a title (二少爷, 王爷),
 a kinship term (父亲, 母亲) or a nickname. Before adding an id, check whether the person
@@ -122,9 +125,10 @@ people speaking together get one speaker id joining theirs with "+", such as
 
 {_HINTS}
 
-Return only JSON: {{"characters": [...], "labels": {{"<marker id>": {{"kind": "...",
-"speaker": "...", "confidence": "..."}}, ...}}}}.
-"labels" has one entry per marker, in order.
+Return only JSON: {{"characters": [...], "labels": {{"1": "zhang-san", "2": "t:li-si", ...}}}}.
+"labels" has one entry per marker, in order: the marker number, then the speaker id
+alone for speech, "t:" and the id for thought, "w:" and the id for written, or "-" for
+other.
 "characters" lists only the people who are new in this text, and earlier people whose
 entry you change (for example to add an alias), each with every field:
 {{"id": "...", "name": "...", "aliases": ["..."], "gender": "male|female|unknown",
@@ -243,6 +247,7 @@ class DeepSeek:
                          {"role": "user", "content": user}],
             "response_format": {"type": "json_object"},
             "temperature": 0,
+            "thinking": {"type": "disabled"},
         }, ensure_ascii=False).encode("utf-8")
         last = "network"
         for attempt in range(len(RETRY_WAITS) + 1):
@@ -401,10 +406,14 @@ def prompt_list(characters: list[dict], lines: dict, recent: frozenset | set = f
 def user_message(characters: list[dict], lines: dict, part: Part, number: int, total: int,
                  recent: frozenset | set = frozenset()) -> str:
     """The character list goes here, not in the system prompt, so that the system prompt
-    stays the same across requests and can hit the provider's prompt cache."""
+    stays the same across requests and can hit the provider's prompt cache. Markers are
+    numbered 1..n in the order of `part.markers`, to keep the answer short."""
+    text = part.text
+    for n, marker in enumerate(part.markers, 1):
+        text = text.replace(f"⟨{marker}⟩", f"⟨{n}⟩", 1)
     where = f"Chapter, part {number} of {total}:" if total > 1 else "Chapter:"
     return ("Character list so far:\n" + prompt_list(characters, lines, recent)
-            + f"\n\n{where}\n" + part.text)
+            + f"\n\n{where}\n" + text)
 
 
 # --- the answer -----------------------------------------------------------------------
@@ -480,18 +489,27 @@ def parse_answer(content: str, markers: list[str]) -> tuple[list[dict], dict[str
     updates = [c for c in (clean_character(r) for r in raw_chars[:MAX_NEW_PER_ANSWER]) if c]
     raw_labels = data.get("labels") if isinstance(data.get("labels"), dict) else {}
     labels = {}
-    for marker in markers:
-        raw = raw_labels.get(marker)
-        if not isinstance(raw, dict) or raw.get("kind") not in KINDS:
+    for n, marker in enumerate(markers, 1):
+        raw = raw_labels.get(str(n))
+        if raw == "-":
+            labels[marker] = {"kind": "other", "confidence": "high"}
             continue
-        label = {"kind": raw["kind"],
-                 "confidence": "high" if raw.get("confidence") == "high" else "low"}
-        if raw["kind"] != "other":
-            if not valid_speaker(raw.get("speaker")):
-                continue
-            label["speaker"] = raw["speaker"]
-        labels[marker] = label
+        if not isinstance(raw, str):
+            continue
+        prefix, colon, rest = raw.partition(":")
+        kind, speaker = (_KIND_PREFIXES.get(prefix), rest) if colon else ("speech", raw)
+        if kind and valid_speaker(speaker) and _NOT_SPEAKERS.isdisjoint(speaker.split("+")):
+            labels[marker] = {"kind": kind, "confidence": "high", "speaker": speaker}
     return updates, labels
+
+
+def drop_silent_newcomers(characters: list[dict], updates: list[dict],
+                          labels: dict[str, dict]) -> list[dict]:
+    """The updates without new people who say nothing in this text: the model also lists
+    some who are only mentioned, and they would get a voice and lengthen every request."""
+    keep = {c["id"] for c in characters}
+    keep.update(m for label in labels.values() for m in label.get("speaker", "").split("+"))
+    return [u for u in updates if u["id"] in keep]
 
 
 def add_unlisted_speakers(characters: list[dict], labels: dict[str, dict]) -> list[dict]:
@@ -732,6 +750,7 @@ class BookRun:
             part = parts[number]
             recent = {c["id"] for c in characters} - before
             updates, got = self.ask(characters, part, number + 1, len(parts), recent)
+            updates = drop_silent_newcomers(characters, updates, got)
             characters = merge_characters(characters, updates)
             characters = add_unlisted_speakers(characters, got)
             labels.update(drop_unknown_speakers(characters, got))

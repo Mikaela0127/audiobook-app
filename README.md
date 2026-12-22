@@ -2,7 +2,7 @@
 
 [English](README.md) · [简体中文](README.zh-Hans.md) · [繁體中文](README.zh-Hant.md)
 
-Turn a Chinese novel (a TXT file) into a full-cast audiobook on your own GPU machine:
+Turn a Chinese novel (TXT, EPUB, DOCX, HTML or Markdown) into a full-cast audiobook on your own GPU machine:
 every character gets their own voice, and you listen on your phone.
 
 It is a personal, single-user project: one Windows laptop with an NVIDIA GPU does all
@@ -12,7 +12,9 @@ which sends the text of each chapter to the DeepSeek API.
 
 ## How it works
 
-1. **Upload** a TXT from the phone. The server normalises it and splits it into chapters.
+1. **Upload** a book from the phone: TXT, EPUB, DOCX, HTML or Markdown. The server
+   normalises the text and splits it into chapters. PDF, Kindle and DRM-protected files are
+   not supported.
 2. **Attribute**: a language model (DeepSeek) reads the chapters in order, builds the
    character list (aliases, gender, age band, a short voice description) and labels who
    speaks every quoted line. The result is a cast file with no book text in it
@@ -137,8 +139,7 @@ cd src/app && npm install && npm test && npx tsc --noEmit
 ## Status
 
 Working end to end on one laptop and one phone: upload, attribution, voice auditions,
-chapter rendering, flagging lines, the web UI and the Android app. Not done: EPUB
-import, rendering speed work, and anything multi-user.
+chapter rendering, flagging lines, the web UI and the Android app. Not done: rendering speed work, and anything multi-user.
 
 ## Licence
 

@@ -317,6 +317,24 @@ const Logic = (() => {
       .join("");
   }
 
+  // --- importing a file ---
+  // The laptop decides the format by content; the name only tells HTML and Markdown from text.
+  const MAX_IMPORT_BYTES = 64 * 1024 * 1024;
+  const MAX_FILE_NAME = 255;
+  const BOOK_FILE_RE = /\.(?:txt|epub|docx|html?|xhtml|md|markdown)$/i;
+
+  // Half of a surrogate pair cannot be encoded; the u flag matches only such halves.
+  const importTitle = (name) =>
+    Array.from(name.replace(/[\ud800-\udfff]/gu, "").replace(BOOK_FILE_RE, "")).slice(0, 200).join("");
+
+  // The name as a header value, capped in whole characters with its extension kept.
+  function importFileName(raw) {
+    const name = raw.replace(/[\ud800-\udfff]/gu, "");
+    const ext = (BOOK_FILE_RE.exec(name) || [""])[0];
+    const stem = Array.from(ext ? name.slice(0, -ext.length) : name);
+    return encodeURIComponent(stem.slice(0, MAX_FILE_NAME - ext.length).join("") + ext);
+  }
+
   // What a rename form sends: only what differs; "" asks for the uploaded title again.
   function titleChanges(book, form) {
     const out = {};
@@ -1084,6 +1102,9 @@ const Logic = (() => {
     MAX_GROUP_NAME,
     MAX_AUTHOR,
     MAX_COVER_BYTES,
+    MAX_IMPORT_BYTES,
+    importTitle,
+    importFileName,
     validPrefs,
     validOpened,
     progressOf,
@@ -1198,6 +1219,9 @@ function startPage() {
     SHELF_SORTS,
     MAX_GROUP_NAME,
     MAX_COVER_BYTES,
+    MAX_IMPORT_BYTES,
+    importTitle,
+    importFileName,
     validPrefs,
     validOpened,
     progressOf,
@@ -1425,6 +1449,7 @@ function startPage() {
     document.body.classList.toggle("in-reader", name === "read");
     document.body.classList.toggle("no-tabs", !(name in TAB_OF));
     const tab = TAB_OF[name];
+    $("#tabs").dataset.active = tab || ""; // where the sliding surface sits
     for (const button of document.querySelectorAll("#tabs [data-tab]")) {
       if (button.dataset.tab === tab) button.setAttribute("aria-current", "page");
       else button.removeAttribute("aria-current");
@@ -2012,23 +2037,30 @@ function startPage() {
     renderShelf();
   });
 
-  // Import: a TXT goes to the laptop, and the new book opens in the reader.
+  // Import: a book file goes to the laptop, and the new book opens in the reader.
   $("#upload-input").addEventListener("change", async (ev) => {
     const input = ev.target;
     const file = input.files && input.files[0];
     input.value = "";
     if (!file) return;
     const msg = $("#shelf-msg");
+    if (file.size > MAX_IMPORT_BYTES) {
+      msg.textContent = t("err.too_large");
+      return;
+    }
     const label = input.closest("label");
     label.classList.add("busy");
     input.disabled = true;
     msg.textContent = t("uploading");
-    const title = file.name.replace(/\.txt$/i, "");
     try {
       const { id } = await api("/api/books", {
         method: "POST",
         body: file,
-        headers: { "X-Book-Title": encodeURIComponent(title), "Content-Type": "text/plain" },
+        headers: {
+          "X-Book-Title": encodeURIComponent(importTitle(file.name)),
+          "X-Book-File": importFileName(file.name),
+          "Content-Type": "application/octet-stream",
+        },
       });
       msg.textContent = "";
       go("#/read/" + id);

@@ -18,12 +18,20 @@ with 第三回 is not taken as a heading.
 Sections with no body (a table of contents at the top of the file, or a volume heading
 directly followed by its first chapter) are dropped. Text before the first heading
 becomes a "preamble" section. A book with no headings is one "whole" section.
+
+Some files print each heading twice, as "154.第154章 雾港" and "第154章 雾港" on the next line.
+The first line is then left out of every section, so that it is not read aloud.
+
+A file that says itself where its chapters start (EPUB, DOCX ...) is split by
+chapters_from_heads instead, with the same rules for sections.
 """
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+
+from .textio import MAX_TITLE_CHARS
 
 MAX_HEADING_CHARS = 60
 
@@ -225,6 +233,34 @@ class Chapter:
         }
 
 
+# A numbered heading that may have the bare chapter number in front of it: 154.第154章 雾港.
+_REPEATED_RE = re.compile(
+    rf"^(?:[0-9０-９]{{1,5}}\s*[.．、:：]?\s*)?第\s*(?P<n>{_NUM})\s*(?P<unit>{_UNIT})"
+    rf"{_NOT_HEADING_AFTER_UNIT}{_SEP}(?P<rest>.*)$"
+)
+
+
+_PROSE_RE = re.compile("[！？!?，,…”」]")
+_NUMBER_PREFIX_RE = re.compile(r"^[0-9０-９]+\s*[.．、:：]?\s*(?=第)")
+
+
+def _repeated(first: str, second: str) -> str | None:
+    """Whether two lines in a row are one heading printed twice: "first" or "second", the
+    one to keep, else None."""
+    if len(first) > MAX_HEADING_CHARS or not is_heading(second):
+        return None
+    if "".join(first.split()) == "".join(second.split()):
+        return "second"
+    a, b = _REPEATED_RE.match(first), _NUMBERED_RE.match(second) and _REPEATED_RE.match(second)
+    if not a or not b or (a["n"], a["unit"]) != (b["n"], b["unit"]):
+        return None
+    names = ["".join(m["rest"].split()) for m in (a, b)]
+    twice_numbered = _NUMBER_PREFIX_RE.match(first)  # 154.第154章: this file prints both
+    if _PROSE_RE.search(second) and names[1] not in names[0] and not twice_numbered:
+        return None  # 第一章？他愣住了！ under a heading is what somebody says
+    return "first" if names[0] and not names[1] else "second"
+
+
 def _numbered_heading(text: str) -> bool:
     return bool(_NUMBERED_RE.match(text) or _ENGLISH_RE.match(text))
 
@@ -251,25 +287,46 @@ def split_chapters(paragraphs: list[str]) -> list[Chapter]:
         specials = [i for i in heads if not _numbered_heading(paragraphs[i].strip())]
         heads = sorted(set(specials) | set(sequence))
 
-    def chars(start: int, end: int) -> int:
-        return sum(len(p) for p in paragraphs[start:end])
+    return _sections(paragraphs, [(i, heading_title(paragraphs[i])) for i in heads])
 
+
+def chapters_from_heads(paragraphs: list[str], heads: list[tuple[int, str]]) -> list[Chapter]:
+    """Chapters where the file itself says they start: (heading paragraph, title), ascending."""
+    return _sections(paragraphs, [(i, title[:MAX_TITLE_CHARS]) for i, title in heads])
+
+
+def _sections(paragraphs: list[str], heads: list[tuple[int, str]]) -> list[Chapter]:
     raw: list[tuple[str, str, int | None, int, int]] = []
     if not heads:
         if paragraphs:
             raw.append(("", "whole", None, 0, len(paragraphs)))
     else:
-        if heads[0] > 0:
-            raw.append(("", "preamble", None, 0, heads[0]))
-        bounds = heads + [len(paragraphs)]
-        for h, nxt in zip(bounds, bounds[1:]):
-            raw.append((heading_title(paragraphs[h]), "chapter", h, h + 1, nxt))
+        def end_before(h: int, start: int) -> int:
+            """Where the text before the heading `h` ends: without a first print of it."""
+            return h - 1 if h > start and _repeated(paragraphs[h - 1], paragraphs[h]) else h
+
+        if heads[0][0] > 0:
+            raw.append(("", "preamble", None, 0, end_before(heads[0][0], 0)))
+        body = 0  # where the text of the section before starts
+        for n, (h, title) in enumerate(heads):
+            start = h + 1
+            nxt = heads[n + 1][0] if n + 1 < len(heads) else len(paragraphs)
+            keep = _repeated(paragraphs[h], paragraphs[start]) if start < nxt else None
+            if keep == "second":
+                h, title = start, heading_title(paragraphs[start])
+            elif h > body and _repeated(paragraphs[h - 1], paragraphs[h]) == "first":
+                h -= 1
+                title = _NUMBER_PREFIX_RE.sub("", heading_title(paragraphs[h]))
+            start += keep is not None
+            body = start
+            raw.append((title, "chapter", h, start, end_before(nxt, start) if nxt < len(paragraphs) else nxt))
 
     chapters: list[Chapter] = []
     for title, kind, heading, start, end in raw:
         if end <= start:
             continue  # table-of-contents entry or a volume heading with no text
         chapters.append(
-            Chapter(len(chapters), title, kind, heading, start, end, chars(start, end))
+            Chapter(len(chapters), title, kind, heading, start, end,
+                    sum(len(p) for p in paragraphs[start:end]))
         )
     return chapters

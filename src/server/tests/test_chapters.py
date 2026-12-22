@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from audiobook.chapters import is_heading, split_chapters
+from audiobook.chapters import chapters_from_heads, is_heading, split_chapters
 from audiobook.textio import decode_upload, paragraphs
 
 REPO = Path(__file__).resolve().parents[3]
@@ -317,3 +317,81 @@ def test_heading_numerals_in_common_odd_forms(numeral, value):
 def test_a_sentence_like_a_named_heading_is_not_one():
     assert not is_heading("第一部，他想了很久。终于走了”")
     assert is_heading("第一部 雾港")
+
+
+def test_chapters_from_heads():
+    paras = ["题记", "上卷", "雾" * 130, "雾很大。", "信", "信到了。", "终"]
+    chapters = chapters_from_heads(paras, [(1, "上卷"), (2, paras[2]), (4, "信"), (6, "终")])
+    # the volume title and the last head have no text of their own
+    assert [(c.index, c.title, c.kind, c.heading, c.start, c.end, c.chars) for c in chapters] == [
+        (0, "", "preamble", None, 0, 1, 2),
+        (1, "雾" * 120, "chapter", 2, 3, 4, 4),
+        (2, "信", "chapter", 4, 5, 6, 4),
+    ]
+
+
+def test_a_book_whose_heads_hold_no_text_is_split_by_its_lines(tmp_path):
+    from audiobook.library import Library
+
+    library = Library(tmp_path)
+    book_id = library.create("第一章\n雾。\n终\n", "书", [(2, "终")])
+    assert [c.title for c in library.chapters(book_id)] == ["第一章"]
+
+
+# --- a heading printed twice ---------------------------------------------------------------
+
+
+def outline(paras, chapters):
+    return [(paras[c.heading] if c.heading is not None else None, c.title, paras[c.start:c.end]) for c in chapters]
+
+
+TWICE = ["书名", "1.第1章 雾", "第1章 雾", "一。", "二。", "2.第2章 港（求票）", "第2章 港", "三。"]
+
+
+def test_heading_printed_twice_in_a_plain_text():
+    assert outline(TWICE, split_chapters(TWICE)) == [
+        (None, "", ["书名"]), ("第1章 雾", "第1章 雾", ["一。", "二。"]), ("第2章 港", "第2章 港", ["三。"])]
+
+
+def test_heading_printed_twice_after_the_place_the_file_names():
+    heads = [(1, TWICE[1]), (5, TWICE[5])]
+    assert outline(TWICE, chapters_from_heads(TWICE, heads)) == outline(TWICE, split_chapters(TWICE))
+
+
+def test_the_heading_with_a_name_is_kept():
+    paras = ["第1章 雾", "第1章", "一。", "后记", "后记", "二。"]
+    assert outline(paras, chapters_from_heads(paras, [(0, "第1章 雾"), (3, "后记")])) == [
+        ("第1章 雾", "第1章 雾", ["一。"]), ("后记", "后记", ["二。"])]
+
+
+@pytest.mark.parametrize("line", ["第2章 港", "第1节 雾", "第1章他来了。", "第1回合开始", "1.第1个人", "一。"])
+def test_other_lines_under_a_heading_stay(line):
+    paras = ["1.第1章 雾", line, "一。"]
+    assert outline(paras, chapters_from_heads(paras, [(0, paras[0])])) == [(paras[0], paras[0], [line, "一。"])]
+
+
+def test_two_entries_with_one_number_stay_two_chapters():
+    paras = ["第1章 上", "一。", "第1章 下", "二。"]
+    assert [c.title for c in chapters_from_heads(paras, [(0, "第1章 上"), (2, "第1章 下")])] == ["第1章 上", "第1章 下"]
+
+
+def test_text_equal_to_a_title_that_is_no_numbered_heading_stays():
+    paras = ["回家", "回家", "一。", "雾港", "雾港", "二。", "终", "终"]
+    assert [x[2] for x in outline(paras, chapters_from_heads(paras, [(0, "回家"), (4, "雾港"), (6, "终")]))] == [
+        ["回家", "一。", "雾港"], ["二。"], ["终"]]
+
+
+@pytest.mark.parametrize("line", ["第一章？他愣住了！", "第一章：究竟写了什么？"])
+def test_speech_that_starts_with_the_chapter_number_stays(line):
+    paras = ["第一章 雾港", line, "一。"]
+    assert outline(paras, chapters_from_heads(paras, [(0, paras[0])]))[0][2] == [line, "一。"]
+
+
+def test_repeated_heading_with_a_question_mark():
+    paras = ["7.第7章 谁来啦（求票）", "第7章 谁来了？", "一。"]
+    assert outline(paras, split_chapters(paras)) == [("第7章 谁来了？", "第7章 谁来了？", ["一。"])]
+
+
+def test_name_only_in_the_first_print():
+    paras = ["第1章 雾", "一。", "2.第2章 港", "第2章", "二。"]
+    assert [(c.title, paras[c.start:c.end]) for c in split_chapters(paras)] == [("第1章 雾", ["一。"]), ("第2章 港", ["二。"])]

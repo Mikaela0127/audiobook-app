@@ -184,6 +184,62 @@ def test_upload_without_title_gets_placeholder(client):
     assert client.get(f"/api/books/{book_id}").json()["title"] == "Untitled"
 
 
+def test_upload_epub_gives_title_author_cover_and_chapters(client):
+    from .test_importers import COVER, PNG, TWO, TWO_TOC, epub
+
+    data = epub(TWO, TWO_TOC, meta="<dc:title>雾港纪事</dc:title><dc:creator>甲</dc:creator>",
+                manifest=COVER.format(' properties="cover-image"'), files={"OEBPS/c.png": PNG})
+    book_id = upload(client, data=data, title="file-name").json()["id"]
+    listed = client.get("/api/books").json()["books"][0]
+    assert (listed["title"], listed["author"]) == ("雾港纪事", "甲")
+    assert client.get(f"/api/books/{book_id}/cover").content == PNG
+    book = client.get(f"/api/books/{book_id}").json()
+    assert (book["split"], [c["title"] for c in book["chapters"]]) == ("headings", ["第一章 雾港", "第二章 来信"])
+
+
+def test_upload_survives_a_cover_and_author_that_cannot_be_kept(client, monkeypatch):
+    from audiobook import shelf
+
+    from .test_importers import TWO, epub
+
+    def fail(*args):
+        raise OSError("disk")
+
+    monkeypatch.setattr(shelf.Shelf, "update_book", fail)
+    data = epub(TWO, meta="<dc:creator>甲</dc:creator>")
+    assert upload(client, data=data).status_code == 201
+
+
+def test_upload_file_name_tells_markdown(client):
+    data = "## 雾\n雾很大。\n## 信\n信到了。\n".encode()
+    for name, titles in (("书.md", ["雾", "信"]), ("书.txt", [""])):
+        book_id = upload(client, data=data, headers={"X-Book-File": quote(name)}).json()["id"]
+        chapters = client.get(f"/api/books/{book_id}").json()["chapters"]
+        assert [c["title"] for c in chapters] == titles
+
+
+@pytest.mark.parametrize("code, status", [
+    ("encoding", 415), ("not_text", 415), ("unsupported", 415), ("damaged", 415), ("pdf", 415),
+    ("mobi", 415), ("drm", 415), ("too_large", 413), ("no_text", 400), ("empty", 400),
+])
+def test_upload_error_statuses(client, monkeypatch, code, status):
+    from audiobook import app
+    from audiobook.textio import TextError
+
+    def refuse(data, filename):
+        raise TextError(code, "")
+
+    monkeypatch.setattr(app, "read_upload", refuse)
+    r = upload(client)
+    assert (r.status_code, r.json()) == (status, {"error": code})
+
+
+def test_upload_pdf_is_refused(client, settings):
+    r = upload(client, data=b"%PDF-1.7")
+    assert (r.status_code, r.json()) == (415, {"error": "pdf"})
+    assert [p.name for p in settings.root.iterdir()] == ["_server"]
+
+
 def test_upload_too_large_by_header(client, settings):
     r = upload(client, data=b"a" * (settings.max_upload_bytes + 1))
     assert r.status_code == 413
@@ -210,7 +266,8 @@ def test_upload_exactly_at_limit_is_accepted(client, settings):
     [
         (b"", 400, "empty"),
         (b"\n \n", 400, "empty"),
-        (b"PK\x03\x04\x14\x00\x00\x00", 415, "not_text"),
+        (b"PK\x03\x04\x14\x00\x00\x00", 415, "damaged"),
+        (b"\x00\x01\x02\x03" * 8, 415, "not_text"),
         (b"\x80\xff\xfe\x81", 415, "encoding"),
     ],
 )
@@ -821,9 +878,9 @@ def test_second_concurrent_upload_is_busy(settings):
 
     real_create = lib.Library.create
 
-    def slow_create(self, text, title):
+    def slow_create(self, *args):
         time.sleep(0.3)
-        return real_create(self, text, title)
+        return real_create(self, *args)
 
     lib.Library.create = slow_create
     try:

@@ -6,7 +6,7 @@ import { StatusBar } from "expo-status-bar";
 import * as SystemUI from "expo-system-ui";
 import { useCallback, useEffect, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
-import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
+import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { loadSession } from "./src/api";
 import { startDrive } from "./src/drive";
@@ -27,7 +27,7 @@ import { ReaderScreen } from "./src/screens/Reader";
 import { StudioScreen } from "./src/screens/Studio";
 import { VoicesScreen } from "./src/screens/Voices";
 import { color, font, space } from "./src/theme";
-import { Loading } from "./src/ui";
+import { Loading, Segmented } from "./src/ui";
 
 SystemUI.setBackgroundColorAsync(color.background);
 
@@ -76,7 +76,7 @@ function Shell({ onUnpaired }: { onUnpaired: () => void }) {
   // The reader has the screen to itself: no now-playing bar, no tabs.
   if (nav.route.name === "reader") return <ReaderScreen key={nav.route.id} id={nav.route.id} />;
   return (
-    <SafeAreaView style={styles.safe} edges={["top", "left", "right", "bottom"]}>
+    <SafeAreaView style={styles.safe} edges={["top", "left", "right"]}>
       {/* Keyed by tab: the same page kind in two tabs (a book's cast) never shares state. */}
       <View style={styles.body} key={nav.tab}>
         <Screen route={nav.route} onUnpaired={onUnpaired} />
@@ -110,29 +110,18 @@ function Screen({ route, onUnpaired }: { route: Route; onUnpaired: () => void })
 
 const TAB_LABEL: Record<Tab, string> = { shelf: "tabShelf", studio: "tabStudio", me: "tabMe" };
 
+/** The tabs on white down to the edge of the screen, under the system's gesture bar too. */
 function TabBar() {
   const { t } = useI18n();
   const nav = useNav();
+  const { bottom } = useSafeAreaInsets();
   return (
-    <View style={styles.tabs} accessibilityRole="tablist">
-      {TABS.map((tab) => {
-        const selected = nav.tab === tab;
-        return (
-          <Pressable
-            key={tab}
-            accessibilityRole="tab"
-            accessibilityState={{ selected }}
-            onPress={() => nav.setTab(tab)}
-            style={styles.tab}
-          >
-            <View style={[styles.tabPill, selected && styles.tabPillOn]}>
-              <Text numberOfLines={1} style={[styles.tabText, selected && styles.tabTextOn]}>
-                {t(TAB_LABEL[tab])}
-              </Text>
-            </View>
-          </Pressable>
-        );
-      })}
+    <View style={[styles.tabs, { paddingBottom: 8 + bottom }]}>
+      <Segmented
+        items={TABS.map((tab) => ({ key: tab, label: t(TAB_LABEL[tab]) }))}
+        value={nav.tab}
+        onChange={nav.setTab}
+      />
     </View>
   );
 }
@@ -195,17 +184,12 @@ function MiniPlayer() {
 const styles = StyleSheet.create({
   safe: { flex: 1, backgroundColor: color.background },
   tabs: {
-    flexDirection: "row",
-    paddingVertical: 6,
+    paddingTop: 8,
+    paddingHorizontal: space.page,
     borderTopWidth: StyleSheet.hairlineWidth,
     borderTopColor: color.border,
     backgroundColor: color.surface,
   },
-  tab: { flex: 1, alignItems: "center", paddingVertical: 2 },
-  tabPill: { minWidth: 72, alignItems: "center", paddingHorizontal: 16, paddingVertical: 7, borderRadius: 999 },
-  tabPillOn: { backgroundColor: color.lavender },
-  tabText: { fontFamily: font.display, fontSize: 14, color: color.muted },
-  tabTextOn: { color: color.lavenderInk, fontWeight: font.heading },
   body: { flex: 1 },
   mini: {
     flexDirection: "row",

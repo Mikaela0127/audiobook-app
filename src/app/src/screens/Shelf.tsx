@@ -2,7 +2,7 @@
 // the books as a list or a grid of covers. Tapping a book opens the reader at its reading
 // place; a long press opens its menu (details, listen, downloads, pin, group, rename,
 // cover, delete, making the audiobook). "Select" edits several books at once; in the
-// manual order "Arrange" moves books up and down. "+" uploads a TXT. The arrangement
+// manual order "Arrange" moves books up and down. "+" imports a book file. The arrangement
 // lives on the laptop, so every change to it needs the laptop. The list kept on the phone
 // shows at once and stays when the laptop cannot be reached; when it can, every book's
 // text, cast, position and cover are brought up to date in the background.
@@ -42,6 +42,7 @@ import {
 import { useDriveAuth } from "../driveAuth";
 import { playable } from "../format";
 import { useI18n } from "../i18n";
+import { importHeaders, IMPORT_TYPES, MAX_IMPORT_BYTES } from "../importing";
 import { errorText, isNetwork, isUnauthorised, useNav } from "../nav";
 import { getPlayerState, resume, stop } from "../player";
 import { getPosition } from "../positions";
@@ -366,22 +367,22 @@ export function ShelfScreen() {
   async function pickAndUpload() {
     setUpload("");
     const picked = await DocumentPicker.getDocumentAsync({
-      type: ["text/plain", "application/octet-stream"],
+      type: IMPORT_TYPES,
       copyToCacheDirectory: true,
       multiple: false,
     });
     if (picked.canceled || !picked.assets?.[0]) return;
     const asset = picked.assets[0];
     const file = new File(asset.uri);
-    const title = asset.name.replace(/\.txt$/i, "");
     setUploading(true);
     setUpload(t("uploading"));
     try {
+      if (file.size > MAX_IMPORT_BYTES) throw new HttpError(413, "too_large");
       const res = await rawFetch("/api/books", {
         read: "json",
         method: "POST",
         body: new Uint8Array(await file.arrayBuffer()),
-        headers: { "X-Book-Title": encodeURIComponent(title), "Content-Type": "text/plain" },
+        headers: importHeaders(asset.name),
       });
       const data = res.data;
       if (res.status === 401) return nav.unpaired();

@@ -27,7 +27,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from .chapters import Chapter, split_chapters
+from .chapters import Chapter, chapters_from_heads, split_chapters
 from .textio import MAX_CHAPTERS, MAX_PARAGRAPHS, TextError, paragraphs
 
 BOOK_ID_RE = re.compile(r"\A[0-9a-f]{12}\Z")
@@ -272,15 +272,18 @@ class Library:
             raise BookNotFound(book_id)
         return self.root / book_id
 
-    def create(self, text: str, title: str) -> str:
-        """Store normalised `text` as a new book and return its id.
+    def create(self, text: str, title: str, heads: list[tuple[int, str]] | None = None) -> str:
+        """Store normalised `text` as a new book and return its id. `heads`: the chapter
+        starts the file itself gave (importers.Imported), else they are found in the text.
 
         Raises TextError if the text has more paragraphs or chapters than any real book.
         """
         paras = paragraphs(text)
         if len(paras) > MAX_PARAGRAPHS:
             raise TextError("too_many_lines", "the file has too many paragraphs")
-        chapters = split_chapters(paras)
+        chapters = chapters_from_heads(paras, heads) if heads else []
+        if not any(c.kind == "chapter" for c in chapters):
+            chapters = split_chapters(paras)
         if len(chapters) > MAX_CHAPTERS:
             raise TextError("too_many_chapters", "the file has too many chapter headings")
         if not title:

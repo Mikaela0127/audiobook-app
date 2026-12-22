@@ -53,3 +53,12 @@ local.env
 # Windows installer build output
 installer/build/
 installer/dist/
+
+# Agent instructions and session notes: never in the public copy
+CLAUDE.md
+CLAUDE.local.md
+AGENTS.md
+GEMINI.md
+STATE.md
+.claude/
+.gemini/
