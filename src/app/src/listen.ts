@@ -8,7 +8,7 @@
 // indexes (JavaScript string positions). Everything here that leaves this module is UTF-16.
 import { lineOf, type Layout, type Page } from "./reader.ts";
 import { renderNext } from "./renderorder.ts";
-import type { Book, Chapter, Run, Unit } from "./types";
+import type { AttributionModel, Book, Chapter, Run, Unit } from "./types";
 
 // --- code points and UTF-16 --------------------------------------------------------------------
 
@@ -551,11 +551,47 @@ export function chapterBeside<C extends Pick<Chapter, "index" | "audio_seconds">
   return null;
 }
 
-/** What analysing the rest of the book would cost, in CNY (as Studio estimates it). */
-export function analysisCost(book: Pick<Book, "chapters" | "attribution">): { peak: number; offpeak: number } {
-  const chars = book.chapters.filter((c) => !c.attributed).reduce((n, c) => n + c.chars, 0);
-  const peak = (chars / 1000) * book.attribution.cny_per_1k_chars_peak;
-  return { peak, offpeak: peak / 2 };
+/** The model that labels the book; a laptop older than the choice of model has DeepSeek only. */
+export function bookModel(a: Pick<Book["attribution"], "model" | "cny_per_1k_chars_peak">): AttributionModel {
+  return (
+    a.model ?? {
+      key: "deepseek/deepseek-flash",
+      provider: "deepseek",
+      provider_name: "DeepSeek",
+      id: "deepseek-flash",
+      name: "DeepSeek Flash",
+      currency: "CNY",
+      per_1k_chars: a.cny_per_1k_chars_peak,
+      has_offpeak: true,
+    }
+  );
+}
+
+export type AnalysisCost = { peak: number; offpeak: number | null; currency: AttributionModel["currency"] };
+
+/** What a model would charge for these chapters; offpeak is null where the hour makes no difference. */
+export function analysisCost(
+  chapters: Pick<Book["chapters"][number], "attributed" | "chars">[],
+  model: AttributionModel,
+): AnalysisCost {
+  const chars = chapters.filter((c) => !c.attributed).reduce((n, c) => n + c.chars, 0);
+  const peak = (chars / 1000) * model.per_1k_chars;
+  return { peak, offpeak: model.has_offpeak ? peak / 2 : null, currency: model.currency };
+}
+
+/** A sum in its own currency. What costs something never shows as 0.00. */
+export function money(currency: AttributionModel["currency"], x: number): string {
+  const sign = currency === "CNY" ? "¥" : "$";
+  return x > 0 && x < 0.005 ? `<${sign}0.01` : sign + x.toFixed(x >= 10 ? 1 : 2);
+}
+
+export function estimateText(
+  t: (key: string, vars?: Record<string, string | number>) => string,
+  { peak, offpeak, currency }: AnalysisCost,
+): string {
+  return offpeak === null
+    ? t("attribEstimateFlat", { cost: money(currency, peak) })
+    : t("attribEstimate", { peak: money(currency, peak), offpeak: money(currency, offpeak) });
 }
 
 // --- speed ---------------------------------------------------------------------------------------

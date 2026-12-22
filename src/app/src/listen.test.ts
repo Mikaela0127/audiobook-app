@@ -5,6 +5,9 @@ import { test } from "node:test";
 import {
   alongEdge,
   analysisCost,
+  bookModel,
+  estimateText,
+  money,
   audioState,
   bandScroll,
   chapterBeside,
@@ -383,13 +386,18 @@ test("playing goes on to the chapter beside, passing over empty ones only", () =
 });
 
 test("the cost of analysing the rest of the book", () => {
-  const b = {
-    chapters: [chapter({ attributed: false, chars: 3000 }), chapter({ attributed: true, chars: 9000 })],
-    attribution: { cny_per_1k_chars_peak: 0.02 },
-  } as unknown as Pick<Book, "chapters" | "attribution">;
-  const cost = analysisCost(b);
-  assert.ok(Math.abs(cost.peak - 0.06) < 1e-9);
-  assert.ok(Math.abs(cost.offpeak - 0.03) < 1e-9);
+  const chapters = [chapter({ attributed: false, chars: 3000 }), chapter({ attributed: true, chars: 9000 })];
+  // A laptop older than the choice of model sends only the CNY price.
+  const old = bookModel({ cny_per_1k_chars_peak: 2 });
+  assert.equal(old.provider_name, "DeepSeek");
+  assert.deepEqual(analysisCost(chapters, old), { peak: 6, offpeak: 3, currency: "CNY" });
+  const model = { ...old, provider: "openai", currency: "USD" as const, per_1k_chars: 1, has_offpeak: false };
+  assert.equal(bookModel({ model, cny_per_1k_chars_peak: 7 }), model);
+  assert.deepEqual(analysisCost(chapters, model), { peak: 3, offpeak: null, currency: "USD" });
+  const t = (key: string, vars?: object) => key + JSON.stringify(vars);
+  assert.equal(estimateText(t, analysisCost(chapters, old)), 'attribEstimate{"peak":"¥6.00","offpeak":"¥3.00"}');
+  assert.equal(estimateText(t, analysisCost(chapters, model)), 'attribEstimateFlat{"cost":"$3.00"}');
+  assert.deepEqual([money("USD", 12.34), money("USD", 0.001), money("CNY", 0)], ["$12.3", "<$0.01", "¥0.00"]);
 });
 
 // --- speed ------------------------------------------------------------------------------------------

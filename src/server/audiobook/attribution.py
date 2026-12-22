@@ -1,11 +1,12 @@
-"""Speaker attribution: DeepSeek labels who speaks every quote, chapter by chapter.
+"""Speaker attribution: a language model labels who speaks every quote, chapter by chapter.
 
 The model gets the character list built so far and one chapter (or part of a long
 chapter) as numbered paragraphs with a marker before every quote, and returns a short
 label per marker plus the people it adds or changes. It returns only labels, never text,
-so the book cannot be altered. The model's thinking is off: on the checked test chapters
+so the book cannot be altered. DeepSeek's thinking is off: on the checked test chapters
 it changed no label and was most of the cost (2026-12-22). Quotes are cut by
-`quotes.quote_spans` (quote-split/1).
+`quotes.quote_spans` (quote-split/1). The services, their prices and the client are in
+`providers.py`.
 
 Results live in `<book>/cast/`:
 - `characters.json`: the character list (cast/0.1 `characters`);
@@ -20,48 +21,34 @@ attribution again retries it.
 
 The answer is untrusted: every id, name and label is checked and capped before it is
 stored, and speakers missing from the character list go to the narrator.
-
-The API key is read from Windows Credential Manager by the server process for each job.
-It is sent only in the Authorization header to the provider (no proxy, no redirect)
-and never logged, stored, or put into an exception.
 """
 
 from __future__ import annotations
 
-import http.client
 import json
 import logging
 import re
 import threading
 import time
-import urllib.error
-import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .chapters import Chapter
+from . import providers
 from .library import _write_json
+from .providers import CHUNK_CHARS, AttributionError, Model
 from .quotes import SEGMENTER, quote_spans, text_hash
 from .textio import clean_title, paragraphs
 
 log = logging.getLogger(__name__)
 
-KEYRING_SERVICE = "audiobook-app"
-KEYRING_KEY_USER = "deepseek-api-key"
-
-BASE_URL = "https://api.deepseek.com"
-MODEL = "deepseek-flash"
-# CNY per 1M tokens at peak (cache-hit input, cache-miss input, output); off-peak is half.
-# api-docs.deepseek.com/zh-cn/quick_start/pricing, read 2026-12-19.
-PRICE_PEAK_CNY = (0.04, 2.0, 8.0)
-# Peak cost per 1,000 characters of book text, measured on two chapters (9,409 characters)
-# on 2026-12-22: 0.0033 and 0.0045 CNY, rounded up. A whole book is not measured yet.
-COST_PER_1K_CHARS_CNY = 0.005
-# Books attributed before the CNY prices kept a USD total; the two price lists differ by
-# this factor on every line, so the old total converts exactly.
+# Books attributed before the CNY prices kept a USD total; the two DeepSeek price lists
+# differ by this factor on every line, so the old total converts exactly.
 USD_TO_CNY_PRICE = 8.0 / 1.2
+# Only for clients older than the choice of provider, which show every estimate in CNY.
+ROUGH_USD_TO_CNY = 7.0
 # DeepSeek's peak hours: Beijing time, Monday to Friday, 09:00-12:00 and 14:00-18:00.
 # Chinese public holidays are off-peak but are not known here, so they count as peak:
 # an off-peak-only run may wait longer than needed, never pays more.
@@ -71,22 +58,17 @@ OFFPEAK_RECHECK = 300  # seconds between checks while waiting for off-peak hours
 # A request sent this close to the start of peak hours may arrive in them: wait instead.
 PEAK_MARGIN = timedelta(seconds=30)
 
-CHUNK_CHARS = 8000  # one request covers at most this much text, cut at paragraphs
 MAX_PART_CHARS = 4 * CHUNK_CHARS  # a single paragraph longer than this is not sent
 MAX_MARKERS_PER_PART = 300  # and at most this many quotes
-CALL_TIMEOUT = 300  # seconds per socket read; a chapter takes about 5 s
-CALL_DEADLINE = 600  # seconds for a whole answer
-MAX_RESPONSE_BYTES = 4 * 1024 * 1024
-RETRY_WAITS = (10, 30, 60)  # seconds before each retry of a busy or unreachable API
 MAX_MISSING_SHARE = 0.1  # more markers missing than this: ask once more
 MAX_CHARACTERS = 2000
 MAX_NEW_PER_ANSWER = 200
 MAX_LINE_KEYS = 4000  # distinct speakers (joint ids included) counted in status.json
 MAX_JOINT_KEYS = 500  # of which joint ids, at most
-MAX_USAGE_TOKENS = 10**8  # a token count above this in an answer is not believed
 PROMPT_LIST_CHARS = 40_000  # the character list sent with each request, at most
 PROMPT_ALIASES = 8  # aliases per character sent with each request
 MAX_CONSECUTIVE_FAILURES = 5  # failed chapters in a row (not refusals): stop the job
+MAX_CONSECUTIVE_REFUSALS = 20  # refused chapters in a row: this model will not do this book
 
 GENDERS = ("male", "female", "unknown")
 AGE_BANDS = ("child", "teen", "young-adult", "adult", "middle-aged", "elderly", "unknown")
@@ -137,17 +119,6 @@ entry you change (for example to add an alias), each with every field:
 "minor": true or false}}. "minor" is true for walk-ons such as a servant or a guard."""
 
 
-class AttributionError(Exception):
-    """`code` is shown in the UI. A fatal error stops the job (no key, rejected key, no
-    balance, API unreachable); any other error fails only the chapter being labelled."""
-
-    def __init__(self, code: str, fatal: bool, usage: dict | None = None):
-        super().__init__(code)
-        self.code = code
-        self.fatal = fatal
-        self.usage = usage or {}  # tokens the failed request still cost
-
-
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -170,141 +141,6 @@ def peak_ends(when: datetime) -> datetime | None:
 
 def is_peak(when: datetime) -> bool:
     return peak_ends(when) is not None
-
-
-# --- the provider ---------------------------------------------------------------------
-
-
-def _usable_key(key) -> bool:
-    return (isinstance(key, str) and bool(key) and key.isascii() and key.isprintable()
-            and not any(c.isspace() for c in key))
-
-
-def load_key() -> str:
-    """The DeepSeek key from Credential Manager; AttributionError("no_key") if absent."""
-    import keyring
-
-    try:
-        key = keyring.get_password(KEYRING_SERVICE, KEYRING_KEY_USER)
-    except Exception:  # noqa: BLE001 - any backend failure means no usable key
-        key = None
-    key = key.strip() if isinstance(key, str) else None
-    if not _usable_key(key):
-        raise AttributionError("no_key", fatal=True)
-    return key
-
-
-@dataclass
-class Answer:
-    content: str
-    usage: dict
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """A redirect becomes an HTTPError: the key and the book text never go elsewhere."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-def _default_opener():
-    # No proxies (the system proxy settings are not consulted) and no redirects.
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect()).open
-
-
-def _read_capped(response, deadline: float) -> bytes:
-    chunks, size = [], 0
-    while True:
-        if time.monotonic() > deadline:
-            raise TimeoutError("answer took too long")
-        # read1 returns after one network read, so the deadline is checked between them.
-        chunk = getattr(response, "read1", response.read)(64 * 1024)
-        if not chunk:
-            return b"".join(chunks)
-        size += len(chunk)
-        if size > MAX_RESPONSE_BYTES:
-            raise AttributionError("bad_response", fatal=False)
-        chunks.append(chunk)
-
-
-class DeepSeek:
-    """Chat completions over HTTPS with the stdlib. `wait(seconds)` sleeps between
-    retries and returns True when the job should stop instead."""
-
-    def __init__(self, key: str, opener=None):
-        if not _usable_key(key):
-            raise AttributionError("no_key", fatal=True)
-        self._key = key
-        self._open = opener or _default_opener()
-
-    def __repr__(self) -> str:  # never show the key
-        return "DeepSeek()"
-
-    def complete(self, system: str, user: str, wait: Callable[[float], bool]) -> Answer:
-        body = json.dumps({
-            "model": MODEL,
-            "messages": [{"role": "system", "content": system},
-                         {"role": "user", "content": user}],
-            "response_format": {"type": "json_object"},
-            "temperature": 0,
-            "thinking": {"type": "disabled"},
-        }, ensure_ascii=False).encode("utf-8")
-        last = "network"
-        for attempt in range(len(RETRY_WAITS) + 1):
-            if attempt and wait(RETRY_WAITS[attempt - 1]):
-                raise AttributionError("stopped", fatal=True)
-            request = urllib.request.Request(
-                BASE_URL + "/chat/completions", data=body, method="POST",
-                headers={"Content-Type": "application/json"})
-            request.add_unredirected_header("Authorization", "Bearer " + self._key)
-            try:
-                with self._open(request, timeout=CALL_TIMEOUT) as response:
-                    raw = _read_capped(response, time.monotonic() + CALL_DEADLINE)
-            except urllib.error.HTTPError as exc:
-                code = exc.code
-                detail = _error_detail(exc)
-                exc.close()
-                if code in (401, 403):
-                    raise AttributionError("auth", fatal=True) from None
-                if code == 402:
-                    raise AttributionError("balance", fatal=True) from None
-                if code in (429, 500, 502, 503, 504):
-                    last = "rate" if code == 429 else "server"
-                    continue
-                if 300 <= code < 400:
-                    raise AttributionError("redirect", fatal=True) from None
-                if code == 400 and "risk" in detail:
-                    raise AttributionError("content_filter", fatal=False) from None
-                raise AttributionError("bad_request", fatal=False) from None
-            except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException):
-                last = "network"
-                continue
-            return _answer(raw)
-        raise AttributionError(last, fatal=True)
-
-
-def _error_detail(exc: urllib.error.HTTPError) -> str:
-    """A little of an error body, lowercased, only to classify it; never stored."""
-    try:
-        return exc.read(2048).decode("utf-8", "replace").lower()
-    except Exception:  # noqa: BLE001
-        return ""
-
-
-def _answer(raw: bytes) -> Answer:
-    try:
-        data = json.loads(raw)
-        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
-        choice = data["choices"][0]
-        content = choice["message"]["content"]
-        finish = choice.get("finish_reason")
-    except (ValueError, RecursionError, KeyError, IndexError, TypeError, AttributeError):
-        raise AttributionError("bad_response", fatal=False) from None
-    if finish == "content_filter":
-        raise AttributionError("content_filter", fatal=False, usage=usage)
-    if finish == "length" or not isinstance(content, str):
-        raise AttributionError("bad_response", fatal=False, usage=usage)
-    return Answer(content, usage)
 
 
 # --- the request ----------------------------------------------------------------------
@@ -352,12 +188,12 @@ class ChapterText:
         out.append(text[last:])
         return f"p{p}: " + "".join(out)
 
-    def parts(self) -> list[Part]:
+    def parts(self, chunk: int | None = None) -> list[Part]:
         groups: list[list[int]] = [[]]
         size = quotes = 0
         for p, text in enumerate(self.paragraphs):
             n = len(self.spans[p])
-            if groups[-1] and (size + len(text) > CHUNK_CHARS or quotes + n > MAX_MARKERS_PER_PART):
+            if groups[-1] and (size + len(text) > (chunk or CHUNK_CHARS) or quotes + n > MAX_MARKERS_PER_PART):
                 groups.append([])
                 size = quotes = 0
             groups[-1].append(p)
@@ -628,23 +464,20 @@ def count_lines(record: dict, lines: dict[str, dict[str, int]]) -> int:
     return narrator
 
 
-def _add_usage(total: dict, usage: dict, when: datetime | None = None) -> None:
-    def num(key):
-        value = usage.get(key)
-        ok = isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= MAX_USAGE_TOKENS
-        return value if ok else 0
-
-    prompt = num("prompt_tokens")
-    hit = num("prompt_cache_hit_tokens")
-    miss = num("prompt_cache_miss_tokens") or max(prompt - hit, 0)
-    out = num("completion_tokens")
-    total["prompt_tokens"] = total.get("prompt_tokens", 0) + prompt
-    total["completion_tokens"] = total.get("completion_tokens", 0) + out
+def _add_usage(total: dict, usage: dict, when: datetime | None = None,
+               model: Model = providers.DEFAULT) -> None:
+    """Add a request to a book's totals. Money is kept per currency, never added across."""
+    tokens = providers.count_tokens(usage)
+    total["prompt_tokens"] = total.get("prompt_tokens", 0) + tokens["prompt"]
+    total["completion_tokens"] = total.get("completion_tokens", 0) + tokens["out"]
     total["requests"] = total.get("requests", 0) + 1
-    hit_p, miss_p, out_p = PRICE_PEAK_CNY
-    rate = 1.0 if is_peak(when or _utcnow()) else 0.5
-    total["cost_cny"] = round(
-        cost_cny(total) + rate * (hit * hit_p + miss * miss_p + out * out_p) / 1e6, 5)
+    rate = 0.5 if model.provider.offpeak and not is_peak(when or _utcnow()) else 1.0
+    spent = rate * providers.cost(model, tokens)
+    total["cost_cny"] = cost_cny(total)  # an old USD total is converted on the way
+    if model.provider.currency == "CNY":
+        total["cost_cny"] = round(total["cost_cny"] + spent, 5)
+    else:
+        total["cost_usd"] = round(cost_usd(total) + spent, 6)
 
 
 class _Stopped(Exception):
@@ -659,7 +492,9 @@ class BookRun:
     """One pass over a book's chapters. Owns the in-memory character list and counts."""
 
     def __init__(self, book: Path, client, should_stop: Callable[[], bool],
-                 wait: Callable[[float], bool], gate: Callable[[], None] = lambda: None):
+                 wait: Callable[[float], bool], gate: Callable[[], None] = lambda: None,
+                 model: Model = providers.DEFAULT):
+        self.model = model  # for the price
         self.gate = gate  # called before every request: off-peak wait, chapter still chosen
         self.book = book
         self.folder = cast_dir(book)
@@ -713,9 +548,9 @@ class BookRun:
                 answer = self.client.complete(SYSTEM_PROMPT, message, retry_wait)
             except AttributionError as exc:
                 if exc.usage:
-                    _add_usage(self.usage, exc.usage, sent[0])
+                    _add_usage(self.usage, exc.usage, sent[0], self.model)
                 raise
-            _add_usage(self.usage, answer.usage, sent[0])
+            _add_usage(self.usage, answer.usage, sent[0], self.model)
             new_updates, got = parse_answer(answer.content, part.markers)
             updates += new_updates
             labels.update(got)  # a later answer wins where both have a label
@@ -729,13 +564,15 @@ class BookRun:
         """Labels for every marker of a chapter. Saves progress after each part of a
         chapter that needs several requests (then calls on_part); raises _Stopped when
         asked to stop."""
-        parts = text.parts()
+        chunk = self.model.chunk_chars or CHUNK_CHARS
+        parts = text.parts(chunk)
         chash = text_hash("\n".join(text.paragraphs))
         ppath = partial_file(self.book, text.index)
         start, labels = 0, {}
         partial = _read_json(ppath, None) if len(parts) > 1 else None
         if (self.had_characters and isinstance(partial, dict) and partial.get("hash") == chash
-                and partial.get("parts") == len(parts) and isinstance(partial.get("labels"), dict)
+                and partial.get("parts") == len(parts)
+                and partial.get("chunk", CHUNK_CHARS) == chunk and isinstance(partial.get("labels"), dict)
                 and all(isinstance(v, dict) for v in partial["labels"].values())
                 and type(partial.get("done")) is int and 0 < partial["done"] < len(parts)):
             start = partial["done"]
@@ -756,7 +593,7 @@ class BookRun:
             labels.update(drop_unknown_speakers(characters, got))
             if number + 1 < len(parts):
                 self.save_characters(characters)
-                _write_json(ppath, {"version": 1, "hash": chash, "parts": len(parts),
+                _write_json(ppath, {"version": 1, "hash": chash, "parts": len(parts), "chunk": chunk,
                                     "done": number + 1, "labels": labels})
                 on_part()
         self.characters = characters
@@ -764,7 +601,7 @@ class BookRun:
 
 
 def run_book(book: Path, client, should_stop: Callable[[], bool],
-             wait: Callable[[float], bool]) -> str:
+             wait: Callable[[float], bool], model: Model = providers.DEFAULT) -> str:
     """Label every selected chapter without a result yet (options.json: which chapters,
     off-peak hours only; read again before each chapter, so a change applies to a running
     job). Returns "done" or "stopped"; raises a fatal AttributionError. Writes progress
@@ -774,7 +611,7 @@ def run_book(book: Path, client, should_stop: Callable[[], bool],
     meta = json.loads((book / "chapters.json").read_text(encoding="utf-8"))
     chapters = [Chapter(**c) for c in meta["chapters"]]
     paras = paragraphs((book / "source.txt").read_text(encoding="utf-8"))
-    run = BookRun(book, client, should_stop, wait, lambda: gate())
+    run = BookRun(book, client, should_stop, wait, lambda: gate(), model)
     narrator = 0
     done_set: set[int] = set()
     for chapter in chapters:
@@ -783,7 +620,7 @@ def run_book(book: Path, client, should_stop: Callable[[], bool],
             narrator += count_lines(record, run.lines)
             done_set.add(chapter.index)
     failed: list[dict] = []
-    failures_in_a_row = 0
+    failures_in_a_row = refusals_in_a_row = 0
     all_indexes = {c.index for c in chapters}
     tried: set[int] = set()  # failed in this run: retried by the next start, not now
     current = {"index": None}
@@ -796,7 +633,7 @@ def run_book(book: Path, client, should_stop: Callable[[], bool],
         chosen = read_options(book)["chapters"]  # never raises: a stop must still be saved
         sel = all_indexes if chosen is None else all_indexes & set(chosen)
         _write_json(run.folder / "status.json", {
-            "version": 1, "state": state, "updated": _now(), "model": MODEL,
+            "version": 1, "state": state, "updated": _now(), "model": model.wire_id,
             "chapters_total": len(sel), "chapters_done": len(done_set & sel), "failed": failed,
             "usage": run.usage, "lines": run.lines, "narrator_quotes": narrator,
         })
@@ -809,7 +646,7 @@ def run_book(book: Path, client, should_stop: Callable[[], bool],
             options = read_options(book, strict=True)  # one snapshot for both checks
             if current["index"] not in selected(options):
                 raise _Unchosen
-            if not options["offpeak"]:
+            if not (options["offpeak"] and model.provider.offpeak):
                 break
             now = _utcnow()
             end = peak_ends(now) or peak_ends(now + PEAK_MARGIN)
@@ -857,16 +694,19 @@ def run_book(book: Path, client, should_stop: Callable[[], bool],
             log.warning("attribution: chapter %d failed: %s", chapter.index, exc.code)
             failed.append({"index": chapter.index, "code": exc.code})
             tried.add(chapter.index)
-            # Refusals are about one chapter's content and too_long costs nothing; other
-            # failures in a row mean something is wrong with every request: stop paying.
+            # A refusal is about one chapter's content, until very many come in a row, and
+            # too_long costs nothing; other failures in a row mean something is wrong with
+            # every request: stop paying.
+            if exc.code == "content_filter":
+                refusals_in_a_row += 1
             if exc.code not in ("content_filter", "too_long"):
                 failures_in_a_row += 1
-            if failures_in_a_row >= MAX_CONSECUTIVE_FAILURES:
+            if failures_in_a_row >= MAX_CONSECUTIVE_FAILURES or refusals_in_a_row >= MAX_CONSECUTIVE_REFUSALS:
                 save("failed")
                 raise AttributionError("too_many_failures", fatal=True) from None
             save("running")
             continue
-        failures_in_a_row = 0
+        failures_in_a_row = refusals_in_a_row = 0
         record = chapter_record(text, labels)
         run.save_characters(run.characters)
         _write_json(chapter_file(book, chapter.index), record)
@@ -889,45 +729,81 @@ def _status(book: Path) -> dict:
     return status if isinstance(status, dict) else {}
 
 
+def _amount(value) -> float | None:
+    """A sum from a book's file; None when it is not one (missing, negative, NaN, ...)."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value < 1e9:
+        return float(value)
+    return None
+
+
 def cost_cny(usage: dict) -> float:
     """The CNY spent so far; a total kept in USD before the CNY prices is converted."""
-    value = usage.get("cost_cny")
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return float(value)
-    old = usage.get("cost_usd_peak")
-    ok = isinstance(old, (int, float)) and not isinstance(old, bool)
-    return round(old * USD_TO_CNY_PRICE, 5) if ok else 0.0
+    value = _amount(usage.get("cost_cny"))
+    if value is None:
+        value = round((_amount(usage.get("cost_usd_peak")) or 0.0) * USD_TO_CNY_PRICE, 5)
+    return value
+
+
+def cost_usd(usage: dict) -> float:
+    """The USD spent with the services that charge in USD (the old DeepSeek total in USD
+    is `cost_usd_peak`, and counts as CNY)."""
+    return _amount(usage.get("cost_usd")) or 0.0
 
 
 _options_lock = threading.Lock()
 
 
 def read_options(book: Path, strict: bool = False) -> dict:
-    """Which chapters to attribute (None: all) and whether to wait for off-peak hours.
-    A damaged file must not turn into "all chapters at peak prices" for a run: strict
-    (the run) raises a fatal error; the API just shows the defaults."""
+    """Which chapters to attribute (None: all), whether to wait for off-peak hours, and
+    the model the book was started with (None: not recorded). A damaged file must not
+    turn into "all chapters at peak prices" for a run: strict (the run) raises a fatal
+    error; the API just shows the defaults."""
     raw = _read_json(cast_dir(book) / "options.json", {}, damaged=None)
     chosen = raw.get("chapters") if isinstance(raw, dict) else None
     ok = (isinstance(raw, dict) and (chosen is None or (
         isinstance(chosen, list) and all(type(i) is int for i in chosen)))
         and type(raw.get("offpeak", False)) is bool)
+    model = providers.find(raw.get("provider"), raw.get("model"), book.parent / "_server") if ok else None
+    if ok and strict and model is None and raw.get("model") is not None:
+        ok = False  # a model this version does not have: never go on with another by itself
     if not ok:
         if strict:
             raise AttributionError("damaged_options", fatal=True)
-        return {"chapters": None, "offpeak": False}
-    return {"chapters": chosen, "offpeak": raw.get("offpeak") is True}
+        return {"chapters": None, "offpeak": False, "model": None}
+    return {"chapters": chosen, "offpeak": raw.get("offpeak") is True,
+            "model": model}
 
 
-def write_options(book: Path, chapters: list[int] | None, offpeak: bool) -> None:
-    with _options_lock:  # two quick requests must not share the .tmp file
+def lost_model(book: Path) -> bool:
+    """The book names a model that cannot be found (its own settings file is damaged):
+    starting it again must not go on with another one unasked."""
+    raw = _read_json(cast_dir(book) / "options.json", {}, damaged=None)
+    return (isinstance(raw, dict) and raw.get("model") is not None
+            and providers.find(raw.get("provider"), raw.get("model"), book.parent / "_server") is None)
+
+
+def write_options(book: Path, chapters: list[int] | None, offpeak: bool, model: Model) -> None:
+    with _options_lock:
         cast_dir(book).mkdir(exist_ok=True)
         _write_json(cast_dir(book) / "options.json", {
             "version": 1, "chapters": None if chapters is None else sorted(set(chapters)),
-            "offpeak": bool(offpeak)})
+            "offpeak": bool(offpeak), "provider": model.provider.id, "model": model.id})
 
 
-def summary(book: Path, chapters: list[dict], now: datetime | None = None) -> dict:
-    """Progress and money for the API. `chapters` is the book's list (index, chars)."""
+def book_model(book: Path, chosen: Model, strict: bool = False) -> Model:
+    """The model that labels this book. A book keeps the one it was started with, so its
+    chapters are labelled alike; `chosen` (the control panel's) is for a new book. Books
+    started before there was a choice used DeepSeek. strict: as in read_options."""
+    model = read_options(book, strict)["model"]
+    if model is not None:
+        return model
+    return providers.DEFAULT if (cast_dir(book) / "status.json").exists() else chosen
+
+
+def summary(book: Path, chapters: list[dict], now: datetime | None = None,
+            chosen: Model = providers.DEFAULT) -> dict:
+    """Progress and money for the API. `chapters` is the book's list (index, chars);
+    `chosen` is the control panel's model."""
     status = _status(book)
     usage = status.get("usage") if isinstance(status.get("usage"), dict) else {}
     options = read_options(book)
@@ -936,6 +812,8 @@ def summary(book: Path, chapters: list[dict], now: datetime | None = None) -> di
     sel = indexes if options["chapters"] is None else indexes & set(options["chapters"])
     left = sum(c["chars"] for c in chapters if c["index"] in sel and c["index"] not in done)
     end = peak_ends(now or _utcnow())
+    model = book_model(book, chosen)
+    old_rate = model.per_1k_chars * (1 if model.provider.currency == "CNY" else ROUGH_USD_TO_CNY)
     return {
         "chapters_total": len(sel),
         "chapters_done": len(done & sel),
@@ -945,10 +823,16 @@ def summary(book: Path, chapters: list[dict], now: datetime | None = None) -> di
         "waiting_offpeak": status.get("state") == "waiting_offpeak",
         "peak_now": end is not None,
         "peak_ends": end.astimezone(timezone.utc).isoformat(timespec="seconds") if end else None,
+        "model": model.describe(),
+        # Set when the control panel now names another model: the user may switch to it. Also
+        # when the book's own cannot be found: a start is refused then unless they switch.
+        "other_model": chosen.describe() if chosen.key != model.key or lost_model(book) else None,
         "cost_cny": round(cost_cny(usage), 4),
-        "estimate_cny_peak": round(left / 1000 * COST_PER_1K_CHARS_CNY, 2),
-        "estimate_cny_offpeak": round(left / 1000 * COST_PER_1K_CHARS_CNY / 2, 2),
-        "cny_per_1k_chars_peak": COST_PER_1K_CHARS_CNY,  # for estimates of another choice
+        "cost_usd": round(cost_usd(usage), 6),
+        # Read only by clients older than `model`.
+        "estimate_cny_peak": round(left / 1000 * old_rate, 2),
+        "estimate_cny_offpeak": round(left / 1000 * old_rate / 2, 2),
+        "cny_per_1k_chars_peak": round(old_rate, 5),
     }
 
 

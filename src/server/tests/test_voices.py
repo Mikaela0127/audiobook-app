@@ -254,7 +254,7 @@ def test_api_voices_flow(tmp_path):
     from audiobook.auth import COOKIE_NAME
     from tests.test_attribution import HOST, TOKEN
     settings = Settings(root=tmp_path / "books", allowed_hosts=[HOST],
-                        attribution_client=FakeClient, gpu_factory=lambda: gpu)
+                        attribution_client=lambda _model: FakeClient(), gpu_factory=lambda: gpu)
     with TestClient(create_app(settings, TOKEN), base_url=f"https://{HOST}") as c:
         c.cookies.set(COOKIE_NAME, TOKEN)
         book_id = upload(c)

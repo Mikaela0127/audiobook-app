@@ -146,10 +146,12 @@ export function Segmented<K extends string>({
   items,
   value,
   onChange,
+  disabled = false,
 }: {
   items: { key: K; label: string }[];
   value: K;
   onChange: (key: K) => void;
+  disabled?: boolean;
 }) {
   const [width, setWidth] = useState(0);
   const index = Math.max(
@@ -178,7 +180,8 @@ export function Segmented<K extends string>({
           <Pressable
             key={item.key}
             accessibilityRole="tab"
-            accessibilityState={{ selected }}
+            accessibilityState={{ selected, disabled }}
+            disabled={disabled}
             onPress={() => onChange(item.key)}
             style={styles.segButton}
           >

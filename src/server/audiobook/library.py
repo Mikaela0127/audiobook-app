@@ -14,6 +14,7 @@ sends is ever used as a file name.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -59,7 +60,7 @@ TRASH_DIR = "_trash"  # never a book id, so the book list and book routes never 
 TRASH_INFO = "deleted.json"
 PURGE_PREFIX = ".purge-"  # a trash entry being removed for good
 # How long a delete waits for the workers to leave the book. A cast detection request
-# holds the book until DeepSeek answers (usually under a minute); a GPU step is shorter.
+# holds the book until the language model answers (usually under a minute); a GPU step is shorter.
 DELETE_WAIT = 90.0
 
 
@@ -233,13 +234,19 @@ def _dump(data: dict) -> str:
 
 
 def _write_json(path: Path, data: dict) -> None:
-    """Replace a JSON file in an existing book folder (write to .tmp, then rename)."""
-    tmp = path.with_name(path.name + ".tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(_dump(data))
-        f.flush()
-        os.fsync(f.fileno())  # a power cut must not leave an empty file behind
-    _retry_on_lock(os.replace, tmp, path)
+    """Replace a JSON file in an existing book folder (write to a .tmp of its own, then
+    rename): the server and the tray, or two requests, may write the same file at once."""
+    tmp = path.with_name(f"{path.name}.{secrets.token_hex(4)}.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(_dump(data))
+            f.flush()
+            os.fsync(f.fileno())  # a power cut must not leave an empty file behind
+        _retry_on_lock(os.replace, tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
 
 
 class Library:
@@ -563,7 +570,7 @@ class Library:
            job sees the cancel at its next check and returns.
         3. Wait until no one is in the folder. Workers hold the book for the whole of a
            job, from before their first read to after their last write, so this waits
-           for the step under way (a GPU call, a DeepSeek answer) to end. A worker that
+           for the step under way (a GPU call, a language model's answer) to end. A worker that
            claimed a job before step 2 but enters after step 1 is refused and stops.
            Then cancel() once more: a request that entered before step 1 may have queued
            a job after step 2 (a render approval queues the remaining chapters at its

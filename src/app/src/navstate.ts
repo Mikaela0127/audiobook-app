@@ -3,12 +3,15 @@
 //
 // Shelf:  shelf -> reader, or shelf -> book (details, chapters, downloads) -> reader / cast
 // Studio: studio -> production (analysis, voices, rendering) -> cast / voices
-// Me:     me
+// Me:     me -> models (the model that labels who speaks, and its keys)
+// Studio's production page leads to models too, and back.
 // Listening happens in the reader; there is no player screen of its own.
 
 export type Tab = "shelf" | "studio" | "me";
 export type Root = { name: Tab };
-export type Page = { name: "book" | "production" | "cast" | "voices" | "reader"; id: string };
+export type Page =
+  | { name: "book" | "production" | "cast" | "voices" | "reader"; id: string }
+  | { name: "models" };
 export type Route = Root | Page;
 
 export type NavState = { tab: Tab; stacks: Record<Tab, Route[]> };

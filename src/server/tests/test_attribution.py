@@ -12,6 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from audiobook import attribution as at
+from audiobook import providers as pv
 from audiobook.app import Settings, create_app
 from audiobook.auth import COOKIE_NAME
 from audiobook.chapters import Chapter
@@ -97,7 +98,7 @@ def test_parts_without_quotes_are_not_sent(monkeypatch):
 
 def test_oversized_paragraph_is_not_sent(monkeypatch):
     monkeypatch.setattr(at, "MAX_PART_CHARS", 5)
-    with pytest.raises(at.AttributionError) as exc:
+    with pytest.raises(pv.AttributionError) as exc:
         chapter_text().parts()
     assert exc.value.code == "too_long" and not exc.value.fatal
 
@@ -142,7 +143,7 @@ def test_new_people_who_say_nothing_are_not_added():
 
 @pytest.mark.parametrize("content", ["not json", "[]", "null"])
 def test_parse_answer_rejects_non_objects(content):
-    with pytest.raises(at.AttributionError) as exc:
+    with pytest.raises(pv.AttributionError) as exc:
         at.parse_answer(content, [])
     assert exc.value.code == "bad_response" and not exc.value.fatal
 
@@ -197,7 +198,7 @@ class FakeClient:
                    [{"id": "zhang-san", "name": "张三", "aliases": [], "gender": "male",
                      "age_band": "adult", "voice": "calm", "minor": False}],
                    "labels": labels}
-        return at.Answer(json.dumps(content, ensure_ascii=False),
+        return pv.Answer(json.dumps(content, ensure_ascii=False),
                          {"prompt_tokens": 1000, "completion_tokens": 2000})
 
 
@@ -262,7 +263,7 @@ def test_run_resumes_after_a_stop(book):
 
 
 def test_chapter_failure_is_recorded_and_skipped(book):
-    client = FakeClient(fail_on={1: at.AttributionError("content_filter", fatal=False)})
+    client = FakeClient(fail_on={1: pv.AttributionError("content_filter", fatal=False)})
     assert at.run_book(book, client, never, lambda s: False) == "done"
     status = json.loads((book / "cast/status.json").read_text("utf-8"))
     assert status["failed"] == [{"index": 0, "code": "content_filter"}]
@@ -274,8 +275,8 @@ def test_chapter_failure_is_recorded_and_skipped(book):
 
 
 def test_fatal_error_stops_the_run(book):
-    client = FakeClient(fail_on={1: at.AttributionError("auth", fatal=True)})
-    with pytest.raises(at.AttributionError):
+    client = FakeClient(fail_on={1: pv.AttributionError("auth", fatal=True)})
+    with pytest.raises(pv.AttributionError):
         at.run_book(book, client, never, lambda s: False)
     assert len(client.calls) == 1
     assert json.loads((book / "cast/status.json").read_text("utf-8"))["state"] == "failed"
@@ -286,7 +287,7 @@ def test_missing_labels_are_asked_again_then_go_to_the_narrator(book):
     at.run_book(book, client, never, lambda s: False)
     assert len(client.calls) == 3  # chapter 1 asked twice
     always_drop = FakeClient()
-    always_drop.complete = lambda s, u, w: at.Answer('{"labels": {}}', {})
+    always_drop.complete = lambda s, u, w: pv.Answer('{"labels": {}}', {})
     (book / "cast/ch-00001.json").unlink()
     at.run_book(book, always_drop, never, lambda s: False)
     seg = json.loads((book / "cast/ch-00001.json").read_text("utf-8"))["paragraphs"][1]["segments"]
@@ -331,12 +332,12 @@ OK = {"choices": [{"message": {"content": "{}"}, "finish_reason": "stop"}],
 
 def test_client_sends_the_key_only_in_the_header():
     open_ = opener(OK)
-    answer = at.DeepSeek(KEY, open_).complete("s", "u", lambda s: False)
+    answer = pv.ChatClient(KEY, open_).complete("s", "u", lambda s: False)
     assert answer.content == "{}" and answer.usage == {"prompt_tokens": 5}
     (req,) = open_.seen
     assert req.get_header("Authorization") == "Bearer " + KEY
     assert KEY not in req.data.decode() and KEY not in req.full_url
-    assert KEY not in repr(at.DeepSeek(KEY, open_))
+    assert KEY not in repr(pv.ChatClient(KEY, open_))
 
 
 @pytest.mark.parametrize("error, code, fatal", [
@@ -346,8 +347,8 @@ def test_client_sends_the_key_only_in_the_header():
     (http_error(400), "bad_request", False),
 ])
 def test_client_error_codes(error, code, fatal):
-    with pytest.raises(at.AttributionError) as exc:
-        at.DeepSeek(KEY, opener(error)).complete("s", "u", lambda s: False)
+    with pytest.raises(pv.AttributionError) as exc:
+        pv.ChatClient(KEY, opener(error)).complete("s", "u", lambda s: False)
     assert (exc.value.code, exc.value.fatal) == (code, fatal)
     assert KEY not in str(exc.value) and exc.value.__cause__ is None
 
@@ -355,37 +356,34 @@ def test_client_error_codes(error, code, fatal):
 def test_client_retries_busy_and_unreachable_api():
     waits = []
     open_ = opener(http_error(429), urllib.error.URLError("down"), http_error(503), OK)
-    at.DeepSeek(KEY, open_).complete("s", "u", lambda s: waits.append(s) or False)
-    assert waits == list(at.RETRY_WAITS)
+    pv.ChatClient(KEY, open_).complete("s", "u", lambda s: waits.append(s) or False)
+    assert waits == list(pv.RETRY_WAITS)
 
 
 def test_client_gives_up_after_retries():
     open_ = opener(*[http_error(429)] * 4)
-    with pytest.raises(at.AttributionError) as exc:
-        at.DeepSeek(KEY, open_).complete("s", "u", lambda s: False)
+    with pytest.raises(pv.AttributionError) as exc:
+        pv.ChatClient(KEY, open_).complete("s", "u", lambda s: False)
     assert exc.value.code == "rate" and exc.value.fatal
 
 
 def test_client_stops_while_waiting():
-    with pytest.raises(at.AttributionError) as exc:
-        at.DeepSeek(KEY, opener(http_error(500))).complete("s", "u", lambda s: True)
+    with pytest.raises(pv.AttributionError) as exc:
+        pv.ChatClient(KEY, opener(http_error(500))).complete("s", "u", lambda s: True)
     assert exc.value.code == "stopped"
 
 
 @pytest.mark.parametrize("body", [{}, {"choices": []},
                                   {"choices": [{"message": {"content": "{}"}, "finish_reason": "length"}]}])
 def test_client_bad_answers(body):
-    with pytest.raises(at.AttributionError) as exc:
-        at.DeepSeek(KEY, opener(body)).complete("s", "u", lambda s: False)
+    with pytest.raises(pv.AttributionError) as exc:
+        pv.ChatClient(KEY, opener(body)).complete("s", "u", lambda s: False)
     assert exc.value.code == "bad_response" and not exc.value.fatal
 
 
-def test_missing_key(monkeypatch):
-    import keyring
-
-    monkeypatch.setattr(keyring, "get_password", lambda s, u: None)
-    with pytest.raises(at.AttributionError) as exc:
-        at.load_key()
+def test_missing_key():
+    with pytest.raises(pv.AttributionError) as exc:
+        pv.load_key("deepseek-api-key", lambda s, u: None)
     assert exc.value.code == "no_key"
 
 
@@ -442,7 +440,7 @@ def wait_for(c, book_id, states, timeout=10):
 
 
 def test_api_runs_attribution_and_lists_the_cast(tmp_path):
-    with make_client(tmp_path, FakeClient) as c:
+    with make_client(tmp_path, lambda _model: FakeClient()) as c:
         book_id = upload(c)
         before = c.get(f"/api/books/{book_id}").json()
         assert before["attribution"]["state"] == "none"
@@ -461,8 +459,8 @@ def test_api_runs_attribution_and_lists_the_cast(tmp_path):
 
 
 def test_api_reports_a_missing_key(tmp_path):
-    def no_key():
-        raise at.AttributionError("no_key", fatal=True)
+    def no_key(_model):
+        raise pv.AttributionError("no_key", fatal=True)
 
     with make_client(tmp_path, no_key) as c:
         book_id = upload(c)
@@ -472,7 +470,7 @@ def test_api_reports_a_missing_key(tmp_path):
 
 
 def test_api_attribution_rejects_bad_input(tmp_path):
-    c = make_client(tmp_path, FakeClient)
+    c = make_client(tmp_path, lambda _model: FakeClient())
     book_id = upload(c)
     assert c.post(f"/api/books/{book_id}/attribution", json={"action": "go"},
                   headers=CLIENT).status_code == 422
@@ -491,7 +489,7 @@ def test_api_stop_cancels_a_running_job(tmp_path):
             wait(0.3)
             return super().complete(system, user, wait)
 
-    with make_client(tmp_path, Slow) as c:
+    with make_client(tmp_path, lambda _model: Slow()) as c:
         book_id = upload(c)
         c.post(f"/api/books/{book_id}/attribution", json={"action": "start"}, headers=CLIENT)
         deadline = time.monotonic() + 5
@@ -513,35 +511,35 @@ def test_api_stop_cancels_a_running_job(tmp_path):
 
 def test_authorization_is_not_forwarded_on_redirect():
     open_ = opener(OK)
-    at.DeepSeek(KEY, open_).complete("s", "u", lambda s: False)
+    pv.ChatClient(KEY, open_).complete("s", "u", lambda s: False)
     (req,) = open_.seen
     assert "Authorization" in req.unredirected_hdrs and "Authorization" not in req.headers
-    assert at._NoRedirect().redirect_request(req, None, 302, "x", {}, "https://evil.example/") is None
+    assert pv._NoRedirect().redirect_request(req, None, 302, "x", {}, "https://evil.example/") is None
 
 
 def test_default_opener_has_no_proxy_and_no_redirect():
     import urllib.request
 
-    opener_ = urllib.request.build_opener(urllib.request.ProxyHandler({}), at._NoRedirect())
+    opener_ = urllib.request.build_opener(urllib.request.ProxyHandler({}), pv._NoRedirect())
     proxies = [h for h in opener_.handlers if isinstance(h, urllib.request.ProxyHandler)]
     assert all(h.proxies == {} for h in proxies)
-    assert any(isinstance(h, at._NoRedirect) for h in opener_.handlers)
+    assert any(isinstance(h, pv._NoRedirect) for h in opener_.handlers)
 
 
 def test_redirect_status_stops_the_job():
-    with pytest.raises(at.AttributionError) as exc:
-        at.DeepSeek(KEY, opener(http_error(302))).complete("s", "u", lambda s: False)
+    with pytest.raises(pv.AttributionError) as exc:
+        pv.ChatClient(KEY, opener(http_error(302))).complete("s", "u", lambda s: False)
     assert (exc.value.code, exc.value.fatal) == ("redirect", True)
 
 
 def test_huge_answer_is_refused(monkeypatch):
-    monkeypatch.setattr(at, "MAX_RESPONSE_BYTES", 100)
+    monkeypatch.setattr(pv, "MAX_RESPONSE_BYTES", 100)
 
     def open_(request, timeout):
         return FakeResponse(b"x" * 1000)
 
-    with pytest.raises(at.AttributionError) as exc:
-        at.DeepSeek(KEY, open_).complete("s", "u", lambda s: False)
+    with pytest.raises(pv.AttributionError) as exc:
+        pv.ChatClient(KEY, open_).complete("s", "u", lambda s: False)
     assert exc.value.code == "bad_response"
 
 
@@ -550,17 +548,17 @@ def test_broken_http_is_retried():
 
     open_ = opener(http.client.IncompleteRead(b""), OK)
     waits = []
-    at.DeepSeek(KEY, open_).complete("s", "u", lambda s: waits.append(s) or False)
+    pv.ChatClient(KEY, open_).complete("s", "u", lambda s: waits.append(s) or False)
     assert len(open_.seen) == 2
 
 
 def test_deeply_nested_answers_fail_the_chapter_only():
     nested = "[" * 100000 + "]" * 100000
-    with pytest.raises(at.AttributionError) as exc:
+    with pytest.raises(pv.AttributionError) as exc:
         at.parse_answer(nested, [])
     assert exc.value.code == "bad_response"
-    with pytest.raises(at.AttributionError):
-        at._answer(nested.encode())
+    with pytest.raises(pv.AttributionError):
+        pv._answer(nested.encode())
 
 
 def test_unbelievable_usage_is_ignored():
@@ -574,18 +572,15 @@ def test_unbelievable_usage_is_ignored():
 def test_failed_answers_still_count_their_cost():
     body = {"choices": [{"message": {"content": "{}"}, "finish_reason": "length"}],
             "usage": {"completion_tokens": 1000}}
-    with pytest.raises(at.AttributionError) as exc:
-        at.DeepSeek(KEY, opener(body)).complete("s", "u", lambda s: False)
+    with pytest.raises(pv.AttributionError) as exc:
+        pv.ChatClient(KEY, opener(body)).complete("s", "u", lambda s: False)
     assert exc.value.usage == {"completion_tokens": 1000}
 
 
 @pytest.mark.parametrize("key", ["   ", "a b", "ab\nc", "ключ", None, ""])
-def test_unusable_keys(monkeypatch, key):
-    import keyring
-
-    monkeypatch.setattr(keyring, "get_password", lambda s, u: key)
-    with pytest.raises(at.AttributionError) as exc:
-        at.load_key()
+def test_unusable_keys(key):
+    with pytest.raises(pv.AttributionError) as exc:
+        pv.load_key("deepseek-api-key", lambda s, u: key)
     assert exc.value.code == "no_key"
 
 
@@ -619,7 +614,7 @@ def test_parts_are_capped_by_quote_count(monkeypatch):
     parts = chapter_text().parts()
     assert [p.markers for p in parts] == [["0.1.1"], ["0.3.1", "0.3.2"]]
     monkeypatch.setattr(at, "MAX_MARKERS_PER_PART", 1)
-    with pytest.raises(at.AttributionError):
+    with pytest.raises(pv.AttributionError):
         chapter_text().parts()
 
 
@@ -658,12 +653,12 @@ def test_repeated_failures_stop_the_job(tmp_path, monkeypatch):
     text = "".join(f"第{i}章 题\n“话。”\n" for i in range(1, 9))
     book = lib.folder(lib.create(normalise(text), "书"))
     refuse = FakeClient()
-    refuse.complete = lambda s, u, w: (_ for _ in ()).throw(at.AttributionError("content_filter", False))
+    refuse.complete = lambda s, u, w: (_ for _ in ()).throw(pv.AttributionError("content_filter", False))
     assert at.run_book(book, refuse, never, lambda s: False) == "done"  # refusals do not count
     broken = FakeClient()
     broken.complete = lambda s, u, w: (broken.calls.append(1),
-                                       (_ for _ in ()).throw(at.AttributionError("bad_request", False)))[1]
-    with pytest.raises(at.AttributionError) as exc:
+                                       (_ for _ in ()).throw(pv.AttributionError("bad_request", False)))[1]
+    with pytest.raises(pv.AttributionError) as exc:
         at.run_book(book, broken, never, lambda s: False)
     assert exc.value.code == "too_many_failures" and len(broken.calls) == at.MAX_CONSECUTIVE_FAILURES
 
@@ -675,7 +670,7 @@ def test_second_ask_keeps_the_first_answers_labels(book):
         {"labels": {"1": "-"}},
     ])
     client = FakeClient()
-    client.complete = lambda s, u, w: at.Answer(json.dumps(next(answers)), {})
+    client.complete = lambda s, u, w: pv.Answer(json.dumps(next(answers)), {})
     at.run_book(book, client, never, lambda s: False)
     segs = json.loads((book / "cast/ch-00000.json").read_text("utf-8"))["paragraphs"][1]["segments"]
     assert segs[1]["speaker"] == "a"
@@ -685,7 +680,7 @@ def test_only_one_worker_per_queue(tmp_path):
     from audiobook.worker import AttributionWorker
 
     lib, q = Library(tmp_path / "b"), JobQueue(tmp_path / "q.sqlite3")
-    w1, w2 = AttributionWorker(lib, q, FakeClient), AttributionWorker(lib, q, FakeClient)
+    w1, w2 = AttributionWorker(lib, q, lambda _model: FakeClient()), AttributionWorker(lib, q, lambda _model: FakeClient())
     assert w1.start()
     try:
         assert not w2.start()
@@ -702,14 +697,14 @@ def test_damaged_character_list_stops_instead_of_wiping(book):
     at.run_book(book, FakeClient(), never, lambda s: False)
     (book / "cast/characters.json").write_text("{broken", "utf-8")
     (book / "cast/ch-00001.json").unlink()
-    with pytest.raises(at.AttributionError) as exc:
+    with pytest.raises(pv.AttributionError) as exc:
         at.run_book(book, FakeClient(), never, lambda s: False)
     assert exc.value.code == "damaged_cast"
     assert (book / "cast/characters.json").read_text("utf-8") == "{broken"
 
 
 def test_slow_answers_hit_the_deadline(monkeypatch):
-    monkeypatch.setattr(at, "CALL_DEADLINE", 0.05)
+    monkeypatch.setattr(pv, "CALL_DEADLINE", 0.05)
 
     class Drip(FakeResponse):
         def read1(self, n):
@@ -719,8 +714,8 @@ def test_slow_answers_hit_the_deadline(monkeypatch):
     def open_(request, timeout):
         return Drip(b"")
 
-    with pytest.raises(at.AttributionError) as exc:
-        at.DeepSeek(KEY, open_).complete("s", "u", lambda s: False)
+    with pytest.raises(pv.AttributionError) as exc:
+        pv.ChatClient(KEY, open_).complete("s", "u", lambda s: False)
     assert exc.value.code == "network"  # retried, then given up
 
 
@@ -751,12 +746,31 @@ def test_breaker_ignores_refusals_and_too_long_without_resetting(tmp_path):
 
     def complete(s, u, w):
         client.calls.append(1)
-        raise at.AttributionError(next(codes), False)
+        raise pv.AttributionError(next(codes), False)
 
     client.complete = complete
-    with pytest.raises(at.AttributionError) as exc:
+    with pytest.raises(pv.AttributionError) as exc:
         at.run_book(book, client, never, lambda s: False)
     assert exc.value.code == "too_many_failures" and len(client.calls) == 9
+
+
+def test_a_model_that_refuses_everything_is_stopped(tmp_path, monkeypatch):
+    monkeypatch.setattr(at, "MAX_CONSECUTIVE_REFUSALS", 3)
+    lib = Library(tmp_path)
+    text = "".join(f"第{i}章 题\n“话。”\n" for i in range(1, 12))
+    book = lib.folder(lib.create(normalise(text), "书"))
+    calls = []
+
+    class Refusing(FakeClient):
+        def complete(self, system, user, wait):
+            calls.append(1)
+            if len(calls) == 3:  # one that is answered starts the count again
+                return super().complete(system, user, wait)
+            raise pv.AttributionError("content_filter", False)
+
+    with pytest.raises(pv.AttributionError, match="too_many_failures"):
+        at.run_book(book, Refusing(), never, lambda s: False)
+    assert len(calls) == 6
 
 
 def test_new_characters_of_this_chapter_stay_in_the_prompt(monkeypatch):
@@ -792,7 +806,7 @@ def test_an_old_usd_total_is_carried_over_in_cny():
 
 
 def test_only_selected_chapters_are_attributed(book):
-    at.write_options(book, [1], offpeak=False)
+    at.write_options(book, [1], offpeak=False, model=pv.DEFAULT)
     client = FakeClient()
     assert at.run_book(book, client, never, lambda s: False) == "done"
     assert at.done_chapters(book) == {1}
@@ -805,7 +819,7 @@ def test_only_selected_chapters_are_attributed(book):
 
 
 def test_off_peak_only_waits_through_peak_hours(book, peak_clock):
-    at.write_options(book, None, offpeak=True)
+    at.write_options(book, None, offpeak=True, model=pv.DEFAULT)
     client = FakeClient()
     waits = []
 
@@ -821,14 +835,30 @@ def test_off_peak_only_waits_through_peak_hours(book, peak_clock):
 
 
 def test_a_stop_while_waiting_for_off_peak(book):
-    at.write_options(book, None, offpeak=True)
+    at.write_options(book, None, offpeak=True, model=pv.DEFAULT)
     client = FakeClient()
     assert at.run_book(book, client, never, lambda s: True) == "stopped"
     assert not client.calls
 
 
+def test_api_start_never_changes_a_lost_model_by_itself(tmp_path):
+    with make_client(tmp_path, lambda _model: FakeClient()) as c:
+        book_id = upload(c)
+        path = next(tmp_path.rglob("chapters.json")).parent / "cast/options.json"
+        path.parent.mkdir(exist_ok=True)
+        lost = '{"version": 1, "chapters": null, "offpeak": false, "provider": "custom", "model": "custom"}'
+        path.write_text(lost, "utf-8")
+        r = c.post(f"/api/books/{book_id}/attribution", headers=CLIENT, json={"action": "start"})
+        assert (r.status_code, r.json()["detail"]) == (409, "model_lost") and path.read_text("utf-8") == lost
+        # The page offers the chosen model, even when it is the one a book without a record has.
+        other = c.get(f"/api/books/{book_id}").json()["attribution"]["other_model"]
+        assert other["key"] == "deepseek/deepseek-flash"
+        r = c.post(f"/api/books/{book_id}/attribution", headers=CLIENT, json={"action": "start", "switch_to": other["key"]})
+        assert r.status_code == 200 and r.json()["other_model"] is None
+
+
 def test_api_start_with_chapters_and_off_peak(tmp_path):
-    with make_client(tmp_path, FakeClient) as c:
+    with make_client(tmp_path, lambda _model: FakeClient()) as c:
         book_id = upload(c)
         r = c.post(f"/api/books/{book_id}/attribution", headers=CLIENT,
                    json={"action": "start", "chapters": [7]})
@@ -849,7 +879,7 @@ def test_api_start_with_chapters_and_off_peak(tmp_path):
 def test_off_peak_is_checked_before_every_request(book, peak_clock):
     # The first answer is unusable, so the chapter is asked again: by then peak hours
     # have started, and the second request waits for them to end.
-    at.write_options(book, None, offpeak=True)
+    at.write_options(book, None, offpeak=True, model=pv.DEFAULT)
     peak_clock["t"] = OFFPEAK
     client = FakeClient(drop=True)
     sent_at = []
@@ -874,7 +904,7 @@ def test_off_peak_is_checked_before_every_request(book, peak_clock):
 
 
 def test_off_peak_waits_just_before_peak_hours(book, peak_clock):
-    at.write_options(book, None, offpeak=True)
+    at.write_options(book, None, offpeak=True, model=pv.DEFAULT)
     peak_clock["t"] = datetime(2026, 12, 18, 0, 59, 50, tzinfo=timezone.utc)  # 08:59:50 Fri
     client = FakeClient()
     waits = []
@@ -889,13 +919,13 @@ def test_off_peak_waits_just_before_peak_hours(book, peak_clock):
 
 
 def test_a_chapter_taken_out_of_the_selection_stops_being_asked(book):
-    at.write_options(book, None, offpeak=False)
+    at.write_options(book, None, offpeak=False, model=pv.DEFAULT)
     client = FakeClient(drop=True)  # chapter 0 needs a second ask
     original = client.complete
 
     def complete(system, user, wait):
         if not client.calls:
-            at.write_options(book, [1], offpeak=False)
+            at.write_options(book, [1], offpeak=False, model=pv.DEFAULT)
         return original(system, user, wait)
 
     client.complete = complete
@@ -904,13 +934,13 @@ def test_a_chapter_taken_out_of_the_selection_stops_being_asked(book):
 
 
 def test_a_chapter_added_during_the_run_is_not_passed_over(book):
-    at.write_options(book, [1], offpeak=False)
+    at.write_options(book, [1], offpeak=False, model=pv.DEFAULT)
     client = FakeClient()
     original = client.complete
 
     def complete(system, user, wait):
         if not client.calls:
-            at.write_options(book, [0, 1], offpeak=False)
+            at.write_options(book, [0, 1], offpeak=False, model=pv.DEFAULT)
         return original(system, user, wait)
 
     client.complete = complete
@@ -922,10 +952,10 @@ def test_damaged_options_send_nothing(book):
     (book / "cast").mkdir(exist_ok=True)
     (book / "cast/options.json").write_text('{"chapters": "1", "offpeak": true}', "utf-8")
     client = FakeClient()
-    with pytest.raises(at.AttributionError) as err:
+    with pytest.raises(pv.AttributionError) as err:
         at.run_book(book, client, never, lambda s: False)
     assert err.value.code == "damaged_options" and not client.calls
-    assert at.read_options(book) == {"chapters": None, "offpeak": False}
+    assert at.read_options(book) == {"chapters": None, "offpeak": False, "model": None}
 
 
 @pytest.mark.parametrize("body", [
@@ -933,16 +963,18 @@ def test_damaged_options_send_nothing(book):
     {"action": "start", "chapters": ["1"]},
     {"action": "start", "chapters": [True]},
     {"action": "start", "offpeak": "yes"},
+    {"action": "start", "switch_to": True},
+    {"action": "start", "switch_model": True},
 ])
 def test_api_start_rejects_loose_input(tmp_path, body):
-    with make_client(tmp_path, FakeClient) as c:
+    with make_client(tmp_path, lambda _model: FakeClient()) as c:
         book_id = upload(c)
         r = c.post(f"/api/books/{book_id}/attribution", headers=CLIENT, json=body)
         assert r.status_code == 422
 
 
 def test_off_peak_holds_until_the_very_end_of_peak_hours(book, peak_clock):
-    at.write_options(book, None, offpeak=True)
+    at.write_options(book, None, offpeak=True, model=pv.DEFAULT)
     peak_clock["t"] = datetime(2026, 12, 18, 3, 59, 50, tzinfo=timezone.utc)  # 11:59:50 Fri
     client = FakeClient()
     waits = []
@@ -957,7 +989,7 @@ def test_off_peak_holds_until_the_very_end_of_peak_hours(book, peak_clock):
 
 
 def test_a_resend_after_an_error_waits_for_off_peak_too(book, peak_clock):
-    at.write_options(book, None, offpeak=True)
+    at.write_options(book, None, offpeak=True, model=pv.DEFAULT)
     peak_clock["t"] = OFFPEAK
     gated = []
 
@@ -980,7 +1012,7 @@ def test_a_resend_after_an_error_waits_for_off_peak_too(book, peak_clock):
 
 
 def test_a_stop_is_saved_even_with_damaged_options(book):
-    at.write_options(book, None, offpeak=False)
+    at.write_options(book, None, offpeak=False, model=pv.DEFAULT)
     client = FakeClient()
     original = client.complete
 
@@ -989,7 +1021,7 @@ def test_a_stop_is_saved_even_with_damaged_options(book):
         return original(system, user, wait)
 
     client.complete = complete
-    with pytest.raises(at.AttributionError):
+    with pytest.raises(pv.AttributionError):
         at.run_book(book, client, never, lambda s: False)
     status = json.loads((book / "cast/status.json").read_text("utf-8"))
     assert status["usage"]["cost_cny"] > 0
@@ -999,3 +1031,48 @@ def test_a_stop_is_saved_even_with_damaged_options(book):
 def test_a_slip_of_the_model_is_no_speaker(slip):
     _, labels = at.parse_answer(json.dumps({"characters": [], "labels": {"1": slip, "2": "zhang-san"}}), ["0.1.1", "0.2.1"])
     assert list(labels) == ["0.2.1"]
+
+
+# --- the choice of model over the API ----------------------------------------------------
+
+
+def test_switching_a_book_to_the_model_now_chosen(tmp_path):
+    asked = []
+    with make_client(tmp_path, lambda model: asked.append(model.id) or FakeClient()) as c:
+        book_id = upload(c)
+        url = f"/api/books/{book_id}/attribution"
+
+        def start(**more):
+            return c.post(url, json={"action": "start", **more}, headers=CLIENT)
+
+        start(chapters=[0])
+        info = wait_for(c, book_id, {"done"})["attribution"]
+        assert info["model"]["id"] == "deepseek-flash" and info["other_model"] is None
+        luna = pv.find("openai", "gpt-6-luna")
+        pv.write_choice(tmp_path / "books/_server", luna)
+        start()  # as an older client does: the book keeps its model
+        info = wait_for(c, book_id, {"done"})["attribution"]
+        assert info["model"]["id"] == "deepseek-flash" and info["other_model"]["id"] == "gpt-6-luna"
+        r = start(switch_to="gemini/gemini-helium")  # the panel was changed after the tick
+        assert (r.status_code, r.json()["detail"]) == (409, "model_changed")
+        start(switch_to="openai/gpt-6-luna")
+        info = wait_for(c, book_id, {"done"})["attribution"]
+        assert info["model"]["id"] == "gpt-6-luna" and info["other_model"] is None
+        assert asked == ["deepseek-flash", "deepseek-flash", "gpt-6-luna"]
+
+
+def test_a_running_job_keeps_its_model(tmp_path):
+    class Slow(FakeClient):
+        def complete(self, system, user, wait):
+            wait(0.3)
+            return super().complete(system, user, wait)
+
+    with make_client(tmp_path, lambda _model: Slow()) as c:
+        book_id = upload(c)
+        c.post(f"/api/books/{book_id}/attribution", json={"action": "start"}, headers=CLIENT)
+        wait_for(c, book_id, {"running"})
+        pv.write_choice(tmp_path / "books/_server", pv.find("openai", "gpt-6-luna"))
+        r = c.post(f"/api/books/{book_id}/attribution", json={"action": "start", "switch_to": "openai/gpt-6-luna"},
+                   headers=CLIENT)
+        assert r.json()["model"]["id"] == "deepseek-flash"
+        wait_for(c, book_id, {"done"})

@@ -25,11 +25,11 @@ from urllib.parse import unquote
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, StrictStr, model_validator
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import attribution, render, renderorder, voices
+from . import attribution, models, providers, render, renderorder, voices
 from . import shelf as shelves
 from .gpu import Gpu, default_specs
 from .gpuworker import KIND as VOICES, RENDER, GpuWorker
@@ -40,7 +40,7 @@ from .jobqueue import JobQueue
 from .library import MAX_UPDATED_MS, BookNotFound, Library, TooManyBookmarks, _dump
 from .library import BOOK_ID_RE, DELETE_WAIT, BookBusy, BookDeleting, BookExists
 from .textio import MAX_PARAGRAPHS, TextError, clean_title
-from .worker import KIND as ATTRIBUTE, AttributionWorker, default_client
+from .worker import KIND as ATTRIBUTE, AttributionWorker
 
 log = logging.getLogger(__name__)
 
@@ -63,6 +63,9 @@ WEB_FILES = {
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/i18n.js": ("i18n.js", "text/javascript; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
+    "/models.js": ("models.js", "text/javascript; charset=utf-8"),
+    "/models-i18n.js": ("models-i18n.js", "text/javascript; charset=utf-8"),
+    "/models.css": ("models.css", "text/css; charset=utf-8"),
     "/icon.svg": ("icon.svg", "image/svg+xml"),
     "/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json"),
 }
@@ -74,8 +77,10 @@ class Settings:
     allowed_hosts: list[str]
     web_dir: Path = field(default_factory=lambda: DEFAULT_WEB_DIR)
     max_upload_bytes: int = 64 * MiB
-    # Makes the DeepSeek client for each attribution job (tests pass a fake).
-    attribution_client: Callable[[], object] = default_client
+    # Makes the language-model client for each attribution job (tests pass a fake); None: the
+    # real one, with the key that is in use.
+    attribution_client: Callable[[providers.Model], object] | None = None
+    keys: models.Keys | None = None  # the API keys; None: in the system's keyring
     # Makes the GPU model hosts (tests pass fakes); None: the TTS envs under ~/tts.
     gpu_factory: Callable[[], Gpu] | None = None
     run_worker: bool = True
@@ -106,6 +111,9 @@ class AttributionControl(BaseModel):
     # On start: the chapters to attribute (None: all) and whether to wait for off-peak.
     chapters: list[StrictInt] | None = Field(default=None, min_length=1, max_length=100_000)
     offpeak: StrictBool = False
+    # Go on with this model ("provider/id"), not the one the book has. It must be the one
+    # now chosen (models.py): the user agreed to a name and a price.
+    switch_to: StrictStr | None = Field(default=None, max_length=100)
 
 
 class DescribeIn(BaseModel):
@@ -240,7 +248,8 @@ def create_app(settings: Settings, token: str):
     # approval re-orders: every re-order uses the newest reading place, and a move is
     # judged against the place written just before it.
     render_order = threading.Lock()
-    worker = AttributionWorker(library, queue, settings.attribution_client)
+    desk = models.ModelDesk(settings.state_dir, settings.keys or models.Keys(settings.state_dir))
+    worker = AttributionWorker(library, queue, settings.attribution_client or desk.client)
     gpu_worker = GpuWorker(library, queue, settings.gpu_factory
                            or (lambda: Gpu(default_specs(), settings.state_dir)))
 
@@ -407,8 +416,11 @@ def create_app(settings: Settings, token: str):
     def attribution_state(book_id: str, folder: Path, chapters: list[dict]) -> dict:
         job = queue.latest(ATTRIBUTE, book_id)
         state = job["state"] if job else "none"
-        info = attribution.summary(folder, chapters)
+        info = attribution.summary(folder, chapters, chosen=providers.read_choice(settings.state_dir))
         info["waiting_offpeak"] = info["waiting_offpeak"] and state == "running"
+        for model in (info["model"], info["other_model"]):
+            if model:
+                desk.name_key(model)
         return {"state": state, "error": job["error"] if job else None, **info}
 
     def book_info(book_id: str) -> dict:
@@ -723,7 +735,16 @@ def create_app(settings: Settings, token: str):
         if body.action == "start":
             if body.chapters is not None and not set(body.chapters) <= {c["index"] for c in chapters}:
                 raise HTTPException(status_code=400, detail="bad_chapters")
-            attribution.write_options(folder, body.chapters, body.offpeak)
+            job = queue.latest(ATTRIBUTE, book_id)
+            chosen = providers.read_choice(settings.state_dir)
+            # A job under way keeps its model: it is called again to change its options.
+            switch = body.switch_to is not None and not (job and job["state"] in ("queued", "running"))
+            if switch and body.switch_to != chosen.key:
+                raise HTTPException(status_code=409, detail="model_changed")
+            if not switch and attribution.lost_model(folder):
+                raise HTTPException(status_code=409, detail="model_lost")
+            attribution.write_options(folder, body.chapters, body.offpeak,
+                                      chosen if switch else attribution.book_model(folder, chosen))
             queue.enqueue(ATTRIBUTE, book_id)
             worker.wake()
         else:
@@ -986,6 +1007,8 @@ def create_app(settings: Settings, token: str):
         queue.set_paused(body.paused)
         gpu_worker.wake()  # pause: unload the model now; resume: start the next job
         return queue.status()
+
+    api.include_router(models.router(desk, [Depends(require_same_origin)]))
 
     @api.api_route("/{rest:path}", methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"])
     def api_not_found(rest: str) -> None:

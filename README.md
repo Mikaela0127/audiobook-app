@@ -8,7 +8,7 @@ every character gets their own voice, and you listen on your phone.
 It is a personal, single-user project: one Windows laptop with an NVIDIA GPU does all
 the work, and the phone talks to it directly over [Tailscale](https://tailscale.com).
 Book text and audio stay on your own devices, except for the speaker-attribution step,
-which sends the text of each chapter to the DeepSeek API, and the optional backup, if you
+which sends the text of each chapter to the language model you choose (DeepSeek by default), and the optional backup, if you
 point it at a folder that syncs to a cloud.
 
 ## How it works
@@ -16,7 +16,7 @@ point it at a folder that syncs to a cloud.
 1. **Upload** a book from the phone: TXT, EPUB, DOCX, HTML or Markdown. The server
    normalises the text and splits it into chapters. PDF, Kindle and DRM-protected files are
    not supported.
-2. **Attribute**: a language model (DeepSeek) reads the chapters in order, builds the
+2. **Attribute**: a language model (DeepSeek by default; OpenAI, Gemini, Claude or a model of your own can be chosen) reads the chapters in order, builds the
    character list (aliases, gender, age band, a short voice description) and labels who
    speaks every quoted line. The result is a cast file with no book text in it
    ([`docs/cast-format.md`](docs/cast-format.md)).
@@ -34,7 +34,7 @@ phone (web page or Android app) ──HTTPS over Tailscale──> laptop: FastAP
                                                             ├─ job queue (SQLite), one GPU job at a time
                                                             ├─ IndexTTS-2.5 worker     (its own env)
                                                             ├─ Qwen3-TTS worker        (its own env)
-                                                            └─ attribution: DeepSeek API
+                                                            └─ attribution: language-model API
 ```
 
 The two TTS models pin different `transformers` versions, so each runs as a child
@@ -49,6 +49,7 @@ paused from the phone when the GPU is needed for something else.
 | `src/server/windows/` | Firewall rule and scheduled-task scripts for the laptop |
 | `src/web/` | The phone web UI: plain HTML, CSS and JS, served by the server |
 | `src/app/` | Android app (Expo, TypeScript) for the same API: background playback with lock-screen controls, offline downloads, QR pairing |
+| `installer/` | Builds the Windows setup program (Inno Setup) |
 | `docs/cast-format.md` | The `cast/0.1` format for who-speaks-what |
 | `examples/fog-harbour.txt` | A short made-up story to try the pipeline with |
 
@@ -60,15 +61,35 @@ The UI comes in Simplified Chinese, Traditional Chinese and English.
 - [Tailscale](https://tailscale.com) on the laptop and the phone, with MagicDNS and
   HTTPS certificates enabled for the tailnet.
 - [IndexTTS-2.5](https://github.com/index-tts/index-tts) and
-  [Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS) (VoiceDesign model), each installed
-  in its own directory with its own `.venv`. They are not part of this repository and
+  [Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS) (VoiceDesign model), about 30 GB of disk
+  space. The control panel can install them. They are not part of this repository and
   come under their own licences.
-- A DeepSeek API key.
-- [uv](https://docs.astral.sh/uv/) for the server.
+- An API key for one of DeepSeek (the default), OpenAI, Gemini or Claude, or the address of a relay or a
+  local model that speaks the OpenAI or the Claude format. For Gemini use a project with
+  billing: on the free tier Google uses the text to improve its products and people may read it.
+- [uv](https://docs.astral.sh/uv/), only to install the server by hand (the setup program brings it).
 - For the Android app only: macOS (the build scripts), Node.js 22 or newer, JDK 17 and
   the Android SDK.
 
 ## Setup on the laptop
+
+### With the setup program
+
+1. Install Tailscale on the laptop, sign in, and turn on MagicDNS and HTTPS certificates for the tailnet.
+2. Download `audiobook-setup-<version>.exe` from [Releases](https://github.com/Mikaela0127/audiobook-app/releases) and run
+   it. It is not code-signed, so Windows SmartScreen warns about an unknown publisher; compare the
+   file's SHA-256 with the one in the release notes (`Get-FileHash`), then choose "More info",
+   "Run anyway". It installs for your user only, fetches Python 3.12 and the server's packages, and asks once for
+   administrator rights, for the firewall rule on the Tailscale interface.
+3. The control panel opens in the browser (later: right-click the tray icon, "Open control panel").
+   Create the access token there, scan the QR code with the phone, and install the voice models.
+4. Everything else is done on the phone: under Me, choose the model that finds who speaks and add its API key.
+   You can keep several keys per service, name them and switch between them.
+
+To update, run the setup program of the new version. Books, voices, keys and the pairing stay.
+If you installed by hand before, first end that server and remove its shortcut or scheduled task: both would want the same port.
+
+### By hand
 
 The paths below are the defaults. The server reads three environment variables:
 `AUDIOBOOK_TTS_ROOT` (the folder holding both TTS installs, default `%USERPROFILE%\tts`),
@@ -82,7 +103,8 @@ The paths below are the defaults. The server reads three environment variables:
 3. In an elevated PowerShell, allow the port on the Tailscale interface only:
    `powershell -NoProfile -ExecutionPolicy Bypass -File windows\firewall-rule.ps1`
 4. At the laptop itself (not over SSH: Windows Credential Manager is not available to
-   most SSH sessions), create the access token and store the DeepSeek key:
+   most SSH sessions), create the access token and store the DeepSeek key
+   (or, once the phone is paired, choose a model and add its key under Me):
    ```
    .venv\Scripts\audiobook-token.exe new
    .venv\Scripts\python.exe -m keyring set audiobook-app deepseek-api-key
@@ -150,7 +172,8 @@ it sends the token.
 - Uploads are size-capped and read as text only; book ids and file names are made by the
   server.
 - The control panel listens on `127.0.0.1` only and needs a secret made anew at each start.
-- The DeepSeek key stays on the laptop and is never sent to the phone or written to logs.
+- The API keys are kept only on the laptop (Windows Credential Manager), each for its own service; a key for your own model goes only to the address it was entered for. One typed on the phone goes
+  straight there: it is not kept on the phone, never sent back and never written to logs.
 - Model answers are treated as untrusted input: ids, names and labels are checked and
   capped.
 

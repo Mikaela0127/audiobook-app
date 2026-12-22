@@ -795,7 +795,8 @@ def test_web_files_and_types(anon):
     expected = {
         "/": "text/html", "/index.html": "text/html", "/app.js": "text/javascript",
         "/i18n.js": "text/javascript", "/style.css": "text/css", "/icon.svg": "image/svg+xml",
-        "/manifest.webmanifest": "application/manifest+json",
+        "/manifest.webmanifest": "application/manifest+json", "/models.js": "text/javascript",
+        "/models-i18n.js": "text/javascript", "/models.css": "text/css",
     }
     for path, media in expected.items():
         r = anon.get(path)

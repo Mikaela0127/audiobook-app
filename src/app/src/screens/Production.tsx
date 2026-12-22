@@ -11,6 +11,8 @@ import { api } from "../api";
 import { localFullBook, localIndexes, onLocalChange, saveBook } from "../downloads";
 import { clock, playable } from "../format";
 import { hasKey, useI18n } from "../i18n";
+import { analysisCost, bookModel, estimateText, money } from "../listen";
+import { modelLine, modelTag } from "../models";
 import { errorText, isNetwork, isUnauthorised, useNav } from "../nav";
 import { listen } from "../player";
 import { chapterKey, seekPreview, stopPreview, toggleChapterPreview, usePreview } from "../preview";
@@ -26,10 +28,11 @@ import { useStageText } from "./Studio";
 type Data = { book: Book; queue: Queue | null }; // queue null: the phone's copy
 const NO_QUEUE: Queue = { paused: false, jobs: { queued: 0, running: 0 } };
 
-// The chapters the user is choosing for cast detection, and whether to wait for
-// DeepSeek's off-peak hours. Kept across polls; sent with "start".
+// The chapters the user is choosing for cast detection, whether to wait for off-peak hours,
+// and whether to go on with the model now chosen in the control panel. Kept across polls;
+// sent with "start".
 // cached: taken from the phone's copy, replaced by the laptop's first answer.
-type ChapterPick = { id: string; scope: "all" | "pick"; chosen: Set<number>; offpeak: boolean; cached?: boolean };
+type ChapterPick = { id: string; scope: "all" | "pick"; chosen: Set<number>; offpeak: boolean; switchTo: string | null; cached?: boolean };
 
 const active = (state: string) => state === "queued" || state === "running";
 // The shortcuts: "go to chapter" from this many chapters, "top" once scrolled this far.
@@ -70,7 +73,7 @@ export function ProductionScreen({ id }: { id: string }) {
     if (loaded && (!pick || pick.id !== loaded.id || (pick.cached && !remote.cached))) {
       const chosen = loaded.attribution.selection;
       setPick({ id: loaded.id, scope: chosen ? "pick" : "all", chosen: new Set(chosen ?? []),
-                offpeak: loaded.attribution.offpeak, cached: remote.cached });
+                offpeak: loaded.attribution.offpeak, switchTo: null, cached: remote.cached });
     }
   }, [loaded, pick, remote.cached]);
   useEffect(() => {
@@ -126,7 +129,7 @@ export function ProductionScreen({ id }: { id: string }) {
       scrollEventThrottle={100}
       onScroll={(e) => setFar(e.nativeEvent.contentOffset.y > TOP_AFTER)}
     >
-      <Link label={t("back")} onPress={nav.pop} />
+      <Link label={t("backStudio")} onPress={nav.pop} />
       <Title meta={`${stageText(bookStage(book))} · ${t("chapterCount", { n: fmt(book.chapter_count) })}`}>
         {book.title}
       </Title>
@@ -282,8 +285,6 @@ function usePost() {
   return { post, error };
 }
 
-const cny = (x: number) => Number(x).toFixed(x >= 10 ? 1 : 2);
-
 function Attribution({
   book,
   reload,
@@ -303,23 +304,44 @@ function Attribution({
   const a = book.attribution;
   const total = a.chapters_total;
   const running = active(a.state);
-  const aerr = (code: string | null) => (code && hasKey("aerr." + code) ? t("aerr." + code) : t("aerr.internal"));
+  // The model is the one the book has, unless the user goes on with the newly chosen one.
+  const own = bookModel(a);
+  const other = (!running && book.chapters.some((c) => !c.attributed) && a.other_model) || null;
+  // The tick is for one named model: it goes when another is chosen.
+  const otherTag = other && modelTag(other);
+  const switching = other !== null && pick.switchTo === otherTag;
+  useEffect(() => {
+    if (pick.switchTo !== null && pick.switchTo !== otherTag) setPick({ ...pick, switchTo: null });
+  }, [pick, setPick, otherTag]);
+  const model = switching ? other : own;
+  const provider = own.provider_name;
+  const aerr = (code: string | null) =>
+    t(code && hasKey("aerr." + code) ? "aerr." + code : "aerr.internal", { provider });
   const hhmm = (iso: string | null) =>
     iso ? new Date(iso).toLocaleTimeString(lang, { hour: "2-digit", minute: "2-digit" }) : "";
   // The estimate covers what the current choice would still analyse.
   const left = book.chapters.filter((c) => !c.attributed && (pick.scope === "all" || pick.chosen.has(c.index)));
-  const chars = left.reduce((n, c) => n + c.chars, 0);
-  const peak = (chars / 1000) * a.cny_per_1k_chars_peak;
-  const money = [
-    ...(a.cost_cny > 0 ? [t("attribCost", { cny: cny(a.cost_cny) })] : []),
-    ...(chars > 0 ? [t("attribEstimate", { peak: cny(peak), offpeak: cny(peak / 2) })] : []),
+  const cost = analysisCost(left, model);
+  const spent = [
+    ...(a.cost_cny > 0 ? [money("CNY", a.cost_cny)] : []),
+    ...(a.cost_usd && a.cost_usd > 0 ? [money("USD", a.cost_usd)] : []),
+  ].join(" + ");
+  const costs = [
+    ...(spent ? [t("attribCost", { cost: spent })] : []),
+    ...(cost.peak > 0 ? [estimateText(t, cost)] : []),
   ].join(t("listSep"));
   const nothingChosen = pick.scope === "pick" && pick.chosen.size === 0;
   const complete = left.length === 0 && !nothingChosen;
   const start = (p: ChapterPick) =>
     post(
       `/api/books/${book.id}/attribution`,
-      { action: "start", chapters: p.scope === "pick" ? [...p.chosen].sort((x, y) => x - y) : null, offpeak: p.offpeak },
+      {
+        action: "start",
+        chapters: p.scope === "pick" ? [...p.chosen].sort((x, y) => x - y) : null,
+        offpeak: p.offpeak,
+        // An older laptop refuses a field it does not know.
+        ...(switching ? { switch_to: other.key } : {}),
+      },
       reload,
     );
   const applyRange = () => {
@@ -359,7 +381,7 @@ function Attribution({
           ? t("attrib.failed", { error: aerr(a.error) })
           : a.state === "running" && a.waiting_offpeak
             ? t("attribWaiting", { time: hhmm(a.peak_ends) })
-            : t("attrib." + a.state, { done: fmt(a.chapters_done), total: fmt(total) })}
+            : t("attrib." + a.state, { done: fmt(a.chapters_done), total: fmt(total), provider })}
       </Body>
       {a.state !== "none" || a.chapters_done > 0 ? <Progress value={a.chapters_done} max={total} /> : null}
       {!running && a.failed.length > 0 ? (
@@ -370,18 +392,33 @@ function Attribution({
           })}
         </Warn>
       ) : null}
-      {money ? <Muted>{money}</Muted> : null}
-      <Row
-        onPress={() => {
-          const next = { ...pick, offpeak: !pick.offpeak };
-          setPick(next);
-          if (running) start(next); // a running job reads it before each request
-        }}
-        style={styles.check}
-      >
-        <Body>{(pick.offpeak ? "☑ " : "☐ ") + t("attribOffpeak")}</Body>
-      </Row>
-      <Muted>{a.peak_now ? t("peakNow", { time: hhmm(a.peak_ends) }) : t("offpeakNow")}</Muted>
+      <Muted>{modelLine(t, model)}</Muted>
+      <Link label={t("modelsLink")} onPress={() => nav.push({ name: "models" })} />
+      {costs ? <Muted>{costs}</Muted> : null}
+      {other ? (
+        <Row onPress={() => setPick({ ...pick, switchTo: switching ? null : otherTag })} style={styles.check}>
+          <Body>{(switching ? "☑ " : "☐ ") + t("attribSwitch", { name: other.name, old: own.name })}</Body>
+        </Row>
+      ) : null}
+      {model.has_offpeak ? (
+        <>
+          <Row
+            onPress={() => {
+              const next = { ...pick, offpeak: !pick.offpeak };
+              setPick(next);
+              if (running) start(next); // a running job reads it before each request
+            }}
+            style={styles.check}
+          >
+            <Body>{(pick.offpeak ? "☑ " : "☐ ") + t("attribOffpeak")}</Body>
+          </Row>
+          <Muted>
+            {a.peak_now
+              ? t("peakNow", { time: hhmm(a.peak_ends), provider: model.provider_name })
+              : t("offpeakNow", { provider: model.provider_name })}
+          </Muted>
+        </>
+      ) : null}
       {!running ? (
         <>
           <Muted>{t("attribScope")}</Muted>

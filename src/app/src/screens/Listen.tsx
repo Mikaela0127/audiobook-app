@@ -13,7 +13,9 @@ import { useI18n } from "../i18n";
 import {
   alongEdge,
   analysisCost,
+  bookModel,
   edgeOf,
+  estimateText,
   floatLeft,
   RATE_MAX,
   RATE_MIN,
@@ -23,6 +25,7 @@ import {
   rateText,
   type Follow,
 } from "../listen";
+import { modelLine } from "../models";
 import { errorText, isUnauthorised, useNav } from "../nav";
 import {
   checkHeld,
@@ -481,7 +484,6 @@ export function AudioCard({ look, held, name, book, onStudio }: CardProps) {
       setBusy(false);
     }
   };
-  const cny = (x: number) => Number(x).toFixed(x >= 10 ? 1 : 2);
   const message =
     st.kind === "rendering"
       ? t("audioRendering", { name })
@@ -498,7 +500,7 @@ export function AudioCard({ look, held, name, book, onStudio }: CardProps) {
                 : st.kind === "cloud"
                   ? t("audioCloud", { name, why: errorText(lang, new HttpError(0, st.code)) })
                   : t("audioUnrendered", { name });
-  const cost = st.kind === "unanalysed" && book ? analysisCost(book) : null;
+  const cost = st.kind === "unanalysed" && book ? analysisCost(book.chapters, bookModel(book.attribution)) : null;
   return (
     <View style={[card.box, { backgroundColor: look.paper, borderColor: look.rule }]}>
       <Text accessibilityLiveRegion="polite" style={[card.text, { color: look.ink }]}>
@@ -506,8 +508,12 @@ export function AudioCard({ look, held, name, book, onStudio }: CardProps) {
       </Text>
       {cost && cost.peak > 0 ? (
         <Text style={[ui.small, { color: look.muted }]}>
-          {t("attribEstimate", { peak: cny(cost.peak), offpeak: cny(cost.offpeak) })}
+          {estimateText(t, cost)}
         </Text>
+      ) : null}
+      {cost && book?.attribution.other_model ? (
+        // Not the one now chosen: say so.
+        <Text style={[ui.small, { color: look.muted }]}>{modelLine(t, bookModel(book.attribution))}</Text>
       ) : null}
       <View style={card.row}>
         {st.kind === "unrendered" && st.offer ? (

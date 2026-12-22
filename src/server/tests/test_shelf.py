@@ -30,7 +30,7 @@ WEBP = b"RIFF\x10\x00\x00\x00WEBPVP8 " + b"\x00" * 64
 
 def make(tmp_path, **more):
     settings = Settings(root=tmp_path / "books", allowed_hosts=[HOST],
-                        attribution_client=FakeClient, run_worker=False, **more)
+                        attribution_client=lambda _model: FakeClient(), run_worker=False, **more)
     c = TestClient(create_app(settings, TOKEN), base_url=f"https://{HOST}")
     c.cookies.set(COOKIE_NAME, TOKEN)
     return c, settings
@@ -498,7 +498,7 @@ def test_delete_waits_for_the_attribution_worker_mid_request(tmp_path):
 
 def test_api_refuses_writes_while_a_delete_waits_for_the_gpu(tmp_path):
     gpu = FakeGpu()
-    settings = Settings(root=tmp_path / "books", allowed_hosts=[HOST], attribution_client=FakeClient,
+    settings = Settings(root=tmp_path / "books", allowed_hosts=[HOST], attribution_client=lambda _model: FakeClient(),
                         gpu_factory=lambda: gpu, delete_wait=10.0)
     with TestClient(create_app(settings, TOKEN), base_url=f"https://{HOST}") as c:
         c.cookies.set(COOKIE_NAME, TOKEN)
@@ -538,7 +538,7 @@ def test_api_refuses_writes_while_a_delete_waits_for_the_gpu(tmp_path):
 
 def test_api_delete_answers_busy_when_the_worker_stays(tmp_path):
     gpu = FakeGpu()
-    settings = Settings(root=tmp_path / "books", allowed_hosts=[HOST], attribution_client=FakeClient,
+    settings = Settings(root=tmp_path / "books", allowed_hosts=[HOST], attribution_client=lambda _model: FakeClient(),
                         gpu_factory=lambda: gpu, delete_wait=0.2)
     with TestClient(create_app(settings, TOKEN), base_url=f"https://{HOST}") as c:
         c.cookies.set(COOKIE_NAME, TOKEN)

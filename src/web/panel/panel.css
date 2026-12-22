@@ -178,6 +178,18 @@ button {
   font: inherit;
 }
 
+.stack select {
+  width: 100%;
+  box-sizing: border-box;
+  font: inherit;
+  font-size: 0.92rem;
+  padding: 0.5rem 0.7rem;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text);
+}
+
 input[type="password"] {
   padding: 0.5rem 0.7rem;
   border: 1px solid var(--line);
@@ -216,7 +228,8 @@ button:disabled {
   margin-top: 0.55rem;
 }
 
-.stack input {
+.stack input,
+.stack select {
   flex: 1;
   min-width: 0;
 }
@@ -230,24 +243,6 @@ button:disabled {
 
 .card > .actions {
   margin-top: 0.65rem;
-}
-
-.tag {
-  font-size: 0.85rem;
-  padding: 0.15rem 0.55rem;
-  border-radius: 999px;
-  border: 1px solid var(--line);
-  color: var(--muted);
-}
-
-.tag.ok {
-  color: var(--ok);
-  border-color: var(--ok);
-}
-
-.tag.warn {
-  color: var(--warn);
-  border-color: var(--warn);
 }
 
 .qr-box {
@@ -319,3 +314,5 @@ button:disabled {
   text-align: center;
   padding: 2rem 1.25rem;
 }
+
+

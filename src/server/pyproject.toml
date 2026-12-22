@@ -1,6 +1,6 @@
 [project]
 name = "audiobook-server"
-version = "0.2.5"
+version = "0.2.6"
 description = "Audiobook server for the GPU laptop: API, job queue and the phone web UI."
 requires-python = ">=3.12,<3.13"
 license = "MIT"

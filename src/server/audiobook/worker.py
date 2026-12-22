@@ -2,7 +2,7 @@
 
 It is a thread, not a process, because it must run inside the server process: the
 server runs as a scheduled task in the user's logon session, the only place where
-Windows Credential Manager (and so the DeepSeek key) can be read.
+Windows Credential Manager (and so the API keys) can be read.
 
 Only one worker may use a queue: a lock file next to the queue database stops a second
 server process (started by hand, say) from taking the same jobs or writing the same
@@ -18,16 +18,12 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from . import attribution
+from . import attribution, providers
 from .jobqueue import JobQueue
 from .library import BookDeleting, BookNotFound, Library
 
 log = logging.getLogger(__name__)
 KIND = "attribute"
-
-
-def default_client() -> attribution.DeepSeek:
-    return attribution.DeepSeek(attribution.load_key())
 
 
 class _Lock:
@@ -74,7 +70,7 @@ class _Lock:
 
 class AttributionWorker:
     def __init__(self, library: Library, queue: JobQueue,
-                 client_factory: Callable[[], object] = default_client, poll: float = 5.0):
+                 client_factory: Callable[[providers.Model], object], poll: float = 5.0):
         self.library = library
         self.queue = queue
         self.client_factory = client_factory
@@ -139,7 +135,7 @@ class AttributionWorker:
     def _run(self, job_id: int, book_id: str) -> None:
         """Run a claimed job while holding its book (see Library.delete): a book being
         deleted is not started, and a delete waits until the job has returned (after the
-        DeepSeek answer under way, since the request itself cannot be cut short)."""
+        answer under way, since the request itself cannot be cut short)."""
         try:
             self.library.enter(book_id)
         except BookNotFound:
@@ -175,7 +171,9 @@ class AttributionWorker:
             if cancelled():
                 result = "stopped"
             else:
-                result = attribution.run_book(folder, self.client_factory(), cancelled, wait)
+                # Read once: a change in the control panel applies to the next start.
+                model = attribution.book_model(folder, providers.read_choice(self.queue.path.parent), strict=True)
+                result = attribution.run_book(folder, self.client_factory(model), cancelled, wait, model)
         except BookNotFound:
             self._finish(job_id, "failed", "no_book")
             return

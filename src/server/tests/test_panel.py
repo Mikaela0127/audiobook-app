@@ -55,10 +55,11 @@ def env(tmp_path):
         tailnet_identity=lambda: ("laptop.example.ts.net", "100.101.102.103"),
         keyring_get=lambda svc, user: store.get((svc, user)),
         keyring_set=lambda svc, user, value: store.__setitem__((svc, user), value),
+        keyring_delete=lambda svc, user: store.pop((svc, user)),
         page_dir=page,
     )
     client = TestClient(panel.create_panel(settings), base_url=f"http://{HOST}")
-    return client, store, sup, setup
+    return client, store, sup, setup, settings
 
 
 KEYH = {"X-Audiobook-Panel-Key": SECRET}
@@ -117,7 +118,7 @@ def test_post_checks_origin_type_and_length(env):
     assert post(client, "/api/pause", {"paused": True}, Origin="http://127.0.0.1:9000").status_code == 403
     assert post(client, "/api/pause", {"paused": True}, **{"Content-Type": "text/plain"}).status_code == 415
     assert post(client, "/api/pause", {"paused": True}, Origin=None).status_code == 204
-    assert post(client, "/api/deepseek-key", {"key": "a" * 5000}).status_code == 413
+    assert post(client, "/api/models/keys", {"provider": "openai", "key": "a" * 17000}).status_code == 413
 
 
 def test_repeated_origin_is_refused(env):
@@ -152,7 +153,7 @@ def test_unknown_routes_answer_in_the_error_shape(env):
 
 
 def test_token_create_replace_and_qr(env):
-    client, store, sup, _ = env
+    client, store, sup, *_ = env
     assert get(client, "/api/pair.svg").json() == {"error": "no_token"}
     assert post(client, "/api/token", {"replace": False}).status_code == 204
     first = store[("audiobook-app", "access-token")]
@@ -166,21 +167,22 @@ def test_token_create_replace_and_qr(env):
     assert get(client, "/api/status").json()["token"] is True
 
 
-def test_deepseek_key_is_write_only(env):
+def test_the_model_routes_are_the_shared_ones(env):
+    """What they do: test_models.py."""
     client, store, *_ = env
-    assert post(client, "/api/deepseek-key", {"key": "short"}).status_code == 400
-    assert post(client, "/api/deepseek-key", {"key": "sk-" + "a" * 30 + " x"}).status_code == 400
-    assert post(client, "/api/deepseek-key", {"key": "sk-" + "a" * 30 + "\n"}).status_code == 400
-    assert post(client, "/api/deepseek-key", {"key": ["sk-" + "a" * 30]}).status_code == 400
-    key = "sk-" + "b" * 32
-    assert post(client, "/api/deepseek-key", {"key": key}).status_code == 204
-    assert store[("audiobook-app", "deepseek-api-key")] == key
+    assert client.post("/api/models/keys", json={"provider": "openai", "key": "k" * 30}).status_code == 401
+    assert client.get("/api/models").status_code == 401
+    assert post(client, "/api/models/keys", {"provider": "openai", "key": "k" * 30},
+                Origin="http://evil.example").status_code == 403 and not store
+    assert post(client, "/api/models/keys", {"provider": "openai", "key": "k" * 30}).status_code == 200
+    assert list(store.values()) == ["k" * 30]
     status = get(client, "/api/status")
-    assert status.json()["deepseek_key"] is True and key not in status.text
+    assert status.json()["model"] == get(client, "/api/models").json()
+    assert "k" * 30 not in status.text and status.json()["model"]["keys"]["openai"][0]["active"]
 
 
 def test_server_actions_pause_and_setup(env):
-    client, _, sup, setup = env
+    client, _, sup, setup, _ = env
     assert post(client, "/api/server", {"action": "stop"}).status_code == 204
     assert post(client, "/api/server", {"action": "__init__"}).status_code == 400
     assert sup.calls == ["stop"]

@@ -66,7 +66,9 @@
     document.querySelectorAll("[data-i18n]").forEach((el) => {
       el.textContent = t(el.dataset.i18n);
     });
-    $("#deepseek-input").placeholder = t("deepseekPlaceholder");
+    document.querySelectorAll("[data-i18n-label]").forEach((el) => {
+      el.setAttribute("aria-label", t(el.dataset.i18nLabel));
+    });
     $("#qr-img").alt = t("qrAlt");
     $("#lang").value = lang;
   }
@@ -81,6 +83,7 @@
       /* ignore */
     }
     applyStaticText();
+    modelCard.relabel();
     if (lastStatus) renderStatus(lastStatus);
     if (lastSetup) renderSetup(lastSetup);
     if (lastLogLines !== null) renderLog(lastLogLines);
@@ -163,11 +166,26 @@
     stopStatusPoll();
     stopSetupPoll();
     hideQr();
+    modelCard.reset();
     $("#view-loading").hidden = true;
     $("#view-panel").hidden = true;
     $("#version").hidden = true;
     $("#view-locked").hidden = false;
   }
+
+  // --- the language model and its keys (models.js) ---------------------------------------
+
+  const modelCard = window.ModelCard($("#card-model"), {
+    t,
+    hasText: (key) => key in window.I18N.en,
+    lang: () => lang,
+    post: (path, body) => request(path, { method: "POST", body }),
+    errorText: (err) => (err.status === 401 ? "" : errorText(err)),
+    load: () => request("/api/models"),
+    changed: (model) => {
+      if (lastStatus) lastStatus.model = model;
+    },
+  });
 
   // --- QR code lifecycle ------------------------------------------------------------
 
@@ -282,12 +300,8 @@
     if (!hasToken && qrBlobUrl) hideQr();
     updateQrButtonLabel();
 
-    // Card 3: DeepSeek key
-    const hasKey = Boolean(data.deepseek_key);
-    const keyBadge = $("#deepseek-badge");
-    keyBadge.textContent = hasKey ? t("deepseekSet") : t("deepseekUnset");
-    keyBadge.classList.toggle("ok", hasKey);
-    keyBadge.classList.toggle("warn", !hasKey);
+    // Card 3: the language model and its key
+    if (data.model) modelCard.show(data.model);
 
     // Card 4: Voice models
     const tts = data.tts || {};
@@ -443,7 +457,10 @@
     try {
       do {
         statusRefreshQueued = false;
+        const at = modelCard.version();
         const data = await request("/api/status");
+        // The model was changed while this was on its way: that answer is newer.
+        if (modelCard.version() !== at && lastStatus && lastStatus.model) data.model = lastStatus.model;
         setMsg($("#net-banner"), "");
         renderStatus(data);
       } while (statusRefreshQueued && !locked);
@@ -569,33 +586,6 @@
       hideQr();
     } else {
       showQr();
-    }
-  });
-
-  async function saveDeepseekKey() {
-    const input = $("#deepseek-input");
-    const key = input.value.trim();
-    input.value = "";
-    if (!key) return;
-    const btn = $("#deepseek-save");
-    btn.disabled = true;
-    setMsg($("#deepseek-msg"), "");
-    try {
-      await request("/api/deepseek-key", { method: "POST", body: { key } });
-      setMsg($("#deepseek-msg"), t("deepseekSaved"), "ok");
-      await loadStatus();
-    } catch (err) {
-      if (err.status !== 401) setMsg($("#deepseek-msg"), errorText(err));
-    } finally {
-      btn.disabled = false;
-    }
-  }
-
-  $("#deepseek-save").addEventListener("click", saveDeepseekKey);
-  $("#deepseek-input").addEventListener("keydown", (ev) => {
-    if (ev.key === "Enter") {
-      ev.preventDefault();
-      saveDeepseekKey();
     }
   });
 

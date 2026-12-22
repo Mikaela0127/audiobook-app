@@ -49,6 +49,42 @@ export type Chapter = {
   audio_stale: boolean;
 };
 
+// A language model that labels who speaks (providers.py). Money is in its own currency.
+export type AttributionModel = {
+  key: string; // "provider/id"
+  provider: string;
+  provider_name: string;
+  id: string;
+  name: string;
+  currency: "CNY" | "USD";
+  per_1k_chars: number;
+  has_offpeak: boolean; // half price outside peak hours
+  // The key that would pay; null: none is in use. Missing from an older laptop.
+  api_key?: KeyInUse | null;
+};
+
+/** An API key as the laptop lists it: never the key itself, nor a part of it. */
+export type ModelKey = {
+  id: string;
+  name: string; // "" when the user gave none
+  added: string | null; // ISO time; null: stored by an older version
+  active: boolean;
+};
+export type KeyInUse = Pick<ModelKey, "name" | "added">;
+
+export type ModelChoice = Omit<AttributionModel, "api_key"> & {
+  accuracy: [number, number] | null; // percent right: ordinary story, hard story
+};
+
+/** GET /api/models, and the answer to every change there (models.py). */
+export type ModelStatus = {
+  provider: string;
+  id: string; // with `provider`: the model for books started from now on
+  choices: ModelChoice[];
+  keys: Record<string, ModelKey[]>; // by provider
+  custom: ({ url: string } & Record<string, unknown>) | null; // the user's own model's settings
+};
+
 export type Book = {
   id: string;
   title: string;
@@ -68,6 +104,10 @@ export type Book = {
     waiting_offpeak: boolean;
     peak_now: boolean;
     peak_ends: string | null;
+    // Missing from a laptop older than the choice of model: DeepSeek, in CNY.
+    model?: AttributionModel;
+    other_model?: AttributionModel | null; // now chosen, when not the book's
+    cost_usd?: number;
     cost_cny: number;
     estimate_cny_peak: number;
     estimate_cny_offpeak: number;

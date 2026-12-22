@@ -1,4 +1,5 @@
-// Me: the laptop this phone is paired with (and unpairing), language, fetching chapters
+// Me: the laptop this phone is paired with (and unpairing), the way
+// to the model and its keys, language, fetching chapters
 // ahead, what is downloaded on the phone (and freed to a cloud copy), the cloud copies,
 // the laptop's trash, and the version.
 import Constants from "expo-constants";
@@ -17,6 +18,7 @@ import {
 import { askFreeUp, CloudCard, cloudIndexes, useCloudSignedIn } from "../cloud";
 import { bytes } from "../format";
 import { useI18n } from "../i18n";
+import { useNav } from "../nav";
 import { AUTO_CHOICES } from "../offline";
 import { stop } from "../player";
 import { LANG_NAMES, LANGS, type Lang } from "../strings";
@@ -26,6 +28,7 @@ import { TrashCard } from "./Trash";
 
 export function MeScreen({ onUnpaired }: { onUnpaired: () => void }) {
   const { t, fmt, lang, setLang } = useI18n();
+  const nav = useNav();
   const [local, setLocal] = useState<{ book: BookSnapshot; chapters: number; bytes: number; freed: number }[]>([]);
   const signedIn = useCloudSignedIn();
   const [auto, setAuto] = useState<number | null>(null);
@@ -76,6 +79,11 @@ export function MeScreen({ onUnpaired }: { onUnpaired: () => void }) {
             ])
           }
         />
+      </Card>
+      <Card>
+        <CardHead title={t("modelsTitle")} />
+        <Muted>{t("modelsAbout")}</Muted>
+        <Link label={t("modelsLink")} onPress={() => nav.push({ name: "models" })} />
       </Card>
       <Card>
         <CardHead title={t("settingsLanguage")} />

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Copy the app's source into a build folder outside the source tree, where node_modules,
 # android/ and the Gradle output live (so a synced source folder never holds them), and
-# regenerate the shared UI strings from src/web/i18n.js.
+# regenerate the shared UI strings from src/web/i18n.js and models-i18n.js.
 #
 # Usage: src/app/scripts/sync.sh [add-on]   Build folder: $APP_BUILD_DIR (environment or
 # scripts/local.env), default below. With an add-on, a folder src/app-<name> beside this
@@ -56,5 +56,5 @@ if [ -n "$ADDON" ]; then
   rsync -a "$HERE/../app-$ADDON/src/" "$BUILD/src/"
   node "$HERE/scripts/apply-addon.mjs" "$HERE/../app-$ADDON/addon.json" "$BUILD"
 fi
-node "$HERE/scripts/gen-strings.mjs" "$HERE/../web/i18n.js" "$BUILD/src/strings.web.json"
+node "$HERE/scripts/gen-strings.mjs" "$HERE/../web/i18n.js" "$HERE/../web/models-i18n.js" "$BUILD/src/strings.web.json"
 echo "synced to $BUILD"

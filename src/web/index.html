@@ -8,7 +8,10 @@
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/models.css">
 <script src="/i18n.js" defer></script>
+<script src="/models-i18n.js" defer></script>
+<script src="/models.js" defer></script>
 <script src="/app.js" defer></script>
 </head>
 <body>
@@ -97,9 +100,11 @@
       <p id="attrib-state"></p>
       <progress id="attrib-progress" max="1" value="0"></progress>
       <p id="attrib-failed" class="warn" hidden></p>
+      <p class="muted"><span id="attrib-model"></span> · <a href="#/me/models" data-i18n="modelsLink"></a></p>
       <p id="attrib-cost" class="muted"></p>
       <div id="attrib-options" class="attrib-options">
-        <label class="check"><input type="checkbox" id="attrib-offpeak"> <span data-i18n="attribOffpeak"></span></label>
+        <label class="check" id="attrib-switch-row" hidden><input type="checkbox" id="attrib-switch"> <span id="attrib-switch-text"></span></label>
+        <label class="check" id="attrib-offpeak-row"><input type="checkbox" id="attrib-offpeak"> <span data-i18n="attribOffpeak"></span></label>
         <p id="attrib-peak" class="muted"></p>
         <div class="scope">
           <label for="attrib-scope" data-i18n="attribScope"></label>
@@ -188,6 +193,13 @@
       </details>
     </div>
     <div class="card">
+      <div class="card-head">
+        <strong data-i18n="modelsTitle"></strong>
+        <a class="button plain" href="#/me/models" data-i18n="modelsLink"></a>
+      </div>
+      <p id="me-model" class="muted"></p>
+    </div>
+    <div class="card">
       <label class="row-label">
         <strong data-i18n="settingsLanguage"></strong>
         <select id="lang" aria-label="Language">
@@ -210,6 +222,11 @@
       <strong data-i18n="meAbout"></strong>
       <p class="muted" data-i18n="webAbout"></p>
     </div>
+  </section>
+
+  <!-- The model that labels who speaks, and its keys: filled by /models.js -->
+  <section id="view-models" class="view" hidden>
+    <div id="card-model" class="card"></div>
   </section>
 
   <!-- The reader, with listening inside it -->

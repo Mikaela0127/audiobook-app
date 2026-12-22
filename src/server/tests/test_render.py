@@ -175,7 +175,7 @@ def test_failed_batch_emotions_do_not_stop_the_render(book, tmp_path):
 def test_api_render_approve_and_flag(tmp_path):
     gpu = FakeGpu()
     settings = Settings(root=tmp_path / "books", allowed_hosts=[HOST],
-                        attribution_client=FakeClient, gpu_factory=lambda: gpu)
+                        attribution_client=lambda _model: FakeClient(), gpu_factory=lambda: gpu)
     with TestClient(create_app(settings, TOKEN), base_url=f"https://{HOST}") as c:
         c.cookies.set(COOKIE_NAME, TOKEN)
         book_id = upload(c)

@@ -6,7 +6,10 @@
 <title>Audiobooks Control Panel</title>
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/panel.css">
+<link rel="stylesheet" href="/models.css">
 <script src="/panel-i18n.js" defer></script>
+<script src="/models-i18n.js" defer></script>
+<script src="/models.js" defer></script>
 <script src="/panel.js" defer></script>
 </head>
 <body>
@@ -76,18 +79,8 @@
       <p id="pair-msg" class="msg" role="status" hidden></p>
     </section>
 
-    <section id="card-deepseek" class="card">
-      <div class="card-head">
-        <h2 data-i18n="deepseekTitle"></h2>
-        <span id="deepseek-badge" class="tag"></span>
-      </div>
-      <p class="muted small" data-i18n="deepseekHelp"></p>
-      <div class="stack">
-        <input id="deepseek-input" type="password" autocomplete="off" autocapitalize="off" spellcheck="false">
-        <button type="button" id="deepseek-save" data-i18n="save"></button>
-      </div>
-      <p id="deepseek-msg" class="msg" role="status" hidden></p>
-    </section>
+    <!-- Filled by /models.js -->
+    <section id="card-model" class="card"></section>
 
     <section id="card-tts" class="card">
       <div class="card-head">

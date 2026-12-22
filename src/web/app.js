@@ -705,10 +705,17 @@ const Logic = (() => {
     return null;
   }
 
-  function analysisCost(book) {
-    const chars = book.chapters.filter((c) => !c.attributed).reduce((n, c) => n + c.chars, 0);
-    const peak = (chars / 1000) * book.attribution.cny_per_1k_chars_peak;
-    return { peak, offpeak: peak / 2 };
+  // What a model would charge for these chapters; offpeak is null where the hour makes no difference.
+  function analysisCost(chapters, model) {
+    const chars = chapters.filter((c) => !c.attributed).reduce((n, c) => n + c.chars, 0);
+    const peak = (chars / 1000) * model.per_1k_chars;
+    return { peak, offpeak: model.has_offpeak ? peak / 2 : null, currency: model.currency };
+  }
+
+  // A sum in its own currency. What costs something never shows as 0.00.
+  function money(currency, x) {
+    const sign = currency === "CNY" ? "¥" : "$";
+    return x > 0 && x < 0.005 ? "<" + sign + "0.01" : sign + Number(x).toFixed(x >= 10 ? 1 : 2);
   }
 
   const RATE_MIN = 0.75;
@@ -1163,6 +1170,7 @@ const Logic = (() => {
     waitsByItself,
     chapterBeside,
     analysisCost,
+    money,
     RATE_MIN,
     RATE_MAX,
     RATE_STEP,
@@ -1271,6 +1279,7 @@ function startPage() {
     waitsByItself,
     chapterBeside,
     analysisCost,
+    money,
     validRate,
     restoreTarget,
     rateText,
@@ -1316,9 +1325,9 @@ function startPage() {
   }
 
   const $ = (sel) => document.querySelector(sel);
-  const VIEWS = ["loading", "pair", "error", "shelf", "studio", "production", "cast", "voices", "me", "read"];
+  const VIEWS = ["loading", "pair", "error", "shelf", "studio", "production", "cast", "voices", "me", "models", "read"];
   // The tab each view belongs to; the reader, pairing and loading have none.
-  const TAB_OF = { shelf: "shelf", studio: "studio", production: "studio", cast: "studio", voices: "studio", me: "me", error: null };
+  const TAB_OF = { shelf: "shelf", studio: "studio", production: "studio", cast: "studio", voices: "studio", me: "me", models: "me", error: null };
   const TAB_ROOT = { shelf: "#/", studio: "#/studio", me: "#/me" };
   const BOOK_HASH = "([0-9a-f]{12})";
   let lang = pickLanguage();
@@ -1464,6 +1473,7 @@ function startPage() {
     if (name !== "studio" && name !== "production" && name !== "voices") stopPolling();
     if (name !== "voices") stopVoiceAudio();
     if (name !== "production") stopPreview();
+    if (name !== "models" && modelCard) modelCard.reset(); // no key stays in a hidden field
     showMini();
   }
 
@@ -1791,7 +1801,10 @@ function startPage() {
     return (u === 0 ? String(v) : v.toFixed(v >= 10 ? 0 : 1)) + " " + units[u];
   }
 
-  const cny = (x) => Number(x).toFixed(x >= 10 ? 1 : 2);
+  const estimateText = ({ peak, offpeak, currency }) =>
+    offpeak === null
+      ? t("attribEstimateFlat", { cost: money(currency, peak) })
+      : t("attribEstimate", { peak: money(currency, peak), offpeak: money(currency, offpeak) });
   const hhmm = (iso) => new Date(iso).toLocaleTimeString(lang, { hour: "2-digit", minute: "2-digit" });
 
   // A book's stage as a phrase.
@@ -2542,7 +2555,7 @@ function startPage() {
   function pickState(id, book) {
     if (!pick || pick.id !== id) {
       const chosen = book.attribution.selection;
-      pick = { id, scope: chosen ? "pick" : "all", chosen: new Set(chosen || []), offpeak: book.attribution.offpeak };
+      pick = { id, scope: chosen ? "pick" : "all", chosen: new Set(chosen || []), offpeak: book.attribution.offpeak, switchTo: null };
     }
     return pick;
   }
@@ -2554,24 +2567,25 @@ function startPage() {
         action: "start",
         chapters: sel.scope === "pick" ? [...sel.chosen].sort((x, y) => x - y) : null,
         offpeak: sel.offpeak,
+        switch_to: sel.switchTo && sel.switchKey,
       },
     });
     await showProduction(id);
   }
 
-  function attribError(code) {
-    return code && hasKey("aerr." + code) ? t("aerr." + code) : t("aerr.internal");
+  function attribError(code, a) {
+    return t(code && hasKey("aerr." + code) ? "aerr." + code : "aerr.internal", { provider: a.model.provider_name });
   }
 
   function renderAttribution(id, book) {
     const a = book.attribution;
     const sel = pickState(id, book);
     const total = a.chapters_total;
-    const vars = { done: fmt(a.chapters_done), total: fmt(total) };
+    const vars = { done: fmt(a.chapters_done), total: fmt(total), provider: a.model.provider_name };
     const state = $("#attrib-state");
     state.textContent =
       a.state === "failed"
-        ? t("attrib.failed", { error: attribError(a.error) })
+        ? t("attrib.failed", { error: attribError(a.error, a) })
         : a.state === "running" && a.waiting_offpeak
           ? t("attribWaiting", { time: hhmm(a.peak_ends) })
           : t("attrib." + a.state, vars);
@@ -2585,17 +2599,35 @@ function startPage() {
     const active = a.state === "queued" || a.state === "running";
     failed.hidden = active || a.failed.length === 0;
     if (!failed.hidden) {
-      const codes = [...new Set(a.failed.map((f) => attribError(f.code)))].join(t("listSep"));
+      const codes = [...new Set(a.failed.map((f) => attribError(f.code, a)))].join(t("listSep"));
       failed.textContent = t("attribFailedChapters", { n: fmt(a.failed.length), codes });
     }
 
+    // The model is the one the book has, unless the user goes on with the newly chosen one.
+    const other = !active && book.chapters.some((c) => !c.attributed) ? a.other_model : null;
+    // The tick is for one named model: it goes when another is chosen.
+    // The user's own model keeps its key when it becomes another one, so its name and price count.
+    const otherIs = other && [other.key, other.name, other.currency, other.per_1k_chars].join("|");
+    if (!other || sel.switchTo !== otherIs) sel.switchTo = null;
+    sel.switchKey = other && other.key;
+    const model = sel.switchTo ? other : a.model;
+    $("#attrib-model").textContent = modelLine(model);
+    $("#attrib-switch-row").hidden = !other;
+    if (other) $("#attrib-switch-text").textContent = t("attribSwitch", { name: other.name, old: a.model.name });
+    const switcher = $("#attrib-switch");
+    switcher.checked = sel.switchTo !== null;
+    switcher.onchange = () => {
+      sel.switchTo = switcher.checked ? otherIs : null;
+      Promise.resolve(rerender()).catch(fail);
+    };
+
     // The estimate covers what the current choice would still analyse.
     const left = book.chapters.filter((c) => !c.attributed && (sel.scope === "all" || sel.chosen.has(c.index)));
-    const chars = left.reduce((n, c) => n + c.chars, 0);
-    const peak = (chars / 1000) * a.cny_per_1k_chars_peak;
+    const cost = analysisCost(left, model);
+    const spent = [["CNY", a.cost_cny], ["USD", a.cost_usd]].filter(([, x]) => x > 0).map(([c, x]) => money(c, x));
     const parts = [];
-    if (a.cost_cny > 0) parts.push(t("attribCost", { cny: cny(a.cost_cny) }));
-    if (chars > 0) parts.push(t("attribEstimate", { peak: cny(peak), offpeak: cny(peak / 2) }));
+    if (spent.length) parts.push(t("attribCost", { cost: spent.join(" + ") }));
+    if (cost.peak > 0) parts.push(estimateText(cost));
     $("#attrib-cost").textContent = parts.join(t("listSep"));
 
     const offpeak = $("#attrib-offpeak");
@@ -2604,7 +2636,11 @@ function startPage() {
       sel.offpeak = offpeak.checked;
       if (active) await startAttribution(id, sel).catch(fail); // a running job reads it before each request
     };
-    $("#attrib-peak").textContent = a.peak_now ? t("peakNow", { time: hhmm(a.peak_ends) }) : t("offpeakNow");
+    $("#attrib-offpeak-row").hidden = !model.has_offpeak;
+    const peakLine = $("#attrib-peak");
+    peakLine.hidden = !model.has_offpeak;
+    const provider = model.provider_name;
+    peakLine.textContent = a.peak_now ? t("peakNow", { time: hhmm(a.peak_ends), provider }) : t("offpeakNow", { provider });
     const scope = $("#attrib-scope");
     scope.value = sel.scope;
     scope.disabled = active;
@@ -2970,7 +3006,56 @@ function startPage() {
     $("#me-paired").textContent = t("webPaired", { host: location.host });
     $("#lang").value = lang;
     show("me", t("tabMe"));
+    loadModelLine();
     loadTrash();
+  }
+
+  // The model and its key: a line on the Me page, and a page of their own (models.js).
+  let modelCard = null;
+
+  function modelLine(model) {
+    const key = model.api_key;
+    return t("attribModel", { name: model.name }) + (key === undefined ? "" : " · " + (key
+      ? t("attribKey", { name: key.name || t(key.added ? "keyUnnamed" : "keyOld") })
+      : t("attribNoKey", { provider: model.provider_name })));
+  }
+
+  let modelLineAsked = 0;
+  async function loadModelLine() {
+    const line = $("#me-model");
+    const asked = ++modelLineAsked;
+    try {
+      const m = await api("/api/models");
+      if (asked !== modelLineAsked) return; // a newer one is on its way
+      const chosen = m.choices.find((c) => c.provider === m.provider && c.id === m.id);
+      line.textContent = modelLine({ ...chosen, api_key: m.keys[m.provider].find((k) => k.active) || null });
+    } catch (err) {
+      if (err.status === 401) return fail(err);
+      line.textContent = errorText(err);
+    }
+  }
+
+  async function showModels() {
+    rerender = async () => modelCard.relabel();
+    modelCard ??= window.ModelCard($("#card-model"), {
+      t,
+      hasText: hasKey,
+      lang: () => lang,
+      post: (path, body) => api(path, { method: "POST", body }),
+      errorText: (err) => {
+        if (err.status !== 401) return errorText(err);
+        fail(err);
+        return "";
+      },
+      load: () => api("/api/models"),
+      changed: () => {},
+    });
+    modelCard.relabel();
+    const at = modelCard.version();
+    const model = await api("/api/models");
+    if (location.hash !== "#/me/models") return; // left while it was loading
+    if (modelCard.version() === at) modelCard.show(model); // else what it shows is newer
+    show("models", t("modelsTitle"), ["#/me", "backMe"]);
   }
 
   async function loadTrash() {
@@ -4601,8 +4686,10 @@ function startPage() {
     const s = note.state;
     let words = note.error || t(NOTE_KEYS[s.kind] || "audioUnrendered", { name });
     if (!note.error && s.kind === "unanalysed" && reader.book.attribution) {
-      const cost = analysisCost(reader.book);
-      if (cost.peak > 0) words += " " + t("attribEstimate", { peak: cny(cost.peak), offpeak: cny(cost.offpeak) });
+      const cost = analysisCost(reader.book.chapters, reader.book.attribution.model);
+      if (cost.peak > 0) words += " " + estimateText(cost);
+      // Not the one now chosen: say so.
+      if (reader.book.attribution.other_model) words += " " + modelLine(reader.book.attribution.model);
     }
     $("#note-text").textContent = words;
     $("#note-next").hidden = !(s.kind === "unrendered" && s.offer);
@@ -5110,6 +5197,7 @@ function startPage() {
         await (m[2] === "cast" ? showCast(m[1]) : showVoices(m[1]));
       else if ((m = new RegExp("^#/studio/" + BOOK_HASH + "$").exec(hash))) await showProduction(m[1]);
       else if (hash === "#/studio") await showStudio();
+      else if (hash === "#/me/models") await showModels();
       else if (hash === "#/me") await showMe();
       else await showShelf();
     } catch (err) {

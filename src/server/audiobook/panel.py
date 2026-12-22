@@ -1,6 +1,7 @@
 """The local control panel: HTTP on 127.0.0.1 for the tray app (docs/windows-app.md).
 
-It shows the pairing QR code (the server's access token) and stores the DeepSeek key,
+It shows the pairing QR code (the server's access token), picks the language model for
+speaker labelling and stores its API keys (models.py, the same routes as the phone has),
 so only the user's own browser, holding the per-launch secret, may use it:
 - The secret comes from the tray (a fresh one per launch) in the URL fragment, which is
   never sent. The page keeps it in sessionStorage and sends it as `X-Audiobook-Panel-Key`
@@ -11,8 +12,10 @@ so only the user's own browser, holding the per-launch secret, may use it:
   `127.0.0.1:<port>`, GET and POST only, the key header on every /api route, and on
   POST an Origin (if any) equal to the panel's, `Content-Type: application/json` and a
   Content-Length body of at most MAX_BODY bytes (also enforced while reading).
-- Secrets go one way: the DeepSeek key is write-only, and the token is only ever put
-  into the QR image.
+- Secrets go one way: the API keys are write-only (a test request uses the stored one),
+  and the token is only ever put into the QR image. The services' addresses are fixed in
+  providers.py, except the user's own model's (`/api/models/custom`): its keys are stored
+  under its address, so nothing sent to the panel can make a stored key go elsewhere.
 
 The tray supplies the parts that touch processes (Supervisor, SetupRunner) and must make
 them thread-safe: routes run in a thread pool. This module only reads files, the keyring
@@ -36,14 +39,13 @@ from fastapi.responses import JSONResponse, Response
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from . import auth
+from . import auth, models, providers
 from .backup import Backup, BackupError
 from .jobqueue import JobQueue
 
 KEY_HEADER = "x-audiobook-panel-key"
-MAX_BODY = 4096
+MAX_BODY = 16 * 1024  # as guard.MAX_SMALL_BODY: the same model settings fit both
 LOG_LINES = 200
-DEEPSEEK_KEY_RE = re.compile(r"[\x21-\x7e]{20,200}")  # fullmatch only
 SECRET_RE = re.compile(r"[A-Za-z0-9_-]{32,256}")  # fullmatch only
 DEFAULT_PANEL_PORT = 8442
 
@@ -64,6 +66,10 @@ PAGE_FILES = {
     "/panel.js": ("panel.js", "text/javascript; charset=utf-8"),
     "/panel-i18n.js": ("panel-i18n.js", "text/javascript; charset=utf-8"),
     "/icon.svg": ("icon.svg", "image/svg+xml"),
+    # The card for the model and its keys, shared with the phone's page.
+    "/models.js": ("../models.js", "text/javascript; charset=utf-8"),
+    "/models-i18n.js": ("../models-i18n.js", "text/javascript; charset=utf-8"),
+    "/models.css": ("../models.css", "text/css; charset=utf-8"),
 }
 DEFAULT_PAGE_DIR = Path(__file__).resolve().parents[2] / "web" / "panel"
 
@@ -109,19 +115,23 @@ class PanelSettings:
     tailnet_identity: Callable[[], tuple[str, str]]
     keyring_get: Callable[[str, str], str | None] = field(default=None)  # type: ignore[assignment]
     keyring_set: Callable[[str, str, str], None] = field(default=None)  # type: ignore[assignment]
+    keyring_delete: Callable[[str, str], None] = field(default=None)  # type: ignore[assignment]
     page_dir: Path = DEFAULT_PAGE_DIR
     backup: Backup | None = None  # copies chapters into a folder; run by the tray
+    # Makes the client for the test request; tests pass a fake.
+    model_client: Callable[[str, providers.Model], object] = models.test_client
 
     def __post_init__(self):
         if not SECRET_RE.fullmatch(self.secret):
             raise ValueError("panel secret must be 32-256 URL-safe characters")
         if not 1024 <= self.port <= 65535:
             raise ValueError("panel port out of range")
-        if self.keyring_get is None or self.keyring_set is None:
+        if self.keyring_get is None or self.keyring_set is None or self.keyring_delete is None:
             import keyring
 
             self.keyring_get = self.keyring_get or keyring.get_password
             self.keyring_set = self.keyring_set or keyring.set_password
+            self.keyring_delete = self.keyring_delete or keyring.delete_password
 
 
 def _matches(expected: str, given: str | None) -> bool:
@@ -261,11 +271,12 @@ def _qr_svg(text: str) -> bytes:
 
 
 def create_panel(s: PanelSettings) -> PanelGuard:
-    from .attribution import KEYRING_KEY_USER, KEYRING_SERVICE
-
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     state_dir = s.root / "_server"
     queue = JobQueue(state_dir / "queue.sqlite3")
+    keys = models.Keys(state_dir, s.keyring_get, s.keyring_set, s.keyring_delete)
+    desk = models.ModelDesk(state_dir, keys, s.model_client)
+    app.include_router(models.router(desk, []), prefix="/api")  # PanelGuard checks every request
 
     def token() -> str | None:
         return s.keyring_get(auth.KEYRING_SERVICE, auth.KEYRING_USER)
@@ -285,7 +296,7 @@ def create_panel(s: PanelSettings) -> PanelGuard:
                        "url": f"https://{me[0]}:{s.server_port}/" if me else None},
             "tailnet": {"up": me is not None, "dns_name": me[0] if me else None},
             "token": bool(token()),
-            "deepseek_key": bool(s.keyring_get(KEYRING_SERVICE, KEYRING_KEY_USER)),
+            "model": desk.status(),
             "tts": tts_present(s.tts_root),
             "paused": queue.is_paused(),
             "queue": queue.counts(),
@@ -312,14 +323,6 @@ def create_panel(s: PanelSettings) -> PanelGuard:
             raise HTTPException(409, "no_tailnet")
         url = f"https://{me[0]}:{s.server_port}/#pair={current}"
         return Response(_qr_svg(url), media_type="image/svg+xml")
-
-    @app.post("/api/deepseek-key", status_code=204)
-    def deepseek_key(body: dict = Body(...)):
-        key = body.get("key") if isinstance(body, dict) else None
-        if not isinstance(key, str) or not DEEPSEEK_KEY_RE.fullmatch(key):
-            raise HTTPException(400, "bad_key")
-        s.keyring_set(KEYRING_SERVICE, KEYRING_KEY_USER, key)
-        return Response(status_code=204)
 
     @app.post("/api/server", status_code=204)
     def server(body: dict = Body(...)):

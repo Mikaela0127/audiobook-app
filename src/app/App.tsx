@@ -5,7 +5,7 @@
 import { StatusBar } from "expo-status-bar";
 import * as SystemUI from "expo-system-ui";
 import { useCallback, useEffect, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { KeyboardAvoidingView, Pressable, StyleSheet, Text, View } from "react-native";
 import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { loadSession } from "./src/api";
@@ -21,6 +21,7 @@ import { BookScreen } from "./src/screens/Book";
 import { CastScreen } from "./src/screens/Cast";
 import { ShelfScreen } from "./src/screens/Shelf";
 import { MeScreen } from "./src/screens/Me";
+import { ModelsScreen } from "./src/screens/Models";
 import { PairScreen } from "./src/screens/Pair";
 import { ProductionScreen } from "./src/screens/Production";
 import { ReaderScreen } from "./src/screens/Reader";
@@ -78,9 +79,10 @@ function Shell({ onUnpaired }: { onUnpaired: () => void }) {
   return (
     <SafeAreaView style={styles.safe} edges={["top", "left", "right"]}>
       {/* Keyed by tab: the same page kind in two tabs (a book's cast) never shares state. */}
-      <View style={styles.body} key={nav.tab}>
+      {/* The window goes edge to edge, so Android does not shrink it for the keyboard. */}
+      <KeyboardAvoidingView behavior="padding" style={styles.body} key={nav.tab}>
         <Screen route={nav.route} onUnpaired={onUnpaired} />
-      </View>
+      </KeyboardAvoidingView>
       <MiniPlayer />
       <TabBar />
     </SafeAreaView>
@@ -95,6 +97,8 @@ function Screen({ route, onUnpaired }: { route: Route; onUnpaired: () => void })
       return <StudioScreen />;
     case "me":
       return <MeScreen onUnpaired={onUnpaired} />;
+    case "models":
+      return <ModelsScreen />;
     case "book":
       return <BookScreen key={route.id} id={route.id} />;
     case "production":

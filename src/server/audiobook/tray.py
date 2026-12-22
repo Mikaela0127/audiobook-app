@@ -14,7 +14,7 @@ Running inside the user's interactive session makes Windows Credential Manager a
 to both the control panel and the supervised server without a console window. A single
 instance per user is coordinated via the panel port on 127.0.0.1 and the per-launch secret
 written to ``%LOCALAPPDATA%\\audiobook-app\\panel.key`` (removed on exit). Secrets (the
-panel key, access token and DeepSeek API key) are never written to ``tray.log``.
+panel key, access token and API keys) are never written to ``tray.log``.
 """
 
 from __future__ import annotations
@@ -37,8 +37,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-from . import auth, panel, serve, tailnet
-from .attribution import KEYRING_KEY_USER, KEYRING_SERVICE
+from . import auth, models, panel, providers, serve, tailnet
 from .backup import Backup
 from .jobqueue import JobQueue
 
@@ -565,17 +564,16 @@ def _package_version() -> str:
         return "0.0.0"
 
 
-def _needs_initial_setup(tts_dir: Path) -> bool:
-    import keyring
-
+def _needs_initial_setup(root: Path, tts_dir: Path) -> bool:
     try:
+        provider = providers.read_choice(root / "_server").provider
         has_token = bool(auth.load_token())
-        has_deepseek = bool(keyring.get_password(KEYRING_SERVICE, KEYRING_KEY_USER))
+        has_model_key = any(k["active"] for k in models.Keys(root / "_server").list(provider))
     except Exception:
         log.error("keyring check at startup failed")
         return True
     tts = panel.tts_present(tts_dir)
-    return not (has_token and has_deepseek and all(tts.values()))
+    return not (has_token and has_model_key and all(tts.values()))
 
 
 def main() -> int:
@@ -676,7 +674,7 @@ def main() -> int:
             backup.start()
 
         url = _panel_url(port, secret)
-        if _needs_initial_setup(tts_dir):
+        if _needs_initial_setup(root, tts_dir):
             _open_panel_url(url)
 
         def on_open(_icon: Any, _item: Any) -> None:

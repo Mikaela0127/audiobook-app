@@ -10,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from audiobook import attribution as at
+from audiobook import providers as pv
 from audiobook import render, renderorder
 from audiobook.app import Settings, create_app
 from audiobook.auth import COOKIE_NAME
@@ -205,12 +206,12 @@ def test_render_next_waits_for_another_books_trial_chapter(tmp_path):
 def laptop(tmp_path):
     """A book of twelve chapters, ten analysed, the trial chapter rendered; no worker runs,
     so the queue stays as the routes leave it."""
-    settings = Settings(root=tmp_path / "books", allowed_hosts=[HOST], attribution_client=FakeClient,
+    settings = Settings(root=tmp_path / "books", allowed_hosts=[HOST], attribution_client=lambda _model: FakeClient(),
                         gpu_factory=FakeGpu, run_worker=False)
     lib = Library(settings.root)
     book_id = lib.create(normalise(BOOK), "书")
     folder = lib.folder(book_id)
-    at.write_options(folder, list(range(10)), False)
+    at.write_options(folder, list(range(10)), False, pv.DEFAULT)
     assert at.run_book(folder, FakeClient(), lambda: False, lambda s: None) == "done"
     queue = JobQueue(settings.state_dir / "queue.sqlite3")
     with TestClient(create_app(settings, TOKEN), base_url=f"https://{HOST}") as c:

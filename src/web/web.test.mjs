@@ -4,6 +4,7 @@
 // All book text below is invented for the tests.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
@@ -312,7 +313,7 @@ test("scroll mode keeps the marked line in a band in the upper third", () => {
 
 test("why a chapter cannot play", () => {
   const book = {
-    attribution: { state: "none", cny_per_1k_chars_peak: 2 },
+    attribution: { state: "none" },
     render: { approved: true, order: [{ chapter: 2, state: "running" }, { chapter: 3, state: "queued" }] },
     chapters: [],
   };
@@ -329,8 +330,16 @@ test("why a chapter cannot play", () => {
   const chapters = [c(0, { audio_seconds: 5 }), c(1, { audio_seconds: 0 }), c(2)];
   assert.equal(L.chapterBeside(chapters, 0, 1).index, 2); // a chapter with nothing to read is passed over
   assert.equal(L.chapterBeside(chapters, 2, 1), null);
-  const cost = L.analysisCost({ ...book, chapters: [{ attributed: false, chars: 1500 }, { attributed: true, chars: 9000 }] });
-  assert.deepEqual(cost, { peak: 3, offpeak: 1.5 });
+});
+
+test("what the analysis costs, in the model's own currency", () => {
+  const left = [{ attributed: false, chars: 1500 }, { attributed: true, chars: 9000 }];
+  const deepseek = { currency: "CNY", per_1k_chars: 2, has_offpeak: true };
+  assert.deepEqual(L.analysisCost(left, deepseek), { peak: 3, offpeak: 1.5, currency: "CNY" });
+  const openai = { currency: "USD", per_1k_chars: 2, has_offpeak: false };
+  assert.deepEqual(L.analysisCost(left, openai), { peak: 3, offpeak: null, currency: "USD" });
+  assert.deepEqual([["CNY", 1.234], ["USD", 12.34], ["USD", 0.001], ["USD", 0]].map(([c, x]) => L.money(c, x)),
+    ["¥1.23", "$12.3", "<$0.01", "$0.00"]);
 });
 
 test("speed: 0.75 to 2 in 0.05 steps", () => {
@@ -508,5 +517,31 @@ test("every import error has a text in all three languages, and none names a siz
     assert.equal(Object.keys(globalThis.window.I18N).length, 3);
   } finally {
     delete globalThis.window;
+  }
+});
+
+test("the model card's texts exist in all three languages, on the phone's page and in the panel", () => {
+  const own = readFileSync(new URL("./models.js", import.meta.url), "utf8");
+  const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+  const pages = ["./index.html", "./panel/index.html"].map((p) => readFileSync(new URL(p, import.meta.url), "utf8"));
+  const used = [...own.matchAll(/data-i18n(?:-label)?="(\w+)"|\bt\("([\w.]+)"|"((?:key|custom)[A-Z]\w+)"/g)].map((m) => m[1] || m[2] || m[3]);
+  assert.ok(used.length > 50);
+  for (const [i, base] of ["./i18n.js", "./panel/panel-i18n.js"].entries()) {
+    globalThis.window = {};
+    try {
+      for (const file of [base, "./models-i18n.js"]) {
+        delete require.cache[require.resolve(file)];
+        require(file);
+      }
+      const tables = globalThis.window.I18N;
+      const inPage = [...pages[i].matchAll(/data-i18n(?:-label)?="(\w+)"/g)].map((m) => m[1]);
+      const inApp = i === 0 ? [...app.matchAll(/\bt\("([\w.]+)"[,)]/g)].map((m) => m[1]) : [];
+      for (const [lang, table] of Object.entries(tables)) {
+        for (const key of [...used, ...inPage, ...inApp]) assert.ok(key in table, `${base} ${lang} ${key}`);
+        assert.deepEqual(Object.keys(table).sort(), Object.keys(tables.en).sort());
+      }
+    } finally {
+      delete globalThis.window;
+    }
   }
 });
