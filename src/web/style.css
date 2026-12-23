@@ -111,6 +111,7 @@ body.has-mini .shortcuts { bottom: calc(var(--tabs-h) + var(--mini-h) + 1rem + e
 .cast .aliases, .cast .traits { font-size: .85rem; color: var(--muted); margin-top: .15rem; overflow-wrap: anywhere; }
 .cast .voice { font-size: .9rem; margin-top: .25rem; font-style: italic; overflow-wrap: anywhere; }
 .voices li { padding: .7rem .9rem; }
+.voices .who { display: flex; flex-wrap: wrap; align-items: baseline; gap: .2rem .6rem; overflow-wrap: anywhere; }
 .voices .desc { font-size: .9rem; font-style: italic; margin: .2rem 0; overflow-wrap: anywhere; }
 .voices .round { margin-top: .5rem; }
 .voices .round-label { font-size: .85rem; color: var(--muted); overflow-wrap: anywhere; }

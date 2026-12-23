@@ -2,9 +2,20 @@
 
 [English](README.md) · [简体中文](README.zh-Hans.md) · [繁體中文](README.zh-Hant.md)
 
+[![點個 Star 支持](https://img.shields.io/badge/%E9%BB%9E%E5%80%8B_Star_%E6%94%AF%E6%8C%81-f0b429?style=for-the-badge&logo=github&logoColor=1f2328)](https://github.com/Mikaela0127/audiobook-app)
+
 在自己的 GPU 電腦上，把中文小說（TXT、EPUB、DOCX、HTML 或 Markdown）製作成多角色配音的有聲書：每個角色都有自己的聲音，用手機即可收聽。
 
 這是一個供個人自用的單使用者專案：由一台配備 NVIDIA GPU 的 Windows 筆電負責所有運算，手機透過 [Tailscale](https://tailscale.com) 直接與它連線。除了角色分析步驟會將各章文字傳送至你選擇的語言模型（預設是 DeepSeek），以及你把選用的備份指向會同步到雲端的資料夾之外，書籍文字與音訊都保留在你自己的裝置上。
+
+<p align="center">
+  <img src="docs/images/zh-Hant-library.png" width="31%" alt="手機上的書架">
+  <img src="docs/images/zh-Hant-reader.png" width="31%" alt="邊聽邊讀：文字跟著聲音走，每個角色有自己的顏色">
+  <img src="docs/images/zh-Hant-voices.png" width="31%" alt="每個角色有三個設計出來的聲音可選">
+</p>
+<p align="center"><sub>書架、邊聽邊讀、為每個角色選聲音。圖中的書都是虛構的小故事。</sub></p>
+
+**[▶ 試聽片段](docs/media/fog-harbour.mp4)**（24 秒，有聲音）：旁白加三個角色，由本專案用 [`examples/fog-harbour.txt`](examples/fog-harbour.txt) 裡的虛構故事製作。所有聲音都是依文字描述設計出來的，沒有複製任何真人的聲音（[關於這個片段](docs/media/README.md)）。
 
 ## 運作方式
 
@@ -115,10 +126,30 @@ phone (web page or Android app) ──HTTPS over Tailscale──> laptop: FastAP
 
 ## 開發
 
+每一段都從儲存庫根目錄開始執行。伺服器：
+
 ```
-cd src/server && uv run pytest
-cd src/app && npm install && npm test && npx tsc --noEmit
+cd src/server
+uv run pytest
 ```
+
+網頁：
+
+```
+node --test src/web/web.test.mjs
+```
+
+Android 應用程式：
+
+```
+cd src/app
+npm ci
+node scripts/gen-strings.mjs ../web/i18n.js ../web/models-i18n.js src/strings.web.json
+npm test
+npm run typecheck
+```
+
+這些測試都不需要 GPU、語音模型或 API 金鑰。每次推送到 `main` 或提交 PR 時，GitHub Actions 會自動執行。
 
 ## 目前狀態
 
@@ -126,4 +157,4 @@ cd src/app && npm install && npm test && npx tsc --noEmit
 
 ## 授權條款
 
-MIT，詳見 [`LICENSE`](LICENSE)。
+MIT，詳見 [`LICENSE`](LICENSE)。試聽片段另有[單獨的授權說明](docs/media/README.md#licence-of-the-sample)。

@@ -2,6 +2,8 @@
 
 [English](README.md) · [简体中文](README.zh-Hans.md) · [繁體中文](README.zh-Hant.md)
 
+[![Star this project](https://img.shields.io/badge/Star_this_project-f0b429?style=for-the-badge&logo=github&logoColor=1f2328)](https://github.com/Mikaela0127/audiobook-app)
+
 Turn a Chinese novel (TXT, EPUB, DOCX, HTML or Markdown) into a full-cast audiobook on your own GPU machine:
 every character gets their own voice, and you listen on your phone.
 
@@ -10,6 +12,17 @@ the work, and the phone talks to it directly over [Tailscale](https://tailscale.
 Book text and audio stay on your own devices, except for the speaker-attribution step,
 which sends the text of each chapter to the language model you choose (DeepSeek by default), and the optional backup, if you
 point it at a folder that syncs to a cloud.
+
+<p align="center">
+  <img src="docs/images/en-library.png" width="31%" alt="The library on the phone">
+  <img src="docs/images/en-reader.png" width="31%" alt="Listening: the text follows the voice, each character in their own colour">
+  <img src="docs/images/en-voices.png" width="31%" alt="Three designed voices to choose from for each character">
+</p>
+<p align="center"><sub>The library, reading along while listening, and choosing a voice per character. The books are made-up stories.</sub></p>
+
+**[▶ Listen to a sample](docs/media/fog-harbour.mp4)** (24 s, with sound): a narrator and three characters, made by this project from
+the made-up story in [`examples/fog-harbour.txt`](examples/fog-harbour.txt). Every voice was designed from a text description; no real person was
+cloned ([about the sample](docs/media/README.md)).
 
 ## How it works
 
@@ -179,10 +192,30 @@ it sends the token.
 
 ## Development
 
+Each block starts in the repository root. The server:
+
 ```
-cd src/server && uv run pytest
-cd src/app && npm install && npm test && npx tsc --noEmit
+cd src/server
+uv run pytest
 ```
+
+The web page:
+
+```
+node --test src/web/web.test.mjs
+```
+
+The Android app:
+
+```
+cd src/app
+npm ci
+node scripts/gen-strings.mjs ../web/i18n.js ../web/models-i18n.js src/strings.web.json
+npm test
+npm run typecheck
+```
+
+None of these need a GPU, the voice models or an API key. GitHub Actions runs them on every push to `main` and on pull requests.
 
 ## Status
 
@@ -191,4 +224,4 @@ chapter rendering, flagging lines, the folder backup, the web UI and the Android
 
 ## Licence
 
-MIT, see [`LICENSE`](LICENSE).
+MIT, see [`LICENSE`](LICENSE). The audio sample has [its own terms](docs/media/README.md#licence-of-the-sample).
