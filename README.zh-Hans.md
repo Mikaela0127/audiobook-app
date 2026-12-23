@@ -4,6 +4,8 @@
 
 [![点个 Star 支持](https://img.shields.io/badge/%E7%82%B9%E4%B8%AA_Star_%E6%94%AF%E6%8C%81-f0b429?style=for-the-badge&logo=github&logoColor=1f2328)](https://github.com/Mikaela0127/audiobook-app)
 
+[![测试](https://github.com/Mikaela0127/audiobook-app/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/Mikaela0127/audiobook-app/actions/workflows/tests.yml)
+
 在自己的 GPU 电脑上，把中文小说（TXT、EPUB、DOCX、HTML 或 Markdown）制作成多角色配音的有声书：每个角色都有自己的声音，用手机即可收听。
 
 这是一个面向个人自用的单用户项目：由一台配备 NVIDIA GPU 的 Windows 笔记本完成全部运算，手机通过 [Tailscale](https://tailscale.com) 与它直接通信。除了角色分析步骤会把各章文本发送给你选择的语言模型（默认是 DeepSeek），以及你把可选的备份指向会同步到云端的文件夹之外，小说文本和音频都保留在你自己的设备上。

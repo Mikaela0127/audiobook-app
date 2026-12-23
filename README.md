@@ -4,6 +4,8 @@
 
 [![Star this project](https://img.shields.io/badge/Star_this_project-f0b429?style=for-the-badge&logo=github&logoColor=1f2328)](https://github.com/Mikaela0127/audiobook-app)
 
+[![Tests](https://github.com/Mikaela0127/audiobook-app/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/Mikaela0127/audiobook-app/actions/workflows/tests.yml)
+
 Turn a Chinese novel (TXT, EPUB, DOCX, HTML or Markdown) into a full-cast audiobook on your own GPU machine:
 every character gets their own voice, and you listen on your phone.
 

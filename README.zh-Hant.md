@@ -4,6 +4,8 @@
 
 [![點個 Star 支持](https://img.shields.io/badge/%E9%BB%9E%E5%80%8B_Star_%E6%94%AF%E6%8C%81-f0b429?style=for-the-badge&logo=github&logoColor=1f2328)](https://github.com/Mikaela0127/audiobook-app)
 
+[![測試](https://github.com/Mikaela0127/audiobook-app/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/Mikaela0127/audiobook-app/actions/workflows/tests.yml)
+
 在自己的 GPU 電腦上，把中文小說（TXT、EPUB、DOCX、HTML 或 Markdown）製作成多角色配音的有聲書：每個角色都有自己的聲音，用手機即可收聽。
 
 這是一個供個人自用的單使用者專案：由一台配備 NVIDIA GPU 的 Windows 筆電負責所有運算，手機透過 [Tailscale](https://tailscale.com) 直接與它連線。除了角色分析步驟會將各章文字傳送至你選擇的語言模型（預設是 DeepSeek），以及你把選用的備份指向會同步到雲端的資料夾之外，書籍文字與音訊都保留在你自己的裝置上。
