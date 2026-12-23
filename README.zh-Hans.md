@@ -15,7 +15,7 @@
 </p>
 <p align="center"><sub>书架、边听边读、为每个角色选声音。图中的书都是虚构的小故事。</sub></p>
 
-**[▶ 试听片段](docs/media/fog-harbour.mp4)**（24 秒，有声音）：旁白加三个角色，由本项目用 [`examples/fog-harbour.txt`](examples/fog-harbour.txt) 里的虚构故事制作。所有声音都是根据文字描述设计出来的，没有克隆任何真人的声音（[关于这个片段](docs/media/README.md)）。
+**[▶ 试听片段](docs/media/fog-harbour.mp4?raw=1)**（点击下载 mp4，24 秒，有声音）：旁白加三个角色，由本项目用 [`examples/fog-harbour.txt`](examples/fog-harbour.txt) 里的虚构故事制作。所有声音都是根据文字描述设计出来的，没有克隆任何真人的声音（[关于这个片段](docs/media/README.md)）。
 
 ## 工作原理
 

@@ -20,7 +20,7 @@ point it at a folder that syncs to a cloud.
 </p>
 <p align="center"><sub>The library, reading along while listening, and choosing a voice per character. The books are made-up stories.</sub></p>
 
-**[▶ Listen to a sample](docs/media/fog-harbour.mp4)** (24 s, with sound): a narrator and three characters, made by this project from
+**[▶ Listen to a sample](docs/media/fog-harbour.mp4?raw=1)** (mp4 download, 24 s, with sound): a narrator and three characters, made by this project from
 the made-up story in [`examples/fog-harbour.txt`](examples/fog-harbour.txt). Every voice was designed from a text description; no real person was
 cloned ([about the sample](docs/media/README.md)).
 
