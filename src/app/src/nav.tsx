@@ -1,11 +1,12 @@
 // Navigation: three bottom tabs (Shelf, Studio, Me), each with its own back stack (the rules
 // are in navstate.ts). The Android back button pops the tab's stack, returns to the shelf,
-// then leaves the app.
+// then leaves the app; on iOS a swipe from the left edge pops the tab's stack (back.tsx).
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { BackHandler } from "react-native";
+import { Platform } from "react-native";
 
 import { HttpError } from "./api";
+import { onBack, SwipeBack } from "./back";
 import { hasKey, translate } from "./i18n";
 import * as N from "./navstate";
 import type { Lang } from "./strings";
@@ -43,15 +44,15 @@ export function NavProvider({ children, onUnpaired }: { children: ReactNode; onU
   useEffect(() => {
     // Added once and never again: listeners are asked last-added first, so one that a
     // screen adds later (the reader closes its menu or a sheet) is asked before this one.
-    const sub = BackHandler.addEventListener("hardwareBackPress", () => {
+    const step = Platform.OS === "ios" ? N.swipeBack : N.back;
+    return onBack(() => {
       // Decided on what is shown; a second press before the re-render goes one step further.
-      const next = N.back(shown.current);
+      const next = step(shown.current);
       if (!next) return false;
       shown.current = next;
-      setState((s) => N.back(s) ?? s);
+      setState((s) => step(s) ?? s);
       return true;
     });
-    return () => sub.remove();
   }, []);
   const value = useMemo<Nav>(
     () => ({
@@ -67,7 +68,11 @@ export function NavProvider({ children, onUnpaired }: { children: ReactNode; onU
     }),
     [state, setTab, push, pop, openReader, openStudio, onUnpaired],
   );
-  return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
+  return (
+    <Ctx.Provider value={value}>
+      <SwipeBack on={value.below !== null}>{children}</SwipeBack>
+    </Ctx.Provider>
+  );
 }
 
 export function useNav(): Nav {

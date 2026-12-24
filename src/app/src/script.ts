@@ -24,6 +24,35 @@ export function sameShape(original: string, shown: string): boolean {
   return true;
 }
 
+// Common characters that only one of the two scripts writes, pair by pair. Left out are the
+// ones that are also a word of their own in the other script (后, 里, 面, 只, 发 as 髮 ...).
+const ONLY_SIMPLIFIED = "们这来时会说对过还没为与从开关问间头见话点实两进动听觉认让给谁书长东车门语请风马";
+const ONLY_TRADITIONAL = "們這來時會說對過還沒為與從開關問間頭見話點實兩進動聽覺認讓給誰書長東車門語請風馬";
+const SPOTS = 200; // places looked at, spread over the whole book
+const SAMPLE_CHARS = 200; // of a paragraph
+
+/**
+ * Whether a book is written in Traditional characters, from a sample of its own text:
+ * places spread evenly over the book, so that a notice at its front in the other script
+ * does not decide. Neither script found (or as much of both): false.
+ */
+export function writtenInTraditional(chapters: readonly { paragraphs: readonly string[] }[]): boolean {
+  const total = chapters.reduce((n, c) => n + c.paragraphs.length, 0);
+  const step = Math.max(1, Math.floor(total / SPOTS));
+  let lead = 0; // Traditional characters seen, less the Simplified ones
+  let n = 0; // the paragraph's number in the book
+  for (const { paragraphs } of chapters)
+    for (const paragraph of paragraphs) {
+      // Two in a row at each place: in a book of even chapters one alone could always be the heading.
+      if (n++ % step > 1) continue;
+      for (const ch of paragraph.slice(0, SAMPLE_CHARS)) {
+        if (ONLY_TRADITIONAL.includes(ch)) lead++;
+        else if (ONLY_SIMPLIFIED.includes(ch)) lead--;
+      }
+    }
+  return lead > 0;
+}
+
 // Where a text may be cut without cutting a phrase: spaces, punctuation and symbols.
 const BREAKS = /([\s\p{P}\p{S}]+)/u;
 

@@ -10,7 +10,7 @@
 // which places it stores.
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { createAudioPlayer, setAudioModeAsync, type AudioPlayer, type AudioStatus } from "expo-audio";
-import { AppState } from "react-native";
+import { AppState, Platform } from "react-native";
 import { useRef, useSyncExternalStore } from "react";
 
 import { api, authHeaders, HttpError, url } from "./api";
@@ -324,6 +324,10 @@ function onStatus(s: AudioStatus) {
     finished();
     return;
   }
+  // iOS goes on at 1x after a call or another interruption. Not compared exactly: the
+  // player's rate is a 32-bit number.
+  if (Platform.OS === "ios" && s.playing && s.playbackRate > 0 && Math.abs(s.playbackRate - state.rate) > 0.01)
+    player?.setPlaybackRate(state.rate);
   stretch = playingAfter(stretch, s.playing, Date.now(), pausing ? "listener" : continuing() ? "chapter" : null);
   if (!s.playing) pausing = false;
   // Checked here because this runs twice a second while playing, also with the screen off.
@@ -403,7 +407,8 @@ function scheduleWait() {
   waitTimer = null;
   const held = state.held;
   if (!held || !waitsByItself(held.state)) return;
-  // Also with the screen off: that is how listening goes on by itself.
+  // Also with the screen off: that is how listening goes on by itself. (Not on iOS, which
+  // suspends the app soon after the sound stops: there it goes on when the app is opened.)
   waitTimer = setTimeout(() => {
     waitTimer = null;
     checkHeld().finally(scheduleWait);
@@ -482,13 +487,21 @@ function silence() {
   pause();
 }
 
-async function ensurePlayer(): Promise<AudioPlayer> {
-  if (player) return player;
-  await setAudioModeAsync({
+const setAudioMode = () =>
+  setAudioModeAsync({
     playsInSilentMode: true,
     shouldPlayInBackground: true,
     interruptionMode: "doNotMix",
   });
+
+/** At the app's start: iOS otherwise mutes voice samples in silent mode until a chapter has played. */
+export function prepareAudio() {
+  if (Platform.OS === "ios") setAudioMode().catch(() => {});
+}
+
+async function ensurePlayer(): Promise<AudioPlayer> {
+  if (player) return player;
+  await setAudioMode();
   player = createAudioPlayer(null, { updateInterval: 500, keepAudioSessionActive: true });
   player.addListener("playbackStatusUpdate", onStatus);
   const saved = await AsyncStorage.getItem(RATE_KEY);

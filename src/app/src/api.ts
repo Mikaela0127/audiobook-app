@@ -1,4 +1,4 @@
-// The laptop's API. The access token lives in SecureStore (Android Keystore) and goes
+// The laptop's API. The access token lives in SecureStore (Android Keystore, iOS Keychain) and goes
 // out as the cookie the web UI uses, set by hand on each request: expo/fetch runs with
 // credentials "omit", so no cookie jar keeps or adds anything, and redirects are refused
 // so the token never follows one to another host. The token is never logged.
@@ -121,7 +121,9 @@ export async function pair(pairing: Pairing): Promise<void> {
   const server = normaliseServer(pairing.server);
   if (!server || !TOKEN_RE.test(pairing.token)) throw new HttpError(401, null);
   await send(server, "/api/pair", { method: "POST", body: { token: pairing.token }, expect204: true }, {});
-  await SecureStore.setItemAsync(SESSION_KEY, JSON.stringify({ server, token: pairing.token }));
+  await SecureStore.setItemAsync(SESSION_KEY, JSON.stringify({ server, token: pairing.token }), {
+    keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY, // iOS: never in a backup for another device
+  });
   session = { server, token: pairing.token };
 }
 

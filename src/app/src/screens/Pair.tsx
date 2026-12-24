@@ -2,7 +2,7 @@
 // type the address and the token. The token is checked with the laptop before it is kept.
 import { CameraView, useCameraPermissions } from "expo-camera";
 import { useRef, useState } from "react";
-import { Alert, Modal, ScrollView, StyleSheet, TextInput, View } from "react-native";
+import { Alert, Modal, Platform, ScrollView, StyleSheet, TextInput, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 
 import { HttpError, pair } from "../api";
@@ -13,6 +13,7 @@ import { Body, Button, Muted, Title, Warn } from "../ui";
 
 // The laptop's address may be set at build time (scripts/local.env); the QR code carries it anyway.
 const DEFAULT_SERVER = process.env.EXPO_PUBLIC_DEFAULT_SERVER ?? "";
+const EMPTIED_MS = 100; // long enough for the emptied field to be drawn
 
 export function PairScreen({ onPaired }: { onPaired: () => void }) {
   const { t } = useI18n();
@@ -24,6 +25,7 @@ export function PairScreen({ onPaired }: { onPaired: () => void }) {
   const handled = useRef(false);
   const busy = useRef(false);
   const [pairing, setPairing] = useState(false);
+  const [leaving, setLeaving] = useState(false); // iOS: paired, the page goes next
 
   async function tryPair(p: Pairing) {
     if (busy.current) return;
@@ -33,6 +35,12 @@ export function PairScreen({ onPaired }: { onPaired: () => void }) {
     try {
       await pair(p);
       setToken("");
+      if (Platform.OS === "ios") {
+        // iOS offers to save a password when a filled-in password field goes with its page.
+        // So the field is emptied and made an ordinary one first, and the page goes after that.
+        setLeaving(true);
+        await new Promise((resolve) => setTimeout(resolve, EMPTIED_MS));
+      }
       onPaired();
     } catch (err) {
       const status = err instanceof HttpError ? err.status : 0;
@@ -107,7 +115,7 @@ export function PairScreen({ onPaired }: { onPaired: () => void }) {
             onChangeText={setToken}
             autoCapitalize="none"
             autoCorrect={false}
-            secureTextEntry
+            secureTextEntry={!leaving}
             importantForAutofill="no"
             style={styles.input}
           />
@@ -145,7 +153,7 @@ const styles = StyleSheet.create({
   scan: { alignSelf: "flex-start", marginVertical: 6 },
   field: { gap: 6 },
   input: {
-    ...base.body,
+    ...base.input,
     fontFamily: font.mono,
     paddingHorizontal: 12,
     paddingVertical: 10,

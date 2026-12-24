@@ -40,7 +40,6 @@
 // background) and take the volume keys as page turns (volumeKeys.ts) while nothing plays
 // and nothing is open.
 import { getBatteryLevelAsync } from "expo-battery";
-import { getBrightnessAsync, restoreSystemBrightnessAsync, setBrightnessAsync } from "expo-brightness";
 import { setStringAsync } from "expo-clipboard";
 import { activateKeepAwakeAsync, deactivateKeepAwake } from "expo-keep-awake";
 import { getCalendars } from "expo-localization";
@@ -53,12 +52,12 @@ import {
   Animated,
   Appearance,
   AppState,
-  BackHandler,
   Easing,
   FlatList,
   Keyboard,
   PanResponder,
   PixelRatio,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -77,6 +76,7 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 
 import { api } from "../api";
+import { onBack } from "../back";
 import { removeBookmark, syncBookmarks, syncBookmarksSoon, toggleBookmarks, useBookmarks } from "../bookmarks";
 import { localBook, onLocalChange, playableIndexes, type BookSnapshot } from "../downloads";
 import { importFont, removeFont, useFont, useImportedFonts } from "../fontStore";
@@ -122,6 +122,7 @@ import {
   type LayerMove,
   type Step,
 } from "../pageturn";
+import { getBrightnessAsync, giveBrightnessBack, takeBrightness } from "../brightness";
 import {
   followEvent,
   following,
@@ -231,7 +232,7 @@ import {
   type TurnMode,
 } from "../reader";
 import { useReaderSettings } from "../readerSettings";
-import { mergeHits, searchQueries } from "../script";
+import { mergeHits, searchQueries, writtenInTraditional } from "../script";
 import { useTraditional, type Display } from "../scriptConvert";
 import { markOpened } from "../shelfStore";
 import { localText, syncText } from "../store";
@@ -240,7 +241,7 @@ import type { Book, BookText } from "../types";
 import type { Lines, Run } from "../types";
 import { Link, Muted } from "../ui";
 import { useRemote } from "../useRemote";
-import { takeVolumeKeys } from "../volumeKeys";
+import { takeVolumeKeys, volumeKeysAvailable } from "../volumeKeys";
 import { useChapterName } from "./Book";
 import { AudioCard, FlagSheet, FloatWindow, Headphone, HoldMenu, ListenBar, ListenPanel, markColours } from "./Listen";
 import { Chip, Close, lookOf, Sheet, Slider, spoken, useStable, type Look } from "./readerUi";
@@ -313,7 +314,8 @@ function useLate(on: boolean, ms: number): boolean {
 
 /**
  * Whether the system is in dark mode, asked only while `follow` is on. The app is set to
- * light (app.json "userInterfaceStyle"), which also hides the system's mode from it. So
+ * light (app.json "userInterfaceStyle"; iOS: App.tsx), which also hides the system's mode
+ * from it. So
  * while the reader follows the system, the app's own mode is set to follow the system too
  * (the reader draws everything in its own colours), and put back to light afterwards for
  * the rest of the app, which has only light colours.
@@ -363,12 +365,19 @@ export function ReaderScreen({ id }: { id: string }) {
   // The font and the Traditional characters are ready before the text is first laid out
   // (or, if they take too long, the text shows without them and is laid out again later).
   // Only then: one chosen in the reader is waited for by Reading itself (waitsForFace).
-  const face = useFont(loaded ? settings.font : "sans");
+  const [opened, setOpened] = useState<{ text: BookText | null; position: LocalPosition | null } | null>(null);
   const script = useTraditional(loaded && settings.script === "traditional");
+  // iOS's sans and serif have a cut for each script: the one the text on screen is in.
+  const written = useMemo(
+    () => Platform.OS === "ios" && opened?.text != null && writtenInTraditional(opened.text.chapters),
+    [opened],
+  );
+  // The bundled serif (iOS) waits until the script is known, so that only its one file is loaded.
+  const scriptKnown = Platform.OS !== "ios" || settings.font !== "serif" || (opened !== null && (written || !script.waiting));
+  const face = useFont(loaded && scriptKnown ? settings.font : "sans", written || script.display !== null); // only whether it is ready
   const preparing = face.waiting || script.waiting;
   const gaveUp = useLate(preparing, FACE_WAIT_MS);
   const [readingShown, setReadingShown] = useState(false); // Reading has been shown: never taken down again
-  const [opened, setOpened] = useState<{ text: BookText | null; position: LocalPosition | null } | null>(null);
   const unpaired = useStable(nav.unpaired);
   useEffect(() => {
     let live = true;
@@ -413,14 +422,20 @@ export function ReaderScreen({ id }: { id: string }) {
   // Latched in this render (React draws it again at once, before anything is shown), so
   // `start` is used only by the one Reading this screen ever mounts.
   if (!readingShown) setReadingShown(true);
-  return <Reading id={id} text={text} start={opened.position} systemDark={systemDark} />;
+  return <Reading id={id} text={text} written={written} start={opened.position} systemDark={systemDark} />;
 }
 
 // --- the screen: reading ---------------------------------------------------------------------
 
-type ReadingProps = { id: string; text: BookText; start: LocalPosition | null; systemDark: boolean };
+type ReadingProps = {
+  id: string;
+  text: BookText;
+  written: boolean; // in Traditional characters (iOS only, else false)
+  start: LocalPosition | null;
+  systemDark: boolean;
+};
 
-function Reading({ id, text, start, systemDark }: ReadingProps) {
+function Reading({ id, text, written, start, systemDark }: ReadingProps) {
   const { t, lang } = useI18n();
   const nav = useNav();
   const chapterName = useChapterName();
@@ -441,10 +456,13 @@ function Reading({ id, text, start, systemDark }: ReadingProps) {
   // The font and the characters the text is drawn in now. They follow the settings through
   // `shownFace` and `shown`, which change only together with keeping the line at the top
   // (the effect after keepPlace, below): a font or the converter may be ready only later.
-  const fontNow = useFont(settings.font);
   const scriptNow = useTraditional(settings.script === "traditional");
+  const fontNow = useFont(settings.font, written || scriptNow.display !== null);
   const [shownFace, setShownFace] = useState(fontNow.family);
   const [shown, setShown] = useState<{ display: Display | null }>(() => ({ display: scriptNow.display }));
+  // iOS: while a font loads, the text stays as it is, characters too. Without this a change
+  // of script showed the new characters in the other script's serif, or in the sans, first.
+  const holding = Platform.OS === "ios" && fontNow.waiting;
   const display = shown.display;
   /** A piece of the book's text as it is shown (in Traditional characters when that is on). */
   const showText = useCallback((s: string) => (display ? display.text(s) : s), [display]);
@@ -708,11 +726,11 @@ function Reading({ id, text, start, systemDark }: ReadingProps) {
   useEffect(() => {
     const face = fontNow.family !== shownFace;
     const script = scriptNow.display !== display;
-    if (!face && !script) return;
+    if (holding || (!face && !script)) return;
     keepPlace();
     if (face) setShownFace(fontNow.family);
     if (script) setShown({ display: scriptNow.display });
-  }, [fontNow.family, scriptNow.display, shownFace, display, keepPlace]);
+  }, [holding, fontNow.family, scriptNow.display, shownFace, display, keepPlace]);
   useEffect(() => {
     if (fontNow.failed) setNote(t("readFontFailed"));
   }, [fontNow.failed, t]);
@@ -857,7 +875,7 @@ function Reading({ id, text, start, systemDark }: ReadingProps) {
     if (active) poke();
   }, [active, poke]);
 
-  // Android back closes a sheet, then the menu, and only then leaves the reader (nav.tsx).
+  // Going back closes a sheet, then the menu, and only then leaves the reader (back.tsx, nav.tsx).
   const back = useStable(() => {
     if (flagging) setFlagging(null);
     else if (touch) setTouch(null);
@@ -867,10 +885,7 @@ function Reading({ id, text, start, systemDark }: ReadingProps) {
     else return false;
     return true;
   });
-  useEffect(() => {
-    const sub = BackHandler.addEventListener("hardwareBackPress", back);
-    return () => sub.remove();
-  }, [back]);
+  useEffect(() => onBack(back), [back]);
 
   useEffect(() => {
     if (!note) return;
@@ -1052,11 +1067,11 @@ function Reading({ id, text, start, systemDark }: ReadingProps) {
   useEffect(() => {
     if (!lit) return;
     return () => {
-      restoreSystemBrightnessAsync().catch(() => {});
+      giveBrightnessBack();
     };
   }, [lit]);
   useEffect(() => {
-    if (lit && brightness !== null) setBrightnessAsync(brightness).catch(() => {});
+    if (lit && brightness !== null) takeBrightness(brightness);
   }, [lit, brightness]);
   /** The brightness slider switched on: it starts at the brightness the screen has now. */
   const ownBrightness = () => {
@@ -2119,6 +2134,7 @@ const ScrollPane = memo(function ScrollPane(props: ScrollPaneProps) {
       style={[styles.fill, !shown && styles.unseen]}
       contentOffset={offset}
       scrollEnabled={shown}
+      scrollsToTop={false} // iOS: a tap on the status bar would lose the place
       scrollEventThrottle={50}
       onScroll={(e) => onScrollY(gen, e.nativeEvent.contentOffset.y, false)}
       onScrollBeginDrag={() => onDrag(gen)}
@@ -2925,13 +2941,15 @@ function PageSettings({ look, settings, playing, onChange }: SettingsProps & { p
       {settings.turn !== "none" && settings.mode === "pages" ? (
         <Text style={[styles.small, { color: look.muted }]}>{t("readTurnHint")}</Text>
       ) : null}
-      <SwitchRow
-        look={look}
-        label={t("readVolumeKeys")}
-        value={settings.volumeKeys}
-        onChange={(volumeKeys) => onChange({ volumeKeys })}
-      />
-      {settings.volumeKeys ? (
+      {volumeKeysAvailable() ? ( // not on iOS, which gives an app no way to take them
+        <SwitchRow
+          look={look}
+          label={t("readVolumeKeys")}
+          value={settings.volumeKeys}
+          onChange={(volumeKeys) => onChange({ volumeKeys })}
+        />
+      ) : null}
+      {settings.volumeKeys && volumeKeysAvailable() ? (
         <Text style={[styles.small, { color: look.muted }]}>{t("readVolumeKeysHint")}</Text>
       ) : null}
       <Setting look={look} label={t("readAwake")}>
@@ -3033,8 +3051,14 @@ function SwitchRow({ look, label, value, disabled, onChange }: SwitchRowProps) {
         value={value}
         disabled={disabled}
         onValueChange={onChange}
-        trackColor={{ false: look.rule, true: look.faint }}
-        thumbColor={value ? look.accent : look.knob}
+        {...(Platform.OS === "ios"
+          ? {
+              // iOS colours the track; its knob is white, which the light accent of a dark theme would hide.
+              trackColor: { true: look.accent },
+              ios_backgroundColor: look.rule,
+              thumbColor: look.dark ? (value ? look.paper : look.knob) : undefined,
+            }
+          : { trackColor: { false: look.rule, true: look.faint }, thumbColor: value ? look.accent : look.knob })}
       />
     </View>
   );

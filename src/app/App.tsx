@@ -5,15 +5,16 @@
 import { StatusBar } from "expo-status-bar";
 import * as SystemUI from "expo-system-ui";
 import { useCallback, useEffect, useState } from "react";
-import { KeyboardAvoidingView, Pressable, StyleSheet, Text, View } from "react-native";
+import { Appearance, KeyboardAvoidingView, Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { loadSession } from "./src/api";
+import { keepOutOfBackups } from "./src/backup";
 import { startCloud } from "./src/cloud";
 import { I18nProvider, useI18n } from "./src/i18n";
 import { NavProvider, useNav, type Route, type Tab } from "./src/nav";
 import { TABS } from "./src/navstate";
-import { followVoice, setChapterNamer, stopHere, toggle, usePlayer } from "./src/player";
+import { followVoice, prepareAudio, setChapterNamer, stopHere, toggle, usePlayer } from "./src/player";
 import { migratePositions } from "./src/positions";
 import { loadReaderSettings } from "./src/readerSettings";
 import { startFonts } from "./src/fontStore";
@@ -31,6 +32,10 @@ import { color, font, space } from "./src/theme";
 import { Loading, Segmented } from "./src/ui";
 
 SystemUI.setBackgroundColorAsync(color.background);
+keepOutOfBackups(); // before the first file is written
+// The app has light colours only. Android is told so in app.json; on iOS that would hide the
+// system's dark mode for good, and the reader can follow it (Reader.tsx, useSystemDark).
+if (Platform.OS === "ios") Appearance.setColorScheme("light");
 
 export default function App() {
   return (
@@ -46,6 +51,7 @@ export default function App() {
 function Root() {
   const [paired, setPaired] = useState<boolean | null>(null);
   const { t } = useI18n();
+  useEffect(prepareAudio, []);
   useEffect(() => {
     // Imported fonts are loaded at each start (and the bundled kai when it is the setting),
     // so the reader opens in its font.

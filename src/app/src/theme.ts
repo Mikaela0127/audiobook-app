@@ -37,8 +37,12 @@ export const radius = { control: 14, inner: 11 };
 
 export const space = { page: 20, gap: 14 };
 
+const body = { fontFamily: font.mono, fontSize: size.body, color: color.text, lineHeight: 22 };
+
 export const base = StyleSheet.create({
-  body: { fontFamily: font.mono, fontSize: size.body, color: color.text, lineHeight: 22 },
+  body,
+  // A single-line text field: iOS sets text with a line height low in its field.
+  input: Platform.OS === "ios" ? { ...body, lineHeight: undefined } : body,
   muted: { fontFamily: font.mono, fontSize: size.small, color: color.muted, lineHeight: 18 },
   meta: {
     fontFamily: font.mono,

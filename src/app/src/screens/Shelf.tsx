@@ -27,6 +27,7 @@ import { localCover, syncCovers } from "../covers";
 import {
   changed,
   download,
+  downloadAwake,
   localBooks,
   localFullBook,
   missing,
@@ -570,12 +571,15 @@ export function ShelfScreen() {
     setWorking(true);
     setMessage("");
     try {
-      for (const id of ids) {
-        const full = await api<Book>(`/api/books/${id}`);
-        saveBook(full).catch(() => {});
-        const todo = missing(full);
-        if (todo.length > 0) await download(full, todo);
-      }
+      // One hold on the screen for all of them (iOS): it must not lock between two books.
+      await downloadAwake(async () => {
+        for (const id of ids) {
+          const full = await api<Book>(`/api/books/${id}`);
+          saveBook(full).catch(() => {});
+          const todo = missing(full);
+          if (todo.length > 0) await download(full, todo);
+        }
+      });
     } catch (err) {
       if (isUnauthorised(err)) return nav.unpaired();
       setMessage(errorText(lang, err));
@@ -1004,7 +1008,7 @@ const styles = StyleSheet.create({
   plusText: { fontSize: 24, lineHeight: 28, color: color.lavenderInk },
   actions: { flexDirection: "row", gap: 10, marginTop: 6 },
   search: {
-    ...base.body,
+    ...base.input,
     paddingVertical: 8,
     paddingHorizontal: 12,
     borderRadius: radius.inner,

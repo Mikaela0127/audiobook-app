@@ -88,3 +88,12 @@ export function back(s: NavState): NavState | null {
   if (s.tab !== "shelf") return { ...s, tab: "shelf" };
   return null;
 }
+
+/**
+ * A swipe back on iOS, once the screen's own listeners have passed: one page back within
+ * the tab. null: a tab's first page, where iOS has nothing to go back to (Android's back
+ * goes to the shelf there, then out of the app).
+ */
+export function swipeBack(s: NavState): NavState | null {
+  return below(s) ? pop(s) : null;
+}

@@ -1443,6 +1443,18 @@ test("back pops the stack, returns to the shelf, then leaves", () => {
   assert.equal(N.back(s), null);
 });
 
+test("a swipe back on iOS pops a page, and does nothing at a tab's first page", () => {
+  let s = N.selectTab(N.initialNav(), "studio");
+  assert.equal(N.swipeBack(s), null); // Android's back goes to the shelf here
+  s = N.push(s, { name: "production", id: "b" });
+  s = N.push(s, { name: "voices", id: "b" });
+  s = N.swipeBack(s)!;
+  assert.deepEqual(N.top(s), { name: "production", id: "b" });
+  s = N.swipeBack(s)!;
+  assert.deepEqual([s.tab, N.top(s).name], ["studio", "studio"]);
+  assert.equal(N.swipeBack(s), null);
+});
+
 // --- Studio: where a book stands -----------------------------------------------------------
 
 const prod = (over: Partial<Production> = {}): Production => ({

@@ -4,13 +4,14 @@
 import { useState } from "react";
 import { Alert, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 
+import { useSwipeCloses } from "../back";
 import { useI18n } from "../i18n";
 import { errorText, isUnauthorised, useNav } from "../nav";
 import { addGroup, deleteGroup, orderGroups, renameGroup } from "../shelfApi";
 import { MAX_GROUP_NAME } from "../shelfdata";
 import { base, color, radius, space } from "../theme";
 import type { ShelfGroup } from "../types";
-import { Button, Muted, Warn } from "../ui";
+import { Button, Muted, OverKeyboard, Warn } from "../ui";
 
 export type FormField = { key: string; label: string; value: string; placeholder?: string; maxLength?: number };
 
@@ -35,6 +36,7 @@ export function FormSheet({
     Object.fromEntries(fields.map((f) => [f.key, f.value])),
   );
   const [error, setError] = useState("");
+  useSwipeCloses(onClose);
   async function save() {
     setError("");
     try {
@@ -50,7 +52,7 @@ export function FormSheet({
   return (
     <Modal transparent animationType="fade" visible onRequestClose={onClose}>
       <Pressable style={styles.back} onPress={onClose} accessibilityLabel={t("cancel")} />
-      <View style={styles.center} pointerEvents="box-none">
+      <OverKeyboard style={styles.center}>
         <View style={styles.card}>
           <Text style={base.h3} accessibilityRole="header">
             {title}
@@ -76,7 +78,7 @@ export function FormSheet({
             <Button kind="primary" label={t("shelfSave")} onPress={save} />
           </View>
         </View>
-      </View>
+      </OverKeyboard>
     </Modal>
   );
 }
@@ -108,6 +110,7 @@ export function GroupsSheet({
       } else setError(errorText(lang, err));
     }
   }
+  useSwipeCloses(onClose);
   const move = (i: number, delta: -1 | 1) => {
     const ids = list.map((g) => g.id);
     [ids[i], ids[i + delta]] = [ids[i + delta], ids[i]];
@@ -201,7 +204,7 @@ const styles = StyleSheet.create({
   card: { gap: 10, padding: space.page, borderRadius: radius.control, backgroundColor: color.surface },
   field: { gap: 4 },
   input: {
-    ...base.body,
+    ...base.input,
     paddingVertical: 8,
     paddingHorizontal: 12,
     borderRadius: radius.inner,

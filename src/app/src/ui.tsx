@@ -6,8 +6,11 @@ import type { ReactNode } from "react";
 import {
   ActivityIndicator,
   Animated,
+  KeyboardAvoidingView,
   Modal,
+  Platform,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
   View,
@@ -17,6 +20,7 @@ import {
   type ViewStyle,
 } from "react-native";
 
+import { useSwipeCloses } from "./back";
 import { base, color, font, radius, size, space } from "./theme";
 
 export function Title({ children, meta }: { children: ReactNode; meta?: ReactNode }) {
@@ -195,11 +199,35 @@ export function Segmented<K extends string>({
   );
 }
 
+/**
+ * The middle of a dialog with a text field, kept above the keyboard: Android shrinks a
+ * dialog's window for it, iOS leaves that to the app. Taps beside the card go through.
+ */
+export function OverKeyboard({ style, children }: { style: StyleProp<ViewStyle>; children: ReactNode }) {
+  const middle = (
+    <View style={style} pointerEvents="box-none">
+      {children}
+    </View>
+  );
+  if (Platform.OS !== "ios") return middle;
+  return (
+    // Around the view, not in its place: the padding for the keyboard replaces the one in a style.
+    <KeyboardAvoidingView behavior="padding" style={{ flex: 1 }} pointerEvents="box-none">
+      {middle}
+    </KeyboardAvoidingView>
+  );
+}
+
+const LIST_PROPS = Platform.OS === "ios" ? { alwaysBounceVertical: false } : {};
+
 export type SheetAction = { label: string; onPress: () => void; danger?: boolean; disabled?: boolean };
 
 /**
  * A menu sliding up from the bottom (a book's long-press menu): a title, the actions, and
- * Cancel. Back or a tap outside closes it; an action closes it before it runs.
+ * Cancel. Back or a tap outside closes it; an action closes it before it runs. On iOS the
+ * action waits until the sheet is gone: a file picker opened from a closing sheet goes with it.
+ * There the actions scroll when they do not fit (a small iPhone, many groups), with room left
+ * above to tap: iOS has no back button, and Cancel may be out of sight.
  */
 export function ActionSheet({
   title,
@@ -214,25 +242,44 @@ export function ActionSheet({
   onClose: () => void;
   cancel: string;
 }) {
+  const [chosen, setChosen] = useState<SheetAction | null>(null); // iOS only
+  const ran = useRef(false);
+  // One chosen runs when the sheet is gone: until then a tap beside it must not drop it.
+  const close = () => {
+    if (!chosen) onClose();
+  };
+  useSwipeCloses(close);
+  const run = (a: SheetAction) => {
+    onClose();
+    a.onPress();
+  };
+  const List = Platform.OS === "ios" ? ScrollView : View;
   return (
-    <Modal transparent animationType="slide" visible onRequestClose={onClose}>
-      <Pressable style={styles.sheetBack} onPress={onClose} accessibilityLabel={cancel} />
-      <View style={styles.sheet}>
+    <Modal
+      transparent
+      animationType="slide"
+      visible={!chosen}
+      onRequestClose={close}
+      onDismiss={() => {
+        if (!chosen || ran.current) return;
+        ran.current = true;
+        run(chosen);
+      }}
+    >
+      <Pressable style={styles.sheetBack} onPress={close} accessibilityLabel={cancel} />
+      <View style={[styles.sheet, Platform.OS === "ios" && styles.sheetCap]}>
         <Text style={base.h3} numberOfLines={2} accessibilityRole="header">
           {title}
         </Text>
         {note ? <Text style={base.muted}>{note}</Text> : null}
-        <View style={styles.sheetList}>
+        <List style={[styles.sheetList, Platform.OS === "ios" && styles.sheetScroll]} {...LIST_PROPS}>
           {actions.map((a) => (
             <Pressable
               key={a.label}
               disabled={a.disabled}
               accessibilityRole="button"
               accessibilityState={{ disabled: Boolean(a.disabled) }}
-              onPress={() => {
-                onClose();
-                a.onPress();
-              }}
+              onPress={() => (Platform.OS === "ios" ? setChosen((first) => first ?? a) : run(a))}
               style={({ pressed }) => [styles.sheetItem, pressed && styles.rowPressed]}
             >
               <Text style={[base.body, a.danger && { color: color.warn }, a.disabled && { color: color.muted }]}>
@@ -242,12 +289,12 @@ export function ActionSheet({
           ))}
           <Pressable
             accessibilityRole="button"
-            onPress={onClose}
+            onPress={close}
             style={({ pressed }) => [styles.sheetItem, pressed && styles.rowPressed]}
           >
             <Text style={[base.body, { color: color.muted }]}>{cancel}</Text>
           </Pressable>
-        </View>
+        </List>
       </View>
     </Modal>
   );
@@ -265,6 +312,8 @@ export const styles = StyleSheet.create({
     borderTopLeftRadius: radius.control,
     borderTopRightRadius: radius.control,
   },
+  sheetCap: { maxHeight: "88%" },
+  sheetScroll: { flexGrow: 0, flexShrink: 1 },
   sheetList: { marginTop: 8, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: color.border },
   sheetItem: {
     paddingVertical: 14,

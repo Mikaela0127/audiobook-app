@@ -4,7 +4,9 @@
 import { useCallback, useRef } from "react";
 import type { ReactNode } from "react";
 import {
+  KeyboardAvoidingView,
   PanResponder,
+  Platform,
   Pressable,
   StyleSheet,
   Text,
@@ -13,6 +15,7 @@ import {
   type StyleProp,
   type ViewStyle,
 } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { useI18n } from "../i18n";
 import type { Colours } from "../reader";
@@ -170,13 +173,17 @@ export type SheetProps = {
   children: ReactNode;
 };
 
-/** A panel over the reader, in its theme. A tap beside it closes it; so does Android back. */
+/** A panel over the reader, in its theme. A tap beside it closes it; so does going back. */
 export function Sheet({ look, title, tall, onClose, children }: SheetProps) {
   const { t } = useI18n();
-  return (
-    <View style={ui.overlay}>
+  const { top } = useSafeAreaInsets();
+  // The reader stays below the status bar. On iOS the dark layer goes on up under it, but
+  // for a sheet as tall as the reader, which leaves no dark layer to be seen.
+  const up = Platform.OS === "ios" && !tall ? { top: -top } : null;
+  const inside = (
+    <>
       <Pressable
-        style={[StyleSheet.absoluteFill, ui.scrim]}
+        style={[StyleSheet.absoluteFill, ui.scrim, up]}
         onPress={onClose}
         accessibilityRole="button"
         accessibilityLabel={t("flagClose")}
@@ -192,7 +199,15 @@ export function Sheet({ look, title, tall, onClose, children }: SheetProps) {
         ) : null}
         {children}
       </View>
-    </View>
+    </>
+  );
+  if (Platform.OS !== "ios") return <View style={ui.overlay}>{inside}</View>;
+  return (
+    // iOS lays the keyboard over the reader: a sheet with a text field moves up above it.
+    // (A place on the screen is told from the top of the screen, the overlay's from below the status bar.)
+    <KeyboardAvoidingView behavior="padding" enabled={!tall} keyboardVerticalOffset={top} style={ui.overlay}>
+      {inside}
+    </KeyboardAvoidingView>
   );
 }
 

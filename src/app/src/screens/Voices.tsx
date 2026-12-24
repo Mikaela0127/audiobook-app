@@ -64,6 +64,7 @@ export function VoicesScreen({ id }: { id: string }) {
     <ScrollView
       contentContainerStyle={styles.page}
       keyboardShouldPersistTaps="handled"
+      automaticallyAdjustKeyboardInsets // iOS scrolls only a one-line field clear of the keyboard by itself
       refreshControl={<RefreshControl refreshing={false} onRefresh={remote.reload} />}
     >
       <Link label={t("backBook")} onPress={nav.pop} />

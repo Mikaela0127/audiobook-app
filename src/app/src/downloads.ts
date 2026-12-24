@@ -8,21 +8,26 @@
 //                                               MP3, so a .json always matches its .mp3
 // With an add-on (cloud.tsx), a chapter kept only in the cloud has its .json here alone.
 // App-private storage: other apps cannot read it, and Android backup is off (app.json).
+// On iOS the folder is left out of iCloud and Finder backups (backup.ts).
 import { Directory, File, Paths } from "expo-file-system";
+import { activateKeepAwakeAsync, deactivateKeepAwake } from "expo-keep-awake";
 import { useSyncExternalStore } from "react";
+import { Platform } from "react-native";
 
 import AsyncStorage from "@react-native-async-storage/async-storage";
 
 import { api, rawFetch } from "./api";
+import { whileAwake, type Keeper } from "./awake";
 import { BOOK_ID_RE, playable, SIGNATURE_RE } from "./format";
 import { autoTargets, parseAuto } from "./offline";
+import { BOOKS_FOLDER } from "./privateFolders";
 import type { Book, Chapter, Lines } from "./types";
 
 /** What every stored book.json has; one written since 0.2 is the whole Book. */
 export type BookSnapshot = { id: string; title: string; chapters: Chapter[] };
 
 export function root(): Directory {
-  return new Directory(Paths.document, "books");
+  return new Directory(Paths.document, BOOKS_FOLDER);
 }
 
 export function bookDir(id: string): Directory {
@@ -328,9 +333,26 @@ export async function changed(book: BookSnapshot): Promise<Chapter[]> {
   return out;
 }
 
-/** `quiet`: started by the app, not the user, so a failure is not reported. */
+let holds = 0; // each download keeps the screen on under a name of its own, so one ending never ends another's
+
+/**
+ * iOS suspends the app soon after the screen locks, and a download stops with it: the
+ * screen stays on while `task`, a download the user asked for, runs. Android as before.
+ */
+export function downloadAwake<T>(task: () => Promise<T>): Promise<T> {
+  const tag = `download-${++holds}`;
+  const keeper: Keeper = { on: () => activateKeepAwakeAsync(tag), off: () => deactivateKeepAwake(tag) };
+  return whileAwake(Platform.OS === "ios" ? keeper : null, task);
+}
+
+/** `quiet`: started by the app, not the user, so a failure is not reported (nor the screen kept on). */
 export async function download(book: BookSnapshot, chapters: Chapter[], opts: { quiet?: boolean } = {}): Promise<void> {
   if (progress?.running) return;
+  if (opts.quiet) await fetchChapters(book, chapters, true);
+  else await downloadAwake(() => fetchChapters(book, chapters, false));
+}
+
+async function fetchChapters(book: BookSnapshot, chapters: Chapter[], quiet: boolean): Promise<void> {
   cancelled = false;
   let done = 0;
   setProgress({ bookId: book.id, done, total: chapters.length, error: null, running: true });
@@ -353,7 +375,7 @@ export async function download(book: BookSnapshot, chapters: Chapter[], opts: { 
       bookId: book.id,
       done,
       total: chapters.length,
-      error: cancelled || opts.quiet ? null : (err?.code ?? err?.message ?? "error"),
+      error: cancelled || quiet ? null : (err?.code ?? err?.message ?? "error"),
       running: false,
     });
   }

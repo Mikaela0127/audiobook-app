@@ -77,8 +77,19 @@ export function modelTag(m: Pick<AttributionModel, "key" | "name" | "currency" |
   return [m.key, m.name, m.currency, m.per_1k_chars].join("|");
 }
 
-/** The form as the laptop takes it, or the code of what cannot be read. */
-export function readCustom(form: CustomForm): { body: Record<string, unknown> } | { error: string } {
+/** JSON as typed on an iPhone, whose keyboard makes curly quotes of straight ones: read as it
+    is if it can be (a curly quote may be meant), else with every double quote straight. */
+function parseTyped(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return JSON.parse(text.replace(/[\u201c-\u201f]/g, '"'));
+  }
+}
+
+/** The form as the laptop takes it, or the code of what cannot be read. `curly`: the
+    keyboard may have made curly quotes (iOS). */
+export function readCustom(form: CustomForm, curly = false): { body: Record<string, unknown> } | { error: string } {
   const body: Record<string, unknown> = { format: form.format, currency: form.currency };
   for (const name of CUSTOM_TEXTS) body[name] = form[name].trim();
   for (const name of CUSTOM_NUMBERS) {
@@ -88,7 +99,7 @@ export function readCustom(form: CustomForm): { body: Record<string, unknown> } 
     body[name] = typed === "" ? null : Number(typed);
   }
   try {
-    body.fields = body.fields ? JSON.parse(body.fields as string) : {};
+    body.fields = body.fields ? (curly ? parseTyped : JSON.parse)(body.fields as string) : {};
   } catch {
     return { error: "custom_fields" };
   }

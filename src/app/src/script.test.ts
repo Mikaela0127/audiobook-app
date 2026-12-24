@@ -15,6 +15,7 @@ import {
   mergeHits,
   sameShape,
   searchQueries,
+  writtenInTraditional,
   type Convert,
 } from "./script.ts";
 
@@ -157,4 +158,34 @@ test("hits of both searches in reading order, each place once", () => {
   const cut = mergeHits([searchBook(book, "头发"), searchBook(book, "头发")], order, 1);
   assert.equal(cut.hits.length, 1);
   assert.equal(cut.more, true);
+});
+
+test("a book written in Traditional characters is told from one in Simplified", () => {
+  const book = (...chapters: string[][]) => chapters.map((paragraphs) => ({ paragraphs }));
+  const simplified = "他们说：“这个时候还没有来，我们见了再问。”";
+  const traditional = "他們說：「這個時候還沒有來，我們見了再問。」";
+  assert.equal(writtenInTraditional(book([simplified])), false);
+  assert.equal(writtenInTraditional(book([traditional])), true);
+  // What the reader converts for display is Traditional by the same check.
+  assert.equal(writtenInTraditional(book([show(simplified)])), true);
+  // Nothing to tell by: no book, no text, English, characters both scripts share.
+  assert.equal(writtenInTraditional([]), false);
+  assert.equal(writtenInTraditional(book([], [""])), false);
+  assert.equal(writtenInTraditional(book(["Chapter 1", "皇后在屋里坐下。"])), false);
+  // A few quoted words, or a notice in front, in the other script do not decide.
+  assert.equal(writtenInTraditional(book(["本书由热心读者整理，请支持正版，谢谢。"], Array(50).fill(traditional))), true);
+  assert.equal(writtenInTraditional(book(Array(50).fill(simplified), ["匾上寫著「門東風馬」。"])), false);
+});
+
+test("the script check samples a long book all over, not only its chapter headings", () => {
+  const simplified = "他们说这里没有门。";
+  const traditional = "他們說這裡沒有門。";
+  // The first tenth is in the other script; chapters of uneven length, one of them empty.
+  const uneven = [Array(3000).fill(simplified), [], Array(7).fill(traditional), Array(27000).fill(traditional)];
+  assert.equal(writtenInTraditional(uneven.map((paragraphs) => ({ paragraphs }))), true);
+  // A bare heading and one paragraph in every chapter, whatever their number.
+  for (let count = 1; count <= 1200; count += 7) {
+    const even = Array.from({ length: count }, (_, i) => ({ paragraphs: [`第${i + 1}章`, traditional] }));
+    assert.equal(writtenInTraditional(even), true, String(count));
+  }
 });

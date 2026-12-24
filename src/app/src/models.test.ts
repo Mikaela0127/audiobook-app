@@ -74,3 +74,18 @@ test("the user's own model is another one once its name or price changes", () =>
   assert.notEqual(modelTag(own), modelTag({ ...own, name: "relay" }));
   assert.notEqual(modelTag(own), modelTag({ ...own, per_1k_chars: 0.01 }));
 });
+
+test("curly quotes from an iPhone's keyboard are read as straight ones, and only there", () => {
+  const typed = (fields: string) => ({ ...customForm(null), fields });
+  const fieldsOf = (fields: string) => {
+    const read = readCustom(typed(fields), true);
+    return "body" in read ? read.body.fields : read.error;
+  };
+  assert.deepEqual(fieldsOf("{\u201creasoning_effort\u201d: \u201clow\u201d}"), { reasoning_effort: "low" });
+  // Already right: a curly quote inside a value is meant, and stays.
+  assert.deepEqual(fieldsOf('{"stop": "\u201d"}'), { stop: "\u201d" });
+  assert.deepEqual(fieldsOf(""), {});
+  assert.equal(fieldsOf("{\u201cstop\u201d"), "custom_fields");
+  // Elsewhere the text is taken as it is.
+  assert.deepEqual(readCustom(typed("{\u201ca\u201d: 1}")), { error: "custom_fields" });
+});

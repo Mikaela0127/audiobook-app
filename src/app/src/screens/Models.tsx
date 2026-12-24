@@ -5,6 +5,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   Alert,
+  Platform,
   RefreshControl,
   ScrollView,
   StyleSheet,
@@ -69,6 +70,7 @@ export function ModelsScreen() {
     <ScrollView
       contentContainerStyle={styles.page}
       keyboardShouldPersistTaps="handled"
+      automaticallyAdjustKeyboardInsets // iOS scrolls only a one-line field clear of the keyboard by itself
       refreshControl={<RefreshControl refreshing={false} onRefresh={remote.reload} />}
     >
       <Link label={backLabel} onPress={nav.pop} />
@@ -152,7 +154,7 @@ function Models({
     });
   };
   const saveOwn = async () => {
-    const read = readCustom(form ?? customForm(status.custom));
+    const read = readCustom(form ?? customForm(status.custom), Platform.OS === "ios");
     if ("error" in read) return setMessage({ text: t("err." + read.error) });
     const saved = await change("/api/models/custom", read.body, (s) =>
       t((s.keys.custom ?? []).some((k) => k.active) ? "customSavedKey" : "customSaved"),
@@ -447,6 +449,7 @@ function Field({ label, ...input }: { label: string } & TextInputProps) {
         autoCorrect={false}
         autoComplete="off"
         importantForAutofill="no"
+        textContentType={input.secureTextEntry ? "oneTimeCode" : "none"} // iOS: no offer to save a key as a password
         placeholderTextColor={color.dashed}
         {...input}
         style={styles.input}
@@ -464,7 +467,7 @@ const styles = StyleSheet.create({
   flex: { flex: 1 },
   field: { gap: 6 },
   input: {
-    ...base.body,
+    ...base.input,
     fontFamily: font.mono,
     paddingHorizontal: 12,
     paddingVertical: 10,

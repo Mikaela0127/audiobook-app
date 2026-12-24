@@ -7,6 +7,15 @@
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "light",
     "backgroundColor": "#f7f7fa",
+    "ios": {
+      "bundleIdentifier": "io.github.mikaela0127.audiobooks",
+      "buildNumber": "8",
+      "supportsTablet": false,
+      "userInterfaceStyle": "automatic",
+      "infoPlist": {
+        "ITSAppUsesNonExemptEncryption": false
+      }
+    },
     "android": {
       "package": "io.github.mikaela0127.audiobooks",
       "versionCode": 8,
@@ -30,8 +39,20 @@
           "enableBackgroundPlayback": true
         }
       ],
-      "expo-secure-store",
-      "expo-localization",
+      [
+        "expo-secure-store",
+        {
+          "faceIDPermission": false
+        }
+      ],
+      [
+        "expo-localization",
+        {
+          "supportedLocales": {
+            "ios": ["en", "zh-Hans", "zh-Hant"]
+          }
+        }
+      ],
       [
         "expo-camera",
         {
@@ -42,6 +63,7 @@
       ],
       "expo-system-ui",
       "./plugins/withSigning",
+      "./plugins/withPreciseSeeking",
       "expo-font"
     ]
   }

@@ -11,6 +11,18 @@ export const FONT_LABELS: Record<BuiltInFont, string> = { sans: "readFontSans", 
 /** The family the bundled LXGW WenKai TC is loaded under. */
 export const KAI_FAMILY = "reader-kai";
 
+/**
+ * Source Han Serif, where the app brings it (iOS: serifAsset.ios.ts): a file for each script,
+ * with the character forms and the punctuation of China or of Taiwan.
+ */
+export type SerifCut = "simplified" | "traditional";
+export const SERIF_FAMILIES: Record<SerifCut, string> = { simplified: "reader-serif-cn", traditional: "reader-serif-tw" };
+
+/** The file for a text: `traditional` when its characters, as shown, are Traditional ones. */
+export function serifCut(traditional: boolean): SerifCut {
+  return traditional ? "traditional" : "simplified";
+}
+
 /** An imported font file may be at most this large. */
 export const FONT_MAX_BYTES = 40 * 1024 * 1024;
 
@@ -102,12 +114,46 @@ export function validFontList(data: unknown): ImportedFont[] {
   return out;
 }
 
+/** Of the files in the app's fonts folder, those of imported fonts that the list no longer has. */
+export function strayFontFiles(files: readonly string[], list: readonly ImportedFont[]): string[] {
+  const kept = new Set(list.map(fileNameOf));
+  return files.filter((name) => {
+    const [id, kind, ...rest] = name.split(".");
+    return isFontId(id) && (kind === "ttf" || kind === "otf") && rest.length === 0 && !kept.has(name);
+  });
+}
+
+/**
+ * The family a font setting needs loaded, or null when the system has it. `ownSerif`: the
+ * app brings its own serif, because the system has none for Chinese (iOS); only that one
+ * depends on `traditional`, the script of the text on screen.
+ */
+export function loadedFamily(font: string, ownSerif: boolean, traditional = false): string | null {
+  if (font === "kai") return KAI_FAMILY;
+  if (font === "serif") return ownSerif ? SERIF_FAMILIES[serifCut(traditional)] : null;
+  return isFontId(font) ? familyOf(font) : null;
+}
+
 /**
  * The fontFamily the page's text is set in for a font setting, given whether its font is
  * loaded: undefined is the system's sans (also the fallback for a font not loaded).
  */
-export function familyFor(font: string, loaded: (family: string) => boolean): string | undefined {
-  if (font === "serif") return "serif";
-  const family = font === "kai" ? KAI_FAMILY : isFontId(font) ? familyOf(font) : null;
-  return family && loaded(family) ? family : undefined;
+export function familyFor(
+  font: string,
+  loaded: (family: string) => boolean,
+  ownSerif = false,
+  traditional = false,
+): string | undefined {
+  const family = loadedFamily(font, ownSerif, traditional);
+  if (family) return loaded(family) ? family : undefined;
+  return font === "serif" ? "serif" : undefined;
+}
+
+/**
+ * The system's sans on iOS, by name. Without a name iOS sets Chinese in the glyphs of the
+ * phone's languages, and mixes two fonts in a line, which makes its lines uneven: a phone
+ * in English got Hong Kong's punctuation in a Simplified book.
+ */
+export function pingFang(traditional: boolean): string {
+  return traditional ? "PingFang TC" : "PingFang SC";
 }

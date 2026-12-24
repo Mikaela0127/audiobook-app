@@ -2,6 +2,7 @@
 // kept and loaded under, the stored list, and the family the page's text is set in.
 // Invented file names only.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import {
@@ -17,7 +18,12 @@ import {
   isFontId,
   isFontSetting,
   KAI_FAMILY,
+  loadedFamily,
   newFontId,
+  pingFang,
+  SERIF_FAMILIES,
+  serifCut,
+  strayFontFiles,
   validFontList,
 } from "./fonts.ts";
 
@@ -103,4 +109,74 @@ test("the family the page's text is set in", () => {
   assert.equal(familyFor("kai", () => false), undefined);
   assert.equal(familyFor("fabcdefghij", has), undefined);
   assert.equal(familyFor("nonsense", has), undefined);
+});
+
+test("the serif is the system's own, or the one the app brings (iOS)", () => {
+  const none = () => false;
+  const has = (f: string) => f === SERIF_FAMILIES.simplified;
+  // Android: by the system's name, nothing to load.
+  assert.equal(loadedFamily("serif", false), null);
+  assert.equal(familyFor("serif", none, false), "serif");
+  // iOS: loaded under its own family; until then, or if that fails, the sans.
+  assert.equal(loadedFamily("serif", true), SERIF_FAMILIES.simplified);
+  assert.equal(familyFor("serif", has, true), SERIF_FAMILIES.simplified);
+  assert.equal(familyFor("serif", none, true), undefined);
+  // Only when it is chosen: the default and the other fonts never turn into it.
+  assert.equal(loadedFamily("sans", true), null);
+  assert.equal(familyFor("sans", has, true), undefined);
+  assert.equal(loadedFamily("kai", true), KAI_FAMILY);
+  assert.equal(loadedFamily("f0123456789", true), familyOf("f0123456789"));
+  assert.equal(loadedFamily("nonsense", true), null);
+});
+
+test("the bundled serif has a file for each script (iOS)", () => {
+  const { simplified, traditional } = SERIF_FAMILIES;
+  assert.notEqual(simplified, traditional);
+  assert.equal(serifCut(false), "simplified");
+  assert.equal(serifCut(true), "traditional");
+  assert.equal(loadedFamily("serif", true, false), simplified);
+  assert.equal(loadedFamily("serif", true, true), traditional);
+  // The other script's file being loaded does not stand in for the one the text needs.
+  const only = (family: string) => (f: string) => f === family;
+  assert.equal(familyFor("serif", only(simplified), true, true), undefined);
+  assert.equal(familyFor("serif", only(traditional), true, true), traditional);
+  assert.equal(familyFor("serif", only(traditional), true, false), undefined);
+  // Nothing else depends on the script: Android's serif, the kai, imported fonts, the sans.
+  assert.equal(loadedFamily("serif", false, true), null);
+  assert.equal(familyFor("serif", () => false, false, true), "serif");
+  for (const font of ["sans", "kai", "f0123456789"])
+    assert.equal(loadedFamily(font, true, true), loadedFamily(font, true, false), font);
+});
+
+test("the serif files the iOS app brings: Taiwan's for Traditional, and none on Android", () => {
+  const source = (name: string) => readFileSync(new URL(name, import.meta.url), "utf8");
+  const files = [...source("serifAsset.ios.ts").matchAll(/^\s*(\w+): require\("([^"]+)"\)/gm)].map(([, cut, path]) => [cut, path]);
+  assert.deepEqual(files.map(([cut, path]) => [cut, path.split("/").pop()]), [
+    ["simplified", "SourceHanSerifCN-Regular.otf"],
+    ["traditional", "SourceHanSerifTW-Regular.otf"],
+  ]);
+  let bytes = 0;
+  for (const [, path] of files) {
+    const data = readFileSync(new URL(path, import.meta.url));
+    assert.equal(fontKind(data), "otf", path);
+    bytes += data.length;
+  }
+  assert.ok(bytes < 25 * 1024 * 1024, `${bytes} bytes`);
+  assert.doesNotMatch(source("serifAsset.ts"), /require/);
+});
+
+test("iOS's sans by the script on screen", () => {
+  assert.equal(pingFang(false), "PingFang SC");
+  assert.equal(pingFang(true), "PingFang TC");
+});
+
+test("the files left by removed fonts are told from the kept ones and from anything else", () => {
+  const list = [
+    { id: "f0123456789", name: "A", kind: "ttf" as const },
+    { id: "fabcdefghij", name: "B", kind: "otf" as const },
+  ];
+  const files = ["f0123456789.ttf", "fabcdefghij.otf", "f1111111111.ttf", "fabcdefghij.ttf", "notes.ttf", "f1111111111.ttf.part", ".DS_Store"];
+  assert.deepEqual(strayFontFiles(files, list), ["f1111111111.ttf", "fabcdefghij.ttf"]);
+  assert.deepEqual(strayFontFiles([], list), []);
+  assert.deepEqual(strayFontFiles(["f0123456789.ttf"], []), ["f0123456789.ttf"]);
 });

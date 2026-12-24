@@ -8,6 +8,7 @@ import { useEffect, useRef, useState } from "react";
 import { Modal, Pressable, RefreshControl, ScrollView, type ScrollViewInstance, StyleSheet, Text, TextInput, View } from "react-native";
 
 import { api } from "../api";
+import { useSwipeCloses } from "../back";
 import { localFullBook, localIndexes, onLocalChange, saveBook } from "../downloads";
 import { clock, playable } from "../format";
 import { hasKey, useI18n } from "../i18n";
@@ -19,7 +20,7 @@ import { chapterKey, seekPreview, stopPreview, toggleChapterPreview, usePreview 
 import { bookStage, jumpCount, jumpTarget } from "../studio";
 import { base, color, font, radius, space } from "../theme";
 import type { Book, Chapter, Queue } from "../types";
-import { Body, Button, Card, CardHead, Link, Loading, Muted, Progress, Row, Segmented, Title, Warn } from "../ui";
+import { Body, Button, Card, CardHead, Link, Loading, Muted, OverKeyboard, Progress, Row, Segmented, Title, Warn } from "../ui";
 import { useRemote } from "../useRemote";
 import { ErrorBox, RenderNextCell, useChapterName } from "./Book";
 import { QueueBar } from "./QueueBar";
@@ -230,6 +231,7 @@ function JumpDialog({ kinds, onGo, onClose }: { kinds: string[]; onGo: (pos: num
   const count = jumpCount(kinds);
   const [text, setText] = useState("");
   const [bad, setBad] = useState(false);
+  useSwipeCloses(onClose);
   const go = () => {
     const pos = jumpTarget(text, kinds);
     if (pos === null) setBad(true);
@@ -238,7 +240,7 @@ function JumpDialog({ kinds, onGo, onClose }: { kinds: string[]; onGo: (pos: num
   return (
     <Modal transparent animationType="fade" visible onRequestClose={onClose}>
       <Pressable style={styles.dialogBack} onPress={onClose} accessibilityLabel={t("cancel")} />
-      <View style={styles.dialogWrap} pointerEvents="box-none">
+      <OverKeyboard style={styles.dialogWrap}>
         <View style={styles.dialog}>
           <Text style={base.h3} accessibilityRole="header">{t("jumpTitle")}</Text>
           <TextInput
@@ -263,7 +265,7 @@ function JumpDialog({ kinds, onGo, onClose }: { kinds: string[]; onGo: (pos: num
             <Button label={t("jumpGo")} kind="primary" onPress={go} />
           </View>
         </View>
-      </View>
+      </OverKeyboard>
     </Modal>
   );
 }
@@ -567,7 +569,7 @@ const styles = StyleSheet.create({
   check: { paddingVertical: 6 },
   range: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 },
   rangeInput: {
-    ...base.body,
+    ...base.input,
     fontFamily: font.mono,
     minWidth: 64,
     paddingVertical: 6,
