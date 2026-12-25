@@ -123,6 +123,7 @@ export type Book = {
 export type RenderSlot = { chapter: number; state: "queued" | "running"; raised?: boolean };
 
 export type CastMember = {
+  id?: string; // as in the lines and the voices; missing in copies saved by older versions
   name: string;
   lines: number;
   minor: boolean;

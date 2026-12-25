@@ -392,8 +392,22 @@ window.I18N = {
     webFont: "字体",
     webFontSans: "黑体",
     webFontSerif: "宋体",
-    webTapAnywhereHint: "菜单用右下角的 ≡ 按钮打开。",
+    webTapAnywhereHint: "菜单用右下角的按钮打开。",
     webAbout: "有声书的浏览器版：书架、制作和阅读进度都与手机 App 相同。书和音频都留在笔记本上。",
+    webNav: "主导航",
+    webTheme: "外观",
+    webThemeAuto: "自动",
+    webThemeLight: "浅色",
+    webThemeDark: "深色",
+    webThemeHelp: "“自动”跟随这台设备。阅读器有自己的主题。",
+    webVoicesAll: "全部 {n}",
+    webVoicesLeft: "未选 {n}",
+    webVoicesPicked: "已选 {n} / {total}",
+    webVoicesNone: "每个角色都选好了声音。",
+    webVoice: "声音 {n}",
+    webVoicePlay: "播放声音 {n}",
+    webVoiceStop: "停止声音 {n}",
+    webAnalysed: "已分析",
   },
   "zh-Hant": {
     renderAgain: "用新聲音重新渲染試聽章",
@@ -784,8 +798,22 @@ window.I18N = {
     webFont: "字體",
     webFontSans: "黑體",
     webFontSerif: "明體",
-    webTapAnywhereHint: "選單用右下角的 ≡ 按鈕開啟。",
+    webTapAnywhereHint: "選單用右下角的按鈕開啟。",
     webAbout: "有聲書的瀏覽器版：書架、製作和閱讀進度都與手機 App 相同。書和音訊都留在筆電上。",
+    webNav: "主導覽",
+    webTheme: "外觀",
+    webThemeAuto: "自動",
+    webThemeLight: "淺色",
+    webThemeDark: "深色",
+    webThemeHelp: "「自動」跟隨這台裝置。閱讀器有自己的主題。",
+    webVoicesAll: "全部 {n}",
+    webVoicesLeft: "未選 {n}",
+    webVoicesPicked: "已選 {n} / {total}",
+    webVoicesNone: "每個角色都選好了聲音。",
+    webVoice: "聲音 {n}",
+    webVoicePlay: "播放聲音 {n}",
+    webVoiceStop: "停止聲音 {n}",
+    webAnalysed: "已分析",
   },
   en: {
     renderAgain: "Render the trial chapter again with the new voices",
@@ -1176,7 +1204,32 @@ window.I18N = {
     webFont: "Font",
     webFontSans: "Sans",
     webFontSerif: "Serif",
-    webTapAnywhereHint: "The menu opens with the ≡ button at the bottom right.",
+    webTapAnywhereHint: "The menu opens with the button at the bottom right.",
     webAbout: "The browser version of the audiobook app: the same shelf, Studio and places as the phone app. Books and audio stay on the laptop.",
+    webNav: "Main navigation",
+    webTheme: "Appearance",
+    webThemeAuto: "Auto",
+    webThemeLight: "Light",
+    webThemeDark: "Dark",
+    webThemeHelp: "Auto follows this device. The reader has themes of its own.",
+    webVoicesAll: "All {n}",
+    webVoicesLeft: "Not picked {n}",
+    webVoicesPicked: "{n} of {total} picked",
+    webVoicesNone: "Every character has a voice.",
+    webVoice: "Voice {n}",
+    webVoicePlay: "Play voice {n}",
+    webVoiceStop: "Stop voice {n}",
+    webAnalysed: "Analysed",
   },
 };
+
+// The chosen light or dark is on the page before it is first drawn (app.js, showTheme). This
+// file is the one the page waits for; the app's build reads it too, without a document.
+if (typeof document !== "undefined") {
+  try {
+    const theme = localStorage.getItem("theme");
+    if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
+  } catch {
+    /* no storage: the device's own light or dark */
+  }
+}

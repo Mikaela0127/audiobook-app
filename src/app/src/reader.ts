@@ -1165,7 +1165,7 @@ export function lineOf(layout: Layout, place: Pick<ReaderPlace, "paragraph" | "o
 }
 
 /** The place of a line: its paragraph, and as offset the share of the paragraph above it. */
-function placeOfLine(layout: Layout, line: number): ReaderPlace {
+export function placeOfLine(layout: Layout, line: number): ReaderPlace {
   const l = layout.lines[line];
   if (!l) return { chapter: layout.chapter, paragraph: layout.from, offset: 0 };
   const length = layout.lengths[l.paragraph - layout.from];

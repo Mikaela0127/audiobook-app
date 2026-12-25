@@ -178,30 +178,6 @@ export function lineAfter(runs: { start: number }[], time: number): number | nul
   return i < runs.length ? i : null;
 }
 
-// --- speaker tags ----------------------------------------------------------------------------
-
-/** Ink on a wash of the same hue, readable on the page; none is the lavender of the current line. */
-export const TAG_COLOURS = [
-  { ink: "#8a2f4f", wash: "#fbe4ec" },
-  { ink: "#7a4a12", wash: "#fbecd2" },
-  { ink: "#3f6212", wash: "#e7f3d4" },
-  { ink: "#0f5e57", wash: "#d5f1ec" },
-  { ink: "#1f4e8c", wash: "#dfeafb" },
-  { ink: "#8a3a1c", wash: "#fde5d8" },
-  { ink: "#3d4a5c", wash: "#e3e8ee" },
-  { ink: "#7a2d6e", wash: "#f6e1f1" },
-];
-
-/** A speaker's colour: always the same for the same id (FNV-1a over the id). */
-export function tagColour(id: string): { ink: string; wash: string } {
-  let h = 2166136261;
-  for (let i = 0; i < id.length; i++) {
-    h ^= id.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return TAG_COLOURS[(h >>> 0) % TAG_COLOURS.length];
-}
-
 // --- sleep timer -----------------------------------------------------------------------------
 
 export type Sleep =

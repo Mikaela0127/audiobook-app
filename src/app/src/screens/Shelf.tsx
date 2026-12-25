@@ -1,8 +1,9 @@
-// The shelf, the first screen: the continue card, search, group tabs, order and view, and
-// the books as a list or a grid of covers. Tapping a book opens the reader at its reading
-// place; a long press opens its menu (details, listen, downloads, pin, group, rename,
-// cover, delete, making the audiobook). "Select" edits several books at once; in the
-// manual order "Arrange" moves books up and down. "+" imports a book file. The arrangement
+// The shelf, the first screen: the continue card, group tabs, and the books as a list or a
+// grid of covers. Tapping a book opens the reader at its reading place; a long press, or "…"
+// in the list, opens its menu (details, listen, downloads, pin, group, rename, cover, delete,
+// making the audiobook). The order's button opens "Sort and view": how the books show, their
+// order, "Select" (several books at once), "Arrange" (moves books up and down in the manual
+// order) and the groups. The magnifier opens the search, "+" imports a book file. The arrangement
 // lives on the laptop, so every change to it needs the laptop. The list kept on the phone
 // shows at once and stays when the laptop cannot be reached; when it can, every book's
 // text, cast, position and cover are brought up to date in the background.
@@ -11,7 +12,6 @@ import { File } from "expo-file-system";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
-  Image,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -23,6 +23,7 @@ import {
 } from "react-native";
 
 import { api, HttpError, rawFetch } from "../api";
+import { Cover } from "../cover";
 import { localCover, syncCovers } from "../covers";
 import {
   changed,
@@ -42,6 +43,7 @@ import {
 } from "../downloads";
 import { askFreeUp, useCloudSignedIn } from "../cloud";
 import { playable } from "../format";
+import { Icon } from "../icon";
 import { useI18n } from "../i18n";
 import { importHeaders, IMPORT_TYPES, MAX_IMPORT_BYTES } from "../importing";
 import { errorText, isNetwork, isUnauthorised, useNav } from "../nav";
@@ -49,7 +51,6 @@ import { getPlayerState, resume, stop } from "../player";
 import { getPosition } from "../positions";
 import {
   continueEntry,
-  coverColour,
   isNew,
   lastRead,
   newAudio,
@@ -81,26 +82,29 @@ import {
   type GroupTab,
 } from "../shelfdata";
 import { getOpened, getShelfPrefs, onOpened, setShelfPrefs } from "../shelfStore";
-import { localGroups, localLibrary, localTextVersion, saveLibrary, syncBooks } from "../store";
+import { localCast, localGroups, localLibrary, localTextVersion, saveLibrary, syncBooks } from "../store";
 import { studioBusy } from "../studio";
-import { base, color, font, radius, space } from "../theme";
+import { makeStyles, radius, semibold, size, space, useTheme } from "../theme";
 import type { Book, BookSummary, Chapter, ShelfGroup } from "../types";
 import {
   ActionSheet,
-  Body,
   Button,
   Card,
+  IconButton,
   Loading,
+  Meta,
   Muted,
+  Pill,
   Progress,
-  Segmented,
+  Section,
   Title,
   Warn,
   type SheetAction,
+  useLargeText,
 } from "../ui";
 import { useRemote } from "../useRemote";
 import { useChapterName } from "./Book";
-import { FormSheet, GroupsSheet, Small } from "./ShelfEdit";
+import { FormSheet, GroupsSheet } from "./ShelfEdit";
 import { summaryStage, useStageText } from "./Studio";
 
 type Data = { books: BookSummary[]; groups: ShelfGroup[] };
@@ -119,7 +123,8 @@ async function cachedBooks(): Promise<Data | null> {
 }
 
 /** What the phone holds for a book besides the list. */
-type Local = { snapshot: BookSnapshot | null; downloaded: number; text: boolean };
+// cast: how many voices the book has, the narrator with them; 0 before its cast is known.
+type Local = { snapshot: BookSnapshot | null; downloaded: number; text: boolean; cast: number };
 type Entry = ShelfEntry & { local: Local };
 type Places = Map<string, { chapter: number; updated: number }>;
 // checking: the book's details are still being fetched; the download entries follow.
@@ -148,6 +153,9 @@ const kept: {
 };
 
 export function ShelfScreen() {
+  const styles = useStyles();
+  const large = useLargeText();
+  const { base, color } = useTheme();
   const { t, fmt, lang } = useI18n();
   const nav = useNav();
   const chapterName = useChapterName();
@@ -165,8 +173,11 @@ export function ShelfScreen() {
   );
   const [upload, setUpload] = useState("");
   const [uploading, setUploading] = useState(false);
-  const [message, setMessage] = useState("");
+  // calm: news, not trouble.
+  const [message, putMessage] = useState({ text: "", calm: false });
+  const setMessage = (text: string, calm = false) => putMessage({ text, calm });
   const [query, setQuery] = useState("");
+  const [searching, setSearching] = useState(false);
   const [prefs, setPrefs] = useState<ShelfPrefs | null>(kept.prefs);
   const [sorting, setSorting] = useState(false);
   const [menu, setMenu] = useState<Menu | null>(null);
@@ -186,6 +197,9 @@ export function ShelfScreen() {
   const downloads = useDownloads();
   const signedIn = useCloudSignedIn(); // "Free up space"
   const shown = useRef(true);
+  const front = nav.route.name !== "player"; // the player lies over the shelf, which stays as it was
+  const inFront = useRef(front);
+  inFront.current = front;
   const localSeq = useRef(0);
   const menuSeq = useRef(0);
   useEffect(() => {
@@ -244,7 +258,9 @@ export function ShelfScreen() {
     for (const id of list) {
       const k = phone.get(id);
       const text = Boolean(await localTextVersion(id).catch(() => null));
-      out.set(id, { snapshot: k?.book ?? null, downloaded: k?.chapters ?? 0, text });
+      const speaking = (await localCast(id).catch(() => null))?.characters.filter((c) => c.lines > 0).length ?? 0;
+      const cast = speaking > 0 ? speaking + 1 : 0;
+      out.set(id, { snapshot: k?.book ?? null, downloaded: k?.chapters ?? 0, text, cast });
       const pos = await getPosition(id).catch(() => null);
       if (pos) places.set(id, { chapter: pos.chapter, updated: pos.updated });
     }
@@ -254,10 +270,11 @@ export function ShelfScreen() {
     setPositions(places);
     setLocalFor(ids);
   }, [ids]);
+  useEffect(() => onLocalChange(readLocal), [readLocal]);
+  // Also when the player goes: it may have moved the place.
   useEffect(() => {
-    readLocal();
-    return onLocalChange(readLocal);
-  }, [readLocal]);
+    if (front) readLocal();
+  }, [front, readLocal]);
   // With the laptop's answer: every book's text, cast and position, then read them again.
   useEffect(() => {
     if (fresh) syncBooks(fresh).then(readLocal, () => {});
@@ -283,7 +300,7 @@ export function ShelfScreen() {
   const entries: Entry[] = useMemo(
     () =>
       (books ?? []).map((summary) => {
-        const l = local.get(summary.id) ?? { snapshot: null, downloaded: 0, text: false };
+        const l = local.get(summary.id) ?? { snapshot: null, downloaded: 0, text: false, cast: 0 };
         // While a move goes to the laptop, the new order shows already.
         const place = order ? order.indexOf(summary.id) : -1;
         return {
@@ -390,7 +407,7 @@ export function ShelfScreen() {
       setUpload("");
       await remote.reload();
       // Opens in the reader; left for another tab or the player meanwhile: it waits on the shelf.
-      if (data?.id && shown.current) nav.openReader(data.id);
+      if (data?.id && shown.current && inFront.current) nav.openReader(data.id);
     } catch (err) {
       setUpload(err instanceof HttpError ? errorText(lang, err) : t("err.network"));
     } finally {
@@ -418,6 +435,36 @@ export function ShelfScreen() {
     if (!canOpen(e)) parts.push(t("shelfNoText"));
     return parts.join(" · ");
   };
+  /** The same as tags: whether there is audio, who is in it, then what is new or under way. */
+  const tags = (e: Entry) => {
+    const out: { label: string; kind?: "on" | "warn" }[] = [];
+    const total = e.summary.chapter_count;
+    const p = e.summary.production;
+    const stage = summaryStage(e.summary);
+    if (stage && (studioBusy(stage) || stage.key === "approval")) out.push({ label: stageText(stage) });
+    else if (p && p.audio > 0) out.push({ label: t("shelfVoiced", { done: fmt(p.audio), total: fmt(total) }), kind: "on" });
+    else if (stage) out.push({ label: t("shelfNotMade") });
+    if (e.local.cast > 0) out.push({ label: t("shelfCast", { n: fmt(e.local.cast) }) });
+    if (newAudio(e)) out.push({ label: t("shelfNewAudio"), kind: "on" });
+    else if (isNew(e)) out.push({ label: t("shelfNew") });
+    const mine = downloads?.bookId === e.summary.id ? downloads : null;
+    if (mine?.running) out.push({ label: t("downloading", { done: fmt(mine.done), total: fmt(mine.total) }) });
+    else if (e.local.downloaded > 0) out.push({ label: t("shelfDownloaded", { n: fmt(e.local.downloaded) }) });
+    if (mine?.error && !mine.running) out.push({ label: t("downloadFailed", { error: mine.error }), kind: "warn" });
+    if (!canOpen(e)) out.push({ label: t("shelfNoText"), kind: "warn" });
+    return out;
+  };
+  /** Its size, and how far into it the reader is. */
+  const facts = (e: Entry): string => {
+    const progress = progressOf(e);
+    return [
+      t("chapterCount", { n: fmt(e.summary.chapter_count) }),
+      e.summary.chars ? t("charCount", { n: fmt(e.summary.chars) }) : "",
+      progress === null ? "" : percent(progress),
+    ]
+      .filter(Boolean)
+      .join(" · ");
+  };
   const readDate = (e: Entry) => {
     const at = lastRead(e);
     return at > 0 ? t("shelfLastRead", { date: new Date(at).toLocaleDateString(lang, { month: "short", day: "numeric" }) }) : "";
@@ -427,30 +474,30 @@ export function ShelfScreen() {
     const e = m.entry;
     const id = e.summary.id;
     const out: SheetAction[] = [];
-    if (canOpen(e)) out.push({ label: t("shelfRead"), onPress: () => read(e) });
-    if (listenable(e)) out.push({ label: t("shelfListen"), onPress: () => listen(e) });
-    out.push({ label: t("menuDetails"), onPress: () => nav.push({ name: "book", id }) });
+    if (canOpen(e)) out.push({ icon: "read", label: t("shelfRead"), onPress: () => read(e) });
+    if (listenable(e)) out.push({ icon: "listen", label: t("shelfListen"), onPress: () => listen(e) });
+    out.push({ icon: "info", label: t("menuDetails"), onPress: () => nav.push({ name: "book", id }) });
     const busy = Boolean(downloads?.running); // one download at a time
     if (m.full && live) {
       const todo = missing(m.full);
       if (todo.length > 0)
-        out.push({ label: t("downloadAll", { n: fmt(todo.length) }), disabled: busy, onPress: () => download(m.full!, todo) });
+        out.push({ icon: "download", label: t("downloadAll", { n: fmt(todo.length) }), disabled: busy, onPress: () => download(m.full!, todo) });
       if (m.stale.length > 0)
         out.push({
-          label: t("downloadUpdate", { n: fmt(m.stale.length) }),
+          icon: "refresh", label: t("downloadUpdate", { n: fmt(m.stale.length) }),
           disabled: busy,
           onPress: () => download(m.full!, m.stale),
         });
     }
     if (e.local.downloaded > 0 && signedIn)
       out.push({
-        label: t("cloudFree"),
+        icon: "cloud", label: t("cloudFree"),
         disabled: downloads?.running && downloads.bookId === id,
         onPress: () => askFreeUp(lang, [id]),
       });
     if (e.local.downloaded > 0)
       out.push({
-        label: t("removeDownloads"),
+        icon: "close", label: t("removeDownloads"),
         danger: true,
         disabled: downloads?.running && downloads.bookId === id,
         onPress: () =>
@@ -461,20 +508,20 @@ export function ShelfScreen() {
       });
     const stage = summaryStage(e.summary);
     out.push({
-      label: !stage || stage.key === "idle" ? t("menuMake") : t("menuStudio"),
+      icon: "studio", label: !stage || stage.key === "idle" ? t("menuMake") : t("menuStudio"),
       onPress: () => nav.openStudio(id),
     });
     // The arrangement lives on the laptop: without it these show, disabled (the note says why).
     out.push(
       {
-        label: e.summary.pinned ? t("shelfUnpin") : t("shelfPin"),
+        icon: "pin", label: e.summary.pinned ? t("shelfUnpin") : t("shelfPin"),
         disabled: !live,
         onPress: () => edit([id], { pinned: !e.summary.pinned }),
       },
-      { label: t("shelfMoveTo"), disabled: !live, onPress: () => setSheet({ kind: "group", ids: [id] }) },
-      { label: t("shelfNames"), disabled: !live, onPress: () => setSheet({ kind: "names", entry: e }) },
-      { label: t("shelfCover"), disabled: !live, onPress: () => setSheet({ kind: "cover", entry: e }) },
-      { label: t("shelfDelete"), danger: true, disabled: !live || working, onPress: () => confirmDelete([id]) },
+      { icon: "folder", label: t("shelfMoveTo"), disabled: !live, onPress: () => setSheet({ kind: "group", ids: [id] }) },
+      { icon: "edit", label: t("shelfNames"), disabled: !live, onPress: () => setSheet({ kind: "names", entry: e }) },
+      { icon: "picture", label: t("shelfCover"), disabled: !live, onPress: () => setSheet({ kind: "cover", entry: e }) },
+      { icon: "trash", label: t("shelfDelete"), danger: true, disabled: !live || working, onPress: () => confirmDelete([id]) },
     );
     return out;
   };
@@ -537,7 +584,7 @@ export function ShelfScreen() {
   }
   async function deleteMany(ids: string[]) {
     setWorking(true);
-    setMessage(t("shelfDeleting"));
+    setMessage(t("shelfDeleting"), true);
     let done = 0;
     let failure = "";
     try {
@@ -560,7 +607,10 @@ export function ShelfScreen() {
       setWorking(false);
       if (shown.current) {
         setSelected(null);
-        setMessage(failure ? t("shelfDeleteFailed", { n: fmt(ids.length - done), error: failure }) : t("shelfDeleted", { n: fmt(done) }));
+        setMessage(
+          failure ? t("shelfDeleteFailed", { n: fmt(ids.length - done), error: failure }) : t("shelfDeleted", { n: fmt(done) }),
+          !failure,
+        );
       }
       await remote.reload();
     }
@@ -620,12 +670,52 @@ export function ShelfScreen() {
   };
 
 
+  // Moving and selecting are chosen in this sheet, where their buttons used to fill the page.
+  const viewActions = (): SheetAction[] => [
+    { label: t("shelfList"), icon: "list", head: t("shelfViewHead"), chosen: shelf.view === "list", onPress: () => choose({ ...shelf, view: "list" }) },
+    { label: t("shelfGrid"), icon: "covers", chosen: shelf.view === "grid", onPress: () => choose({ ...shelf, view: "grid" }) },
+    ...SHELF_SORTS.map((sort: ShelfSort, i) => ({
+      label: t("sort." + sort),
+      head: i === 0 ? t("shelfSortHead") : undefined,
+      chosen: sort === shelf.sort,
+      onPress: () => choose({ ...shelf, sort }),
+    })),
+    // While selecting, the sheet still changes the view and holds the groups to move books to.
+    ...(selected
+      ? []
+      : [
+          {
+            label: t("shelfSelect"),
+            icon: "on" as const,
+            head: t("shelfEditHead"),
+            onPress: () => {
+              setArranging(false);
+              setSelected(new Set());
+            },
+          },
+        ]),
+    ...(shelf.sort === "manual" && !selected
+      ? [{ label: t("shelfArrange"), icon: "sort" as const, disabled: !canArrange, onPress: () => setArranging(true) }]
+      : []),
+    { label: t("shelfGroups"), icon: "folder", head: selected ? t("shelfEditHead") : undefined, disabled: !live, onPress: () => setSheet({ kind: "groups" }) },
+  ];
+  const closeSearch = () => {
+    setSearching(false);
+    setQuery("");
+  };
+
   if (remote.loading && !remote.data) return <Loading />;
   // The books wait for the phone's own records, so labels and order do not jump. Once they
   // were read for a list, a changed list (a book added) shows at once and catches up.
   const ready = (localFor === ids || Boolean(localFor)) && opened !== null && prefs !== null;
-  const columns = 3;
+  const columns = large ? 2 : 3;
   const tile = gridWidth > 0 ? Math.floor((gridWidth - space.gap * (columns - 1)) / columns) : 0;
+  const tabName = (key: GroupTab) =>
+    key === "all" ? t("shelfAll") : key === "none" ? t("shelfUngrouped") : (groups.find((g) => g.id === key)?.name ?? "");
+  const reading = ready && current && !query && !selected && !arrangingNow ? current : null;
+  const readingFrac = reading ? progressOf(reading) : null;
+  const readingChapter = reading?.local.snapshot?.chapters.find((x) => x.index === reading.position?.chapter);
+  const canListen = reading ? Boolean(listenable(reading)) : false;
 
   return (
     <View style={styles.flex}>
@@ -634,21 +724,34 @@ export function ShelfScreen() {
         keyboardShouldPersistTaps="handled"
         refreshControl={<RefreshControl refreshing={false} onRefresh={remote.reload} />}
       >
-        <View style={styles.head}>
-          <View style={styles.flex}>
-            <Title meta={t("appTitle")}>{t("tabShelf")}</Title>
-          </View>
-          <Pressable
-            onPress={pickAndUpload}
-            disabled={uploading || !live}
-            accessibilityRole="button"
-            accessibilityLabel={t("upload")}
-            accessibilityState={{ disabled: uploading || !live }}
-            style={[styles.plus, (uploading || !live) && styles.plusOff]}
-          >
-            <Text style={styles.plusText}>+</Text>
-          </Pressable>
-        </View>
+        <Title
+          action={
+            <>
+              {entries.length > 0 ? (
+                <IconButton
+                  icon={searching ? "close" : "search"}
+                  label={searching ? t("shelfSearchClose") : t("shelfSearch")}
+                  onPress={() => (searching ? closeSearch() : setSearching(true))}
+                />
+              ) : null}
+              <IconButton icon="add" label={t("upload")} onPress={pickAndUpload} disabled={uploading || !live} />
+            </>
+          }
+        >
+          {t("tabShelf")}
+        </Title>
+        {searching && entries.length > 0 ? (
+          <TextInput
+            value={query}
+            onChangeText={setQuery}
+            placeholder={t("shelfSearch")}
+            placeholderTextColor={color.muted}
+            style={styles.search}
+            returnKeyType="search"
+            autoFocus
+            accessibilityLabel={t("shelfSearch")}
+          />
+        ) : null}
         {offline ? (
           <>
             <Warn>{t("offline")}</Warn>
@@ -673,46 +776,62 @@ export function ShelfScreen() {
             <Progress value={downloads.done} max={downloads.total} />
           </Card>
         ) : null}
-        {ready && current && !query ? (
-          <Card>
-            <Text style={base.meta}>{t("shelfContinue")}</Text>
-            <Body>{current.summary.title}</Body>
-            <Muted>
-              {[
-                (() => {
-                  const c = current.local.snapshot?.chapters.find((x) => x.index === current.position?.chapter);
-                  return c ? chapterName(c) : "";
-                })(),
-                (() => {
-                  const f = progressOf(current);
-                  return f === null ? "" : percent(f);
-                })(),
-              ]
-                .filter(Boolean)
-                .join(" · ")}
-            </Muted>
-            <View style={styles.actions}>
-              <Button kind="primary" label={t("shelfRead")} onPress={() => read(current)} disabled={!canOpen(current)} />
-              {listenable(current) ? <Button label={t("shelfListen")} onPress={() => listen(current)} /> : null}
+        {reading ? (
+          <Card style={styles.reading}>
+            <View style={styles.readingTop}>
+              <Cover title={reading.summary.title} uri={covers.get(reading.summary.id)} width={92} />
+              <View style={styles.flex}>
+                <Text style={base.muted}>{t("shelfContinue")}</Text>
+                <Text style={base.h2} numberOfLines={2}>
+                  {reading.summary.title}
+                </Text>
+                {readingChapter ? (
+                  <Text style={base.muted} numberOfLines={large ? 2 : 1}>
+                    {chapterName(readingChapter)}
+                  </Text>
+                ) : null}
+                <View style={styles.flex} />
+                {readingFrac !== null ? (
+                  <View style={styles.readingPlace}>
+                    <View style={styles.flex}>
+                      <Progress value={readingFrac} max={1} />
+                    </View>
+                    <Meta>{percent(readingFrac)}</Meta>
+                  </View>
+                ) : null}
+              </View>
+            </View>
+            <View style={[styles.actions, large && styles.stacked]}>
+              {canListen ? (
+                <Button kind="primary" icon="play" label={t("shelfListen")} onPress={() => listen(reading)} style={large ? undefined : styles.flex} />
+              ) : null}
+              <Button
+                kind={canListen ? "plain" : "primary"}
+                icon="read"
+                label={t("shelfRead")}
+                onPress={() => read(reading)}
+                disabled={!canOpen(reading)}
+                style={large ? undefined : styles.flex}
+              />
             </View>
           </Card>
         ) : null}
-        {message ? <Warn>{message}</Warn> : null}
-        {entries.length > 0 || groups.length > 0 ? (
+        {message.text ? message.calm ? <Muted>{message.text}</Muted> : <Warn>{message.text}</Warn> : null}
+        {groups.length > 0 ? (
           <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.tabs}>
             {groupTabs(groups).map((key) => {
               const on = key === shownTab;
-              const label = key === "all" ? t("shelfAll") : key === "none" ? t("shelfUngrouped") : groups.find((g) => g.id === key)?.name;
               return (
                 <Pressable
                   key={key}
                   onPress={() => setTab(key)}
                   accessibilityRole="tab"
                   accessibilityState={{ selected: on }}
+                  hitSlop={TOUCH_CHIP}
                   style={[styles.chip, on && styles.chipOn]}
                 >
-                  <Text style={[styles.chipText, !on && { color: color.muted }]} numberOfLines={1}>
-                    {label}
+                  <Text style={[styles.chipText, on && styles.chipTextOn]} numberOfLines={1}>
+                    {tabName(key)}
                   </Text>
                 </Pressable>
               );
@@ -723,105 +842,121 @@ export function ShelfScreen() {
               accessibilityRole="button"
               accessibilityLabel={t("shelfGroups")}
               accessibilityState={{ disabled: !live }}
-              style={[styles.chip, !live && styles.plusOff]}
+              hitSlop={TOUCH_CHIP}
+              style={[styles.chip, !live && styles.off]}
             >
-              <Text style={[styles.chipText, { color: color.muted }]}>{t("shelfGroupsEdit")}</Text>
+              <Text style={styles.chipText}>{t("shelfGroupsEdit")}</Text>
             </Pressable>
           </ScrollView>
         ) : null}
         {entries.length > 0 ? (
-          <>
-            <TextInput
-              value={query}
-              onChangeText={setQuery}
-              placeholder={t("shelfSearch")}
-              placeholderTextColor={color.muted}
-              style={styles.search}
-              returnKeyType="search"
-              accessibilityLabel={t("shelfSearch")}
-            />
-            <View style={styles.controls}>
-              <View style={styles.flex}>
-                <Segmented<ShelfPrefs["view"]>
-                  items={[
-                    { key: "list", label: t("shelfList") },
-                    { key: "grid", label: t("shelfGrid") },
-                  ]}
-                  value={shelf.view}
-                  onChange={(view) => choose({ ...shelf, view })}
-                />
-              </View>
-              <Button label={t("shelfOrder", { sort: t("sort." + shelf.sort) })} onPress={() => setSorting(true)} />
-            </View>
+          <View style={styles.bar}>
             {selected ? (
-              <View style={[styles.controls, styles.wrap]}>
-                <Muted style={styles.flex}>{t("shelfSelected", { n: fmt(selectedIds.length) })}</Muted>
-                <Button label={t("shelfSelectAll")} onPress={() => setSelected(toggleAll(selected, shownEntries))} />
-                <Button kind="primary" label={t("shelfActions")} disabled={selectedIds.length === 0 || working} onPress={() => setBatchOpen(true)} />
-                <Button label={t("shelfDone")} onPress={() => setSelected(null)} />
+              <View style={styles.controls}>
+                <Muted style={styles.count}>{t("shelfSelected", { n: fmt(selectedIds.length) })}</Muted>
+                <IconButton bare icon="sort" drawn={34} label={t("shelfViewSort")} onPress={() => setSorting(true)} />
+                <Button small label={t("shelfSelectAll")} onPress={() => setSelected(toggleAll(selected, shownEntries))} />
+                <Button
+                  small
+                  kind="primary"
+                  label={t("shelfActions")}
+                  disabled={selectedIds.length === 0 || working}
+                  onPress={() => setBatchOpen(true)}
+                />
+                <Button small label={t("shelfDone")} onPress={() => setSelected(null)} />
               </View>
             ) : (
-              <View style={styles.controls}>
-                <Button
-                  label={t("shelfSelect")}
-                  onPress={() => {
-                    setArranging(false);
-                    setSelected(new Set());
-                  }}
-                />
-                {shelf.sort === "manual" ? (
-                  <Button
-                    kind={arrangingNow ? "primary" : "plain"}
-                    label={arrangingNow ? t("shelfDone") : t("shelfArrange")}
-                    disabled={!canArrange}
-                    onPress={() => setArranging(!arrangingNow)}
-                  />
-                ) : null}
-              </View>
+              <Section
+                title={tabName(shownTab)}
+                count={fmt(shownEntries.length)}
+                action={
+                  arrangingNow ? (
+                    <Button small kind="primary" label={t("shelfDone")} onPress={() => setArranging(false)} />
+                  ) : (
+                    <Pressable
+                      onPress={() => setSorting(true)}
+                      hitSlop={13}
+                      accessibilityRole="button"
+                      accessibilityLabel={`${t("shelfViewSort")}. ${t("shelfOrder", { sort: t("sort." + shelf.sort) })}`}
+                      style={({ pressed }) => [styles.sort, pressed && styles.pressed]}
+                    >
+                      <Icon name="sort" colour={color.muted} size={16} />
+                      <Muted>{t("sort." + shelf.sort)}</Muted>
+                    </Pressable>
+                  )
+                }
+              />
             )}
             {!live && (selected || shelf.sort === "manual") ? <Muted>{t("shelfOfflineEdit")}</Muted> : null}
             {shelf.sort === "manual" && live && query && !selected ? <Muted>{t("shelfArrangeSearch")}</Muted> : null}
-          </>
+          </View>
         ) : null}
         {remote.data && entries.length === 0 ? <Muted>{offline ? t("noDownloads") : t("noBooks")}</Muted> : null}
         {entries.length > 0 && shownEntries.length === 0 ? <Muted>{t("shelfNoMatch")}</Muted> : null}
         {!ready ? null : shelf.view === "list" || arrangingNow ? (
           <View style={styles.list}>
             {shownEntries.map((e) => (
-              <Pressable
-                key={e.summary.id}
-                onPress={() => (selected ? pick(e) : read(e))}
-                onLongPress={selected || arrangingNow ? undefined : () => openMenu(e)}
-                accessibilityRole={selected ? "checkbox" : "button"}
-                accessibilityState={selected ? { checked: selected.has(e.summary.id) } : undefined}
-                accessibilityHint={selected ? undefined : t("menuDetails")}
-                style={({ pressed }) => [styles.row, pressed && styles.pressed]}
-              >
-                {selected ? <Text style={styles.check}>{selected.has(e.summary.id) ? "☑" : "☐"}</Text> : null}
-                <Cover title={e.summary.title} uri={covers.get(e.summary.id)} width={40} dot={newAudio(e)} />
-                <View style={styles.rowText}>
-                  <Body style={!canOpen(e) && { color: color.muted }}>{e.summary.title}</Body>
-                  {e.summary.author ? <Muted>{e.summary.author}</Muted> : null}
-                  <Muted>{status(e)}</Muted>
-                  {readDate(e) ? <Muted>{readDate(e)}</Muted> : null}
-                </View>
+              <View key={e.summary.id} style={styles.row}>
+                <Pressable
+                  onPress={() => (selected ? pick(e) : read(e))}
+                  onLongPress={selected || arrangingNow ? undefined : () => openMenu(e)}
+                  accessibilityRole={selected ? "checkbox" : "button"}
+                  accessibilityState={selected ? { checked: selected.has(e.summary.id) } : undefined}
+                  accessibilityHint={selected ? undefined : t("menuDetails")}
+                  style={({ pressed }) => [styles.rowOpen, pressed && styles.pressed]}
+                >
+                  <Cover
+                    title={e.summary.title}
+                    uri={covers.get(e.summary.id)}
+                    width={58}
+                    dot={newAudio(e)}
+                    check={selected ? selected.has(e.summary.id) : undefined}
+                  />
+                  <View style={styles.flex}>
+                    <View style={styles.rowTitle}>
+                      <Text style={[base.h3, styles.shrink, !canOpen(e) && { color: color.muted }]} numberOfLines={2}>
+                        {e.summary.title}
+                      </Text>
+                      {e.summary.pinned ? (
+                        <View accessible accessibilityLabel={t("shelfPinned")}>
+                          <Icon name="pin" colour={color.muted} size={14} />
+                        </View>
+                      ) : null}
+                    </View>
+                    {e.summary.author ? <Muted>{e.summary.author}</Muted> : null}
+                    <Meta>{facts(e)}</Meta>
+                    <View style={styles.tags}>
+                      {tags(e).map((tag) => (
+                        <Pill key={tag.label} label={tag.label} kind={tag.kind} />
+                      ))}
+                    </View>
+                  </View>
+                </Pressable>
                 {arrangingNow ? (
                   <View style={styles.arrows}>
-                    <Small
-                      label="↑"
-                      hint={t("shelfMoveUp")}
+                    <IconButton
+                      icon="arrowUp"
+                      label={`${t("shelfMoveUp")}: ${e.summary.title}`}
                       disabled={!moveInOrder(shownEntries, manualAll, e.summary.id, -1)}
                       onPress={() => move(e.summary.id, -1)}
                     />
-                    <Small
-                      label="↓"
-                      hint={t("shelfMoveDown")}
+                    <IconButton
+                      icon="arrowDown"
+                      label={`${t("shelfMoveDown")}: ${e.summary.title}`}
                       disabled={!moveInOrder(shownEntries, manualAll, e.summary.id, 1)}
                       onPress={() => move(e.summary.id, 1)}
                     />
                   </View>
-                ) : null}
-              </Pressable>
+                ) : selected ? null : (
+                  <IconButton
+                    bare
+                    icon="more"
+                    drawn={28}
+                    label={`${t("moreActions")}: ${e.summary.title}`}
+                    onPress={() => openMenu(e)}
+                  />
+                )}
+              </View>
             ))}
           </View>
         ) : (
@@ -835,6 +970,8 @@ export function ShelfScreen() {
                     accessibilityRole={selected ? "checkbox" : "button"}
                     accessibilityState={selected ? { checked: selected.has(e.summary.id) } : undefined}
                     accessibilityLabel={`${e.summary.title}. ${status(e)}`}
+                    accessibilityActions={selected ? undefined : [{ name: "more", label: t("moreActions") }]} // the long press
+                    onAccessibilityAction={() => openMenu(e)}
                     style={({ pressed }) => [{ width: tile }, pressed && styles.pressed]}
                   >
                     <Cover
@@ -842,10 +979,12 @@ export function ShelfScreen() {
                       uri={covers.get(e.summary.id)}
                       width={tile}
                       dot={newAudio(e)}
-                      large
                       check={selected ? selected.has(e.summary.id) : undefined}
                     />
-                    <Text numberOfLines={1} style={[base.muted, styles.tileText]}>
+                    <Text numberOfLines={1} style={[base.strong, styles.tileTitle]}>
+                      {e.summary.title}
+                    </Text>
+                    <Text numberOfLines={1} style={styles.tileText}>
                       {status(e)}
                     </Text>
                   </Pressable>
@@ -856,11 +995,8 @@ export function ShelfScreen() {
       </ScrollView>
       {sorting ? (
         <ActionSheet
-          title={t("shelfOrder", { sort: t("sort." + shelf.sort) })}
-          actions={SHELF_SORTS.map((sort: ShelfSort) => ({
-            label: (sort === shelf.sort ? "✓ " : "") + t("sort." + sort),
-            onPress: () => choose({ ...shelf, sort }),
-          }))}
+          title={t("shelfViewSort")}
+          actions={viewActions()}
           onClose={() => setSorting(false)}
           cancel={t("cancel")}
         />
@@ -868,7 +1004,7 @@ export function ShelfScreen() {
       {menu ? (
         <ActionSheet
           title={menu.entry.summary.title}
-          note={[menu.entry.summary.author ?? "", status(menu.entry), !live ? t("shelfOfflineEdit") : menu.checking ? t("updating") : ""]
+          note={[menu.entry.summary.author ?? "", status(menu.entry), readDate(menu.entry), !live ? t("shelfOfflineEdit") : menu.checking ? t("updating") : ""]
             .filter(Boolean)
             .join("\n")}
           actions={menuActions(menu)}
@@ -898,7 +1034,9 @@ export function ShelfScreen() {
               return e ? groupOf(e, groups) === id : true;
             });
             return {
-              label: (here ? "✓ " : "") + label,
+              label,
+              icon: id === null ? undefined : ("folder" as const),
+              chosen: here,
               onPress: () => edit(ids, { group: id }).then(() => setSelected(null)),
             };
           })}
@@ -954,112 +1092,53 @@ export function ShelfScreen() {
   );
 }
 
-/** The book's picture when it has one, else a cover made from the title: the title set on
- *  a colour taken from it. `check`: selecting, and whether this one is selected. */
-function Cover({
-  title,
-  uri,
-  width,
-  dot,
-  large,
-  check,
-}: {
-  title: string;
-  uri?: string;
-  width: number;
-  dot: boolean;
-  large?: boolean;
-  check?: boolean;
-}) {
-  return (
-    <View style={[styles.cover, { width, height: Math.round(width * 4 / 3), backgroundColor: coverColour(title) }]}>
-      {uri ? (
-        <Image source={{ uri }} style={StyleSheet.absoluteFill} resizeMode="cover" accessibilityIgnoresInvertColors />
-      ) : large ? (
-        <Text numberOfLines={5} style={styles.coverTitle}>
-          {title}
-        </Text>
-      ) : (
-        <Text numberOfLines={2} style={styles.coverSmall}>
-          {Array.from(title)[0] ?? ""}
-        </Text>
-      )}
-      {dot ? <View style={styles.dot} /> : null}
-      {check !== undefined ? <Text style={styles.tileCheck}>{check ? "☑" : "☐"}</Text> : null}
-    </View>
-  );
-}
+const TOUCH_CHIP = { top: 6, bottom: 6 };
 
-const styles = StyleSheet.create({
+const useStyles = makeStyles(({ base, body, color }) => ({
   flex: { flex: 1 },
-  page: { padding: space.page, gap: space.gap, paddingBottom: 120 },
+  shrink: { flexShrink: 1 },
+  page: { padding: space.page, paddingTop: 8, gap: space.gap, paddingBottom: 120 },
   left: { alignSelf: "flex-start" },
-  head: { flexDirection: "row", alignItems: "flex-start", gap: 12 },
-  plus: {
-    width: 44,
-    height: 44,
-    marginTop: 14,
-    borderRadius: 22,
-    alignItems: "center",
-    justifyContent: "center",
-    backgroundColor: color.lavender,
-  },
-  plusOff: { opacity: 0.4 },
-  plusText: { fontSize: 24, lineHeight: 28, color: color.lavenderInk },
-  actions: { flexDirection: "row", gap: 10, marginTop: 6 },
+  reading: { gap: 14 },
+  readingTop: { flexDirection: "row", gap: 16 },
+  readingPlace: { flexDirection: "row", alignItems: "center", gap: 12 },
+  actions: { flexDirection: "row", gap: 10 },
+  stacked: { flexDirection: "column" },
   search: {
     ...base.input,
+    minHeight: 44,
     paddingVertical: 8,
-    paddingHorizontal: 12,
+    paddingHorizontal: 14,
     borderRadius: radius.inner,
-    borderWidth: StyleSheet.hairlineWidth,
+    borderWidth: 1,
     borderColor: color.border,
     backgroundColor: color.surface,
   },
-  controls: { flexDirection: "row", alignItems: "center", gap: 10 },
-  list: { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: color.border },
+  bar: { gap: 6, marginTop: 6 },
+  controls: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 },
+  count: { flexGrow: 1 },
+  sort: { flexDirection: "row", alignItems: "center", gap: 5 },
+  list: { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: color.border, marginTop: -4 },
   row: {
     flexDirection: "row",
-    alignItems: "center",
-    gap: 12,
-    paddingVertical: 10,
+    alignItems: "flex-start",
+    gap: 8,
     borderBottomWidth: StyleSheet.hairlineWidth,
     borderBottomColor: color.border,
+    paddingVertical: 14,
   },
-  pressed: { backgroundColor: color.lavender },
-  rowText: { flex: 1, gap: 2 },
-  grid: { flexDirection: "row", flexWrap: "wrap", gap: space.gap },
-  tileText: { marginTop: 4 },
-  cover: { borderRadius: 6, padding: 6, justifyContent: "center", overflow: "hidden" },
-  coverTitle: { fontFamily: font.display, fontWeight: font.heading, fontSize: 14, lineHeight: 19, color: color.text },
-  coverSmall: { fontFamily: font.display, fontWeight: font.heading, fontSize: 16, textAlign: "center", color: color.text },
-  tabs: { gap: 8, paddingVertical: 2 },
-  chip: {
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: radius.inner,
-    backgroundColor: color.control,
-  },
-  chipOn: { backgroundColor: color.lavender },
-  chipText: { fontFamily: font.mono, fontSize: 13, color: color.text },
-  check: { fontSize: 20, color: color.lavenderInk },
-  arrows: { flexDirection: "row", gap: 6 },
-  wrap: { flexWrap: "wrap" },
-  tileCheck: {
-    position: "absolute",
-    bottom: 4,
-    right: 6,
-    fontSize: 20,
-    color: color.lavenderInk,
-    backgroundColor: color.surface,
-  },
-  dot: {
-    position: "absolute",
-    top: 5,
-    right: 5,
-    width: 8,
-    height: 8,
-    borderRadius: 4,
-    backgroundColor: color.lavenderInk,
-  },
-});
+  rowOpen: { flex: 1, flexDirection: "row", alignItems: "flex-start", gap: 12 },
+  rowTitle: { flexDirection: "row", alignItems: "center", gap: 6 },
+  tags: { flexDirection: "row", flexWrap: "wrap", alignItems: "flex-start", gap: 6, marginTop: 8 },
+  pressed: { opacity: 0.6 },
+  off: { opacity: 0.5 },
+  grid: { flexDirection: "row", flexWrap: "wrap", alignItems: "flex-start", gap: space.gap },
+  tileTitle: { marginTop: 6, fontSize: size.control, lineHeight: 20 },
+  tileText: { fontFamily: body, fontSize: size.meta, lineHeight: 17, color: color.muted },
+  tabs: { gap: 8, paddingVertical: 6 }, // room for TOUCH_CHIP: a list cuts touches at its edge
+  chip: { minHeight: 32, justifyContent: "center", paddingHorizontal: 14, borderRadius: radius.pill, backgroundColor: color.control },
+  chipOn: { backgroundColor: color.accentSoft },
+  chipText: { fontFamily: body, fontSize: size.small, color: color.muted },
+  chipTextOn: { color: color.accentInk, fontWeight: semibold(body) },
+  arrows: { flexDirection: "row", gap: 8 },
+}));

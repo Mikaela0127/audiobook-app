@@ -1,15 +1,16 @@
-// Listening inside the reader, its controls (R2a): the listen bar in the page's bottom
-// row, the listen panel it opens, the floating window shown once the user reads away from
-// the voice (shrinking to a headphone bubble at the edge), what a chapter without audio
-// says, the long-press menu, and "flag this line". All in the reader's theme. The rules
-// are in listen.ts; the one player is player.ts.
+// Listening inside the reader, its controls (R2a): the listening bar under the page (it opens
+// the player, Player.tsx), the floating window shown once the user reads away from the voice
+// (shrinking to a headphone bubble at the edge), what a chapter without audio says, the
+// long-press menu, "flag this line", and the player's own small sheets (speed, sleep timer).
+// All in the colours they are given. The rules are in listen.ts; the one player is player.ts.
 import { useEffect, useRef, useState } from "react";
-import { PanResponder, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View } from "react-native";
+import { ActivityIndicator, PanResponder, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View } from "react-native";
 
 import { api, HttpError } from "../api";
 import { clock, speakerName } from "../format";
-import { minSec, SLEEP_MINUTES, sleepLeft, tagColour, type Sleep, type SleepChoice } from "../follow";
+import { minSec, SLEEP_MINUTES, sleepLeft, type Sleep, type SleepChoice } from "../follow";
 import { useI18n } from "../i18n";
+import { Icon } from "../icon";
 import {
   alongEdge,
   analysisCost,
@@ -34,280 +35,225 @@ import {
   followEvent,
   getPlayerState,
   markPending,
-  nextLine,
-  openNeighbour,
-  pause,
-  previousLine,
   seekBy,
-  seekTo,
   setRate,
   setSleep,
-  stopHere,
   toggle,
-  usePlayer,
   usePlayerWith,
   type Held,
   type PlayerState,
 } from "../player";
-import { font } from "../theme";
+import { font, radius, semibold, size, TOUCH } from "../theme";
+import { NARRATOR_ID } from "../tokens";
 import type { Book, Lines, Run, Unit } from "../types";
-import { Chip, Sheet, Slider, tone, ui, type Look } from "./readerUi";
+import { Avatar } from "../ui";
+import { useLate } from "../useLate";
+import { Chip, MenuRow, RoundButton, Sheet, Slider, Small, ui, type Look } from "./readerUi";
 
-// --- drawn marks -----------------------------------------------------------------------------
+/** Small text beside fixed parts grows with the phone's text only this far. */
+const CAP = 1.3;
 
-/** A headphone, drawn: the system fonts are not sure to have one. */
-export function Headphone({ colour, size = 20 }: { colour: string; size?: number }) {
-  const band = Math.max(1.5, size * 0.09);
-  return (
-    <View style={{ width: size, height: size }}>
-      <View
-        style={{
-          position: "absolute",
-          left: size * 0.12,
-          right: size * 0.12,
-          top: size * 0.1,
-          height: size * 0.62,
-          borderTopLeftRadius: size * 0.4,
-          borderTopRightRadius: size * 0.4,
-          borderWidth: band,
-          borderBottomWidth: 0,
-          borderColor: colour,
-        }}
-      />
-      <View style={[draw.cup, { left: size * 0.06, width: size * 0.26, height: size * 0.4, backgroundColor: colour }]} />
-      <View style={[draw.cup, { right: size * 0.06, width: size * 0.26, height: size * 0.4, backgroundColor: colour }]} />
-    </View>
-  );
-}
-
-const RING_DOTS = 20;
-
-/** How far through the chapter, as a ring of dots: only this redraws twice a second. */
-function Ring({ look, size = 22 }: { look: Look; size?: number }) {
-  const { t } = useI18n();
-  const p = usePlayerWith(ringOf);
-  const done = Math.round(p * RING_DOTS);
-  const r = size / 2 - 2;
-  return (
-    <View
-      accessible
-      accessibilityLabel={t("listenRing", { n: Math.round(p * 100) })}
-      style={{ width: size, height: size }}
-    >
-      {Array.from({ length: RING_DOTS }, (_, k) => {
-        const a = (k / RING_DOTS) * 2 * Math.PI - Math.PI / 2;
-        return (
-          <View
-            key={k}
-            style={[
-              draw.dot,
-              {
-                left: size / 2 + r * Math.cos(a) - 1.5,
-                top: size / 2 + r * Math.sin(a) - 1.5,
-                backgroundColor: k < done ? look.accent : look.rule,
-              },
-            ]}
-          />
-        );
-      })}
-    </View>
-  );
-}
+// --- the listening bar -----------------------------------------------------------------------
 
 // Picks for usePlayerWith: module-level, so they stay the same functions.
-const ringOf = (s: PlayerState) => {
+const percentOf = (s: PlayerState) => {
   const d = s.duration || s.now?.lines.seconds || 0;
-  return d > 0 ? Math.round(Math.min(1, s.currentTime / d) * RING_DOTS) / RING_DOTS : 0;
+  return d > 0 ? Math.round(Math.min(1, s.currentTime / d) * 100) : 0;
 };
+const placeOf = (s: PlayerState) => `${clock(s.currentTime)} / ${clock(s.duration || s.now?.lines.seconds || 0)}`;
 const playingOf = (s: PlayerState) => s.playing;
 
-// --- the listen bar ------------------------------------------------------------------------------
+/** The bar's height with the room around it: the page above is that much shorter while it shows. */
+export const LISTEN_BAR = 92;
 
-type BarProps = {
+const loadingOf = (s: PlayerState) => s.loading && s.now !== null;
+
+/** Play or pause on a disc of the accent, with a wait shown while the audio is on its way. */
+export function PlayButton(props: {
   look: Look;
-  /** This book is loaded: its speaker now. Another book: its title, and going to it. */
-  other: { id: string; title: string } | null;
-  speaker: string; // the speaker's name of what is read now; "" none
-  loaded: boolean; // a chapter is loaded (not only one waited for)
-  onOpen: () => void;
-  onGoTo: (id: string) => void;
-};
-
-/** In the page's bottom row: play or pause, who speaks now, and the chapter's progress. */
-export function ListenBar({ look, other, speaker, loaded, onOpen, onGoTo }: BarProps) {
+  playing: boolean;
+  drawn: number;
+  disabled?: boolean;
+  /** The chapter itself is still being opened: nothing is loaded yet. */
+  opening?: boolean;
+  onPress: () => void;
+}) {
+  const { look, playing, drawn, disabled, opening, onPress } = props;
   const { t } = useI18n();
-  const playing = usePlayerWith(playingOf);
-  const button = (
+  const waiting = useLate(usePlayerWith(loadingOf) || Boolean(opening), 400); // a short one is not worth a flicker
+  return (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={playing ? t("playPause") : t("playPlay")}
-      disabled={!loaded}
-      onPress={toggle}
-      hitSlop={8}
+      accessibilityState={{ disabled: Boolean(disabled), busy: waiting }}
+      disabled={disabled}
+      onPress={onPress}
       style={({ pressed }) => [
-        bar.play,
-        { backgroundColor: look.wash },
+        bar.disc,
+        { width: drawn, height: drawn, borderRadius: drawn / 2, backgroundColor: look.fill },
         pressed && ui.pressed,
-        !loaded && ui.disabled,
+        disabled && ui.disabled,
       ]}
     >
-      <Text style={[bar.playText, { color: look.accent }]}>{playing ? "❚❚" : "▶"}</Text>
+      {waiting ? (
+        <ActivityIndicator color={look.onFill} />
+      ) : (
+        <Icon name={playing ? "pause" : "play"} colour={look.onFill} size={Math.round(drawn * 0.46)} />
+      )}
     </Pressable>
   );
+}
+
+type BarProps = {
+  look: Look;
+  /** Another book is loaded: its title, and going to it. */
+  other: { id: string; title: string } | null;
+  speaker: { id: string; name: string } | null; // of what is read now
+  loaded: boolean; // a chapter is loaded (not only one waited for)
+  onOpen: () => void;
+  onGoTo: (id: string) => void;
+  onDisplay: () => void;
+};
+
+/** Under the page: who speaks now, where in the chapter, back 15 seconds, play or pause, and the display settings. */
+export function ListenBar({ look, other, speaker, loaded, onOpen, onGoTo, onDisplay }: BarProps) {
+  const { t } = useI18n();
+  const playing = usePlayerWith(playingOf);
+  const box = [bar.box, { backgroundColor: look.surface, borderColor: look.edge, shadowColor: look.shadow }];
+  const play = <PlayButton look={look} playing={playing} drawn={46} disabled={!loaded} onPress={toggle} />;
   if (other)
     return (
-      <View style={bar.row}>
-        {button}
-        <Text numberOfLines={1} style={[bar.text, ui.grow, { color: look.muted }]}>
-          {t("listenOther", { title: other.title })}
-        </Text>
-        <Pressable accessibilityRole="button" onPress={() => onGoTo(other.id)} hitSlop={8}>
-          <Text style={[bar.text, bar.link, { color: look.accent }]}>{t("listenGoTo")} ›</Text>
-        </Pressable>
+      <View style={[box, bar.alone]}>
+        <View style={bar.row}>
+          <Text numberOfLines={2} maxFontSizeMultiplier={CAP} style={[bar.name, ui.grow, { fontFamily: look.face, fontWeight: semibold(look.face), color: look.ink }]}>
+            {t("listenOther", { title: other.title })}
+          </Text>
+          <Chip look={look} label={t("listenGoTo")} onPress={() => onGoTo(other.id)} />
+          {play}
+        </View>
       </View>
     );
+  const name = speaker?.name ?? (loaded ? t("narrator") : t("miniWaiting"));
   return (
-    <View style={bar.row}>
-      {button}
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={t("listenControls")}
-        onPress={onOpen}
-        hitSlop={6}
-        style={({ pressed }) => [bar.open, pressed && ui.pressed]}
-      >
-        <Text numberOfLines={1} style={[bar.text, ui.grow, { color: look.muted }]}>
-          {speaker}
-        </Text>
-        {loaded ? <Ring look={look} /> : null}
-      </Pressable>
+    <View style={box}>
+      <View style={bar.row}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`${name}. ${t("listenControls")}`}
+          onPress={onOpen}
+          disabled={!loaded}
+          style={({ pressed }) => [bar.open, pressed && ui.pressed]}
+        >
+          {loaded ? <Avatar id={speaker?.id ?? NARRATOR_ID} name={name} dark={look.dark} /> : null}
+          <View style={ui.grow}>
+            <Text numberOfLines={1} maxFontSizeMultiplier={CAP} style={[bar.name, { fontFamily: look.face, fontWeight: semibold(look.face), color: look.ink }]}>
+              {name}
+            </Text>
+            {loaded ? <Time look={look} /> : null}
+          </View>
+        </Pressable>
+        {loaded ? <JumpButton look={look} side={-1} /> : null}
+        {play}
+        <RoundButton look={look} icon="text" label={t("readSettings")} colour={look.muted} onPress={onDisplay} />
+      </View>
+      {loaded ? <Along look={look} /> : <View style={bar.track} />}
     </View>
   );
 }
 
-// --- the listen panel ---------------------------------------------------------------------------
-
-type PanelProps = {
-  look: Look;
-  lines: Lines | null;
-  run: Run | null; // the line being read
-  onFlag: (run: Run) => void;
-  onClose: () => void;
-};
-
-/**
- * Every control of the player, over the reader: the place in the chapter, a step back or
- * on, the line before or after, the chapter before or after, the speed, the sleep timer,
- * where the audio comes from, flagging the line being read, and stopping.
- */
-export function ListenPanel({ look, lines, run, onFlag, onClose }: PanelProps) {
-  const { t, lang } = useI18n();
-  const nav = useNav();
-  const p = usePlayer();
-  const [drag, setDrag] = useState<number | null>(null);
-  const [speed, setSpeed] = useState<number | null>(null);
-  const [error, setError] = useState("");
-  const now = p.now;
-  if (!now) return null;
-  const duration = p.duration || now.lines.seconds || 0;
-  const time = drag !== null ? drag * duration : p.currentTime;
-  const rate = speed !== null ? rateAt(speed) : p.rate;
-  const go = async (side: "prev" | "next") => {
-    setError("");
-    try {
-      await openNeighbour(side, { autoplay: p.playing });
-    } catch (err) {
-      if (isUnauthorised(err)) nav.unpaired();
-      else setError(errorText(lang, err));
-    }
-  };
-  const key = (label: string, onPress: () => void, shown?: string, on?: boolean) => (
-    <Chip look={look} label={label} shown={shown} on={on} onPress={onPress} style={panel.key} />
-  );
+/** Only these two redraw with the time. */
+function Time({ look }: { look: Look }) {
+  const text = usePlayerWith(placeOf);
   return (
-    <Sheet look={look} title={now.title} onClose={onClose}>
-      <ScrollView style={panel.body} contentContainerStyle={panel.list}>
-        <Text numberOfLines={1} style={[ui.small, { color: look.muted }]}>
-          {now.book.title} · {now.source === "local" ? t("playLocal") : t("playStream")}
+    <Text numberOfLines={1} maxFontSizeMultiplier={CAP} style={[ui.number, { color: look.muted }]}>
+      {text}
+    </Text>
+  );
+}
+
+function Along({ look }: { look: Look }) {
+  const { t } = useI18n();
+  const percent = usePlayerWith(percentOf);
+  return (
+    <View accessible accessibilityLabel={t("listenRing", { n: percent })} style={[bar.track, { backgroundColor: look.control }]}>
+      <View style={[bar.fill, { width: `${percent}%`, backgroundColor: look.fill }]} />
+    </View>
+  );
+}
+
+/** The round arrow with its 15 in it. The control around it carries the label. */
+export function JumpIcon({ side, colour, size: drawn }: { side: -1 | 1; colour: string; size: number }) {
+  return (
+    <View pointerEvents="none">
+      <Icon name={side < 0 ? "jumpBack" : "jumpOn"} colour={colour} size={drawn} weight={1.6} />
+      <View style={[StyleSheet.absoluteFill, bar.inArrow]}>
+        <Text allowFontScaling={false} style={{ fontFamily: font.mono, fontWeight: semibold(font.mono), fontSize: Math.round(drawn * 0.3), color: colour }}>
+          15
         </Text>
-        {lines?.pending ? <Text style={[ui.small, { color: look.muted }]}>{t("playPending")}</Text> : null}
-        <Slider
-          look={look}
-          label={t("playSeek")}
-          text={`${clock(time)} / ${clock(duration)}`}
-          value={duration > 0 ? time / duration : 0}
-          step={duration > 0 ? 15 / duration : 0.01}
-          onDrag={setDrag}
-          onPick={(f) => seekTo(f * duration)}
-        />
-        <View style={panel.times}>
-          <Text style={[ui.small, { color: look.muted }]}>{clock(time)}</Text>
-          <Text style={[ui.small, { color: look.muted }]}>{clock(duration)}</Text>
-        </View>
-        <View style={panel.row}>
-          {key(t("playPrevSentence"), previousLine, "|‹")}
-          {key(t("playBack15"), () => seekBy(-15))}
-          {key(p.playing ? t("playPause") : t("playPlay"), toggle, p.playing ? "❚❚" : "▶", true)}
-          {key(t("playFwd15"), () => seekBy(15))}
-          {key(t("playNextSentence"), nextLine, "›|")}
-        </View>
-        <View style={panel.row}>
-          <Chip look={look} label={t("playPrev")} onPress={() => go("prev")} style={ui.grow} />
-          <Chip look={look} label={t("playNext")} onPress={() => go("next")} style={ui.grow} />
-        </View>
-        <View style={panel.speed}>
-          <Text style={[panel.label, { color: look.muted }]}>{t("playSpeed")}</Text>
-          <View style={ui.grow}>
-            <Slider
-              look={look}
-              label={t("playSpeed")}
-              text={rateText(rate)}
-              value={rateFraction(rate)}
-              step={RATE_STEP / (RATE_MAX - RATE_MIN)}
-              onDrag={setSpeed}
-              onPick={(f) => setRate(rateAt(f))}
-            />
-          </View>
-          {/* The value, which is also the way back to normal speed. */}
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={`${rateText(rate)}. ${t("listenRateReset")}`}
-            onPress={() => setRate(1)}
-            hitSlop={8}
-            style={panel.rate}
-          >
-            <Text style={[panel.rateText, { color: rate === 1 ? look.ink : look.accent }]}>{rateText(rate)}</Text>
-          </Pressable>
-        </View>
-        <SleepChoices look={look} sleep={p.sleep} />
-        <View style={panel.row}>
-          {!now.offline && run ? (
-            <Chip
-              look={look}
-              label={t("playFlag")}
-              onPress={() => {
-                pause();
-                onFlag(run);
-              }}
-            />
-          ) : null}
+      </View>
+    </View>
+  );
+}
+
+/** Fifteen seconds back or on: the round arrow with the number in it. */
+export function JumpButton({ look, side, drawn = 30, disabled }: { look: Look; side: -1 | 1; drawn?: number; disabled?: boolean }) {
+  const { t } = useI18n();
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={t(side < 0 ? "playBack15" : "playFwd15")}
+      disabled={disabled}
+      onPress={() => seekBy(15 * side)}
+      style={({ pressed }) => [ui.round, pressed && ui.pressed, disabled && ui.disabled]}
+    >
+      <JumpIcon side={side} colour={look.ink} size={drawn} />
+    </Pressable>
+  );
+}
+
+// --- the player's sheets -----------------------------------------------------------------------
+
+const RATES = [0.75, 1, 1.25, 1.5, 1.75, 2];
+
+/** The speed: a slider in steps of 0.05, and the speeds most used. */
+export function SpeedSheet({ look, onClose }: { look: Look; onClose: () => void }) {
+  const { t } = useI18n();
+  const set = usePlayerWith((s: PlayerState) => s.rate);
+  const [drag, setDrag] = useState<number | null>(null);
+  const rate = drag !== null ? rateAt(drag) : set;
+  return (
+    <Sheet look={look} title={t("playSpeed")} onClose={onClose}>
+      <Text style={[sheet.rate, { color: look.ink }]}>{rateText(rate)}</Text>
+      <Slider
+        look={look}
+        label={t("playSpeed")}
+        text={rateText(rate)}
+        value={drag ?? rateFraction(rate)}
+        step={RATE_STEP / (RATE_MAX - RATE_MIN)}
+        onDrag={setDrag}
+        onPick={(f) => setRate(rateAt(f))}
+      />
+      <View style={ui.chips}>
+        {RATES.map((r) => (
           <Chip
+            key={r}
             look={look}
-            label={t("listenStop")}
-            onPress={() => {
-              stopHere().catch(() => {});
-              onClose();
-            }}
+            label={r === 1 && rate !== 1 ? `${rateText(r)}. ${t("listenRateReset")}` : rateText(r)}
+            shown={rateText(r)}
+            on={rate === r}
+            onPress={() => setRate(r)}
+            style={sheet.speed}
           />
-        </View>
-        {error ? <Text style={[ui.small, { color: look.warn }]}>{error}</Text> : null}
-      </ScrollView>
+        ))}
+      </View>
     </Sheet>
   );
 }
 
-function SleepChoices({ look, sleep }: { look: Look; sleep: Sleep }) {
+/** The sleep timer: off, so many minutes, or the end of the chapter. */
+export function SleepSheet({ look, onClose }: { look: Look; onClose: () => void }) {
   const { t } = useI18n();
+  const sleep = usePlayerWith((s: PlayerState) => s.sleep);
   const choices: { choice: SleepChoice; label: string; on: boolean }[] = [
     { choice: "off", label: t("sleepOff"), on: sleep.kind === "off" },
     ...SLEEP_MINUTES.map((n) => ({
@@ -317,22 +263,33 @@ function SleepChoices({ look, sleep }: { look: Look; sleep: Sleep }) {
     })),
     { choice: "chapter", label: t("sleepChapterEnd"), on: sleep.kind === "chapter" },
   ];
+  const left = useSleepLeft(sleep);
   return (
-    <View style={panel.sleep}>
-      <Text style={[panel.label, { color: look.muted }]}>{t("playSleep")}</Text>
-      <View style={panel.choices}>
-        {choices.map(({ choice, label, on }) => (
-          <Chip key={String(choice)} look={look} label={label} on={on} onPress={() => setSleep(choice)} />
+    <Sheet look={look} title={t("playSleep")} onClose={onClose}>
+      {sleep.kind === "off" ? null : (
+        <Small look={look}>{sleep.kind === "chapter" ? t("sleepAtChapterEnd") : t("sleepLeft", { time: left })}</Small>
+      )}
+      <ScrollView style={sheet.body}>
+        {choices.map(({ choice, label, on }, i) => (
+          <MenuRow
+            key={String(choice)}
+            look={look}
+            label={label}
+            on={on}
+            last={i === choices.length - 1}
+            onPress={() => {
+              setSleep(choice);
+              onClose();
+            }}
+          />
         ))}
-      </View>
-      <SleepNote look={look} sleep={sleep} />
-    </View>
+      </ScrollView>
+    </Sheet>
   );
 }
 
-/** What the sleep timer is doing, counting down while it is timed. */
-function SleepNote({ look, sleep }: { look: Look; sleep: Sleep }) {
-  const { t } = useI18n();
+/** What a timed sleep has left, counting down; "" when it is not timed. */
+export function useSleepLeft(sleep: Sleep): string {
   const [, redraw] = useState(0);
   useEffect(() => {
     if (sleep.kind !== "time") return;
@@ -342,14 +299,7 @@ function SleepNote({ look, sleep }: { look: Look; sleep: Sleep }) {
     }, 1000);
     return () => clearInterval(timer);
   }, [sleep]);
-  if (sleep.kind === "off") return null;
-  return (
-    <Text style={[ui.small, { color: look.muted }]}>
-      {sleep.kind === "chapter"
-        ? t("sleepAtChapterEnd")
-        : t("sleepLeft", { time: minSec(sleepLeft(sleep, Date.now())) })}
-    </Text>
-  );
+  return sleep.kind === "time" ? minSec(sleepLeft(sleep, Date.now())) : "";
 }
 
 // --- the floating window ------------------------------------------------------------------------
@@ -360,6 +310,7 @@ type FloatProps = {
   look: Look;
   book: string;
   state: Extract<Follow, { mode: "away" }>;
+  low: number; // how much of the bottom the rows under the page take
   onBack: () => void; // back to the voice
   onHere: () => void; // listen from this page
 };
@@ -370,15 +321,15 @@ type FloatProps = {
  * shrinks to a headphone bubble at the edge, which can be dragged along it and opens it
  * again when tapped. It takes no touches outside itself.
  */
-export function FloatWindow({ look, book, state, onBack, onHere }: FloatProps) {
+export function FloatWindow({ look, book, state, low, onBack, onHere }: FloatProps) {
   const { t } = useI18n();
   const { height, width } = useWindowDimensions();
   const [spot, setSpot] = useState({ edge: "right" as "left" | "right", y: Math.round(height * 0.55) });
   const [moving, setMoving] = useState<{ x: number; y: number } | null>(null);
   const from = useRef(spot);
   from.current = spot;
-  const limits = useRef({ min: 60, max: height - 160, width });
-  limits.current = { min: 60, max: height - 160, width };
+  const limits = useRef({ min: 60, max: height - 120 - low, width });
+  limits.current = { min: 60, max: height - 120 - low, width };
 
   // Open: shrinks when its time is up (counted again from each reading move).
   useEffect(() => {
@@ -431,19 +382,19 @@ export function FloatWindow({ look, book, state, onBack, onHere }: FloatProps) {
           accessibilityRole="button"
           accessibilityLabel={t("floatBubble")}
           onAccessibilityTap={() => followEvent(book, "bubble")}
-          style={[float.bubble, place, { backgroundColor: look.paper, borderColor: look.rule }]}
+          style={[float.bubble, place, { backgroundColor: look.surface, borderColor: look.edge, shadowColor: look.shadow }]}
           {...pan.panHandlers}
         >
-          <Headphone colour={look.accent} size={22} />
+          <Icon name="listen" colour={look.accent} size={22} />
         </View>
       </View>
     );
   }
   return (
-    <View pointerEvents="box-none" style={[StyleSheet.absoluteFill, float.holder]}>
-      <View style={[float.window, { backgroundColor: look.paper, borderColor: look.rule, shadowColor: look.ink }]}>
-        <Headphone colour={look.accent} size={18} />
-        <Chip look={look} on label={t("floatBack")} onPress={onBack} style={ui.grow} />
+    <View pointerEvents="box-none" style={[StyleSheet.absoluteFill, float.holder, { paddingBottom: low + 8 }]}>
+      <View style={[float.window, { backgroundColor: look.surface, borderColor: look.edge, shadowColor: look.shadow }]}>
+        <Icon name="listen" colour={look.accent} size={20} />
+        <Chip look={look} main label={t("floatBack")} onPress={onBack} style={ui.grow} />
         <Chip look={look} label={t("listenHere")} onPress={onHere} style={ui.grow} />
       </View>
     </View>
@@ -458,13 +409,15 @@ type CardProps = {
   name: string; // the chapter's name
   book: Book | null; // the laptop's details: the cost of an analysis
   onStudio: () => void;
+  /** Part of a page (the player), not floating over one. */
+  flat?: boolean;
 };
 
 /**
  * Playing stopped before a chapter without audio: why, and what can be done about it,
  * by its state. While it is being rendered it waits, and goes on by itself.
  */
-export function AudioCard({ look, held, name, book, onStudio }: CardProps) {
+export function AudioCard({ look, held, name, book, onStudio, flat }: CardProps) {
   const { t, lang } = useI18n();
   const nav = useNav();
   const [error, setError] = useState("");
@@ -502,24 +455,22 @@ export function AudioCard({ look, held, name, book, onStudio }: CardProps) {
                   : t("audioUnrendered", { name });
   const cost = st.kind === "unanalysed" && book ? analysisCost(book.chapters, bookModel(book.attribution)) : null;
   return (
-    <View style={[card.box, { backgroundColor: look.paper, borderColor: look.rule }]}>
-      <Text accessibilityLiveRegion="polite" style={[card.text, { color: look.ink }]}>
+    <View style={[card.box, !flat && lifted, { backgroundColor: look.surface, borderColor: look.edge, shadowColor: look.shadow }]}>
+      <Text accessibilityLiveRegion="polite" style={[card.text, { fontFamily: look.face, color: look.ink }]}>
         {message}
       </Text>
       {cost && cost.peak > 0 ? (
-        <Text style={[ui.small, { color: look.muted }]}>
-          {estimateText(t, cost)}
-        </Text>
+        <Small look={look}>{estimateText(t, cost)}</Small>
       ) : null}
       {cost && book?.attribution.other_model ? (
         // Not the one now chosen: say so.
-        <Text style={[ui.small, { color: look.muted }]}>{modelLine(t, bookModel(book.attribution))}</Text>
+        <Small look={look}>{modelLine(t, bookModel(book.attribution))}</Small>
       ) : null}
       <View style={card.row}>
         {st.kind === "unrendered" && st.offer ? (
           <Chip
             look={look}
-            on
+            main
             disabled={busy}
             label={t("renderNext")}
             onPress={() => post(`/api/books/${id}/chapters/${held.index}/render-next`)}
@@ -528,16 +479,16 @@ export function AudioCard({ look, held, name, book, onStudio }: CardProps) {
         {st.kind === "unanalysed" ? (
           <Chip
             look={look}
-            on
+            main
             disabled={busy}
             label={t("attribStart")}
             onPress={() => post(`/api/books/${id}/attribution`, { action: "start", chapters: null, offpeak: false })}
           />
         ) : null}
-        {st.kind === "approval" ? <Chip look={look} on label={t("audioStudio")} onPress={onStudio} /> : null}
+        {st.kind === "approval" ? <Chip look={look} main label={t("audioStudio")} onPress={onStudio} /> : null}
         <Chip look={look} label={t("audioClose")} onPress={dropHeld} />
       </View>
-      {error ? <Text style={[ui.small, { color: look.warn }]}>{error}</Text> : null}
+      {error ? <Small look={look} warn live>{error}</Small> : null}
     </View>
   );
 }
@@ -563,177 +514,178 @@ export function HoldMenu(props: HoldProps) {
   const { t } = useI18n();
   return (
     <Sheet look={look} onClose={onClose}>
-      <Text numberOfLines={2} style={[hold.excerpt, { color: look.muted }]}>
+      <Text numberOfLines={2} style={[sheet.excerpt, { color: look.muted }]}>
         {excerpt}
       </Text>
-      <View style={card.row}>
-        {canListen ? <Chip look={look} on label={t("listenFromHere")} onPress={onListen} /> : null}
-        <Chip
+      <ScrollView style={sheet.body}>
+        {canListen ? <MenuRow look={look} icon="listen" label={t("listenFromHere")} onPress={onListen} /> : null}
+        <MenuRow
           look={look}
+          icon={marked ? "bookmarked" : "bookmark"}
           label={marked ? t("readBookmarkRemove") : t("holdBookmark")}
-          on={marked}
           onPress={onMark}
         />
-        <Chip look={look} label={t("holdCopy")} onPress={onCopy} />
-        {canFlag ? <Chip look={look} label={t("playFlag")} onPress={onFlag} /> : null}
-      </View>
+        <MenuRow look={look} icon="copy" label={t("holdCopy")} last={!canFlag} onPress={onCopy} />
+        {canFlag ? <MenuRow look={look} icon="flag" label={t("playFlag")} last onPress={onFlag} /> : null}
+      </ScrollView>
     </Sheet>
   );
 }
 
 // --- flagging a line ------------------------------------------------------------------------------
 
-type FlagProps = { look: Look; book: string; chapter: number; lines: Lines; run: Run; onClose: () => void };
+/** The line as it was when it was chosen: the voice may go on into the next chapter meanwhile. */
+export type Flagged = { run: Run; chapter: number; lines: Lines };
+type FlagProps = { look: Look; book: string; flagged: Flagged; onClose: () => void };
 
 /** Something wrong with a line: record it again, or give a quote to another speaker. */
-export function FlagSheet({ look, book, chapter, lines, run, onClose }: FlagProps) {
+export function FlagSheet({ look, book, flagged: { run, chapter, lines }, onClose }: FlagProps) {
   const { t, lang } = useI18n();
   const nav = useNav();
   const [done, setDone] = useState(false);
+  const [busy, setBusy] = useState(false); // each request makes a new take
   const [error, setError] = useState("");
   const [choosing, setChoosing] = useState<Unit | null>(null);
   const units = run.units.filter((u) => u.kind !== "narration" || u.fixed);
 
   async function send(body: { unit: string; speaker?: string }) {
     setError("");
+    setBusy(true);
     try {
       await api(`/api/books/${book}/chapters/${chapter}/flag`, { method: "POST", body });
       setDone(true);
-      markPending();
+      markPending(book, chapter);
     } catch (err) {
       if (isUnauthorised(err)) nav.unpaired();
       else setError(errorText(lang, err));
+    } finally {
+      setBusy(false);
     }
   }
 
   return (
     <Sheet look={look} title={t("flagTitle")} onClose={onClose}>
-      <ScrollView style={panel.body} contentContainerStyle={panel.list}>
-        <Text style={[hold.excerpt, { color: look.ink }]}>{run.text}</Text>
-        {choosing ? (
-          <View style={panel.choices}>
-            {["narrator", ...lines.speakers].map((sid) => (
-              <Chip
-                key={sid}
+      <ScrollView style={sheet.body} contentContainerStyle={sheet.list}>
+        <Text style={[sheet.excerpt, { color: look.ink }]}>{run.text}</Text>
+        <View>
+          {choosing ? (
+            <>
+              {[NARRATOR_ID, ...lines.speakers].map((sid) => {
+                const name = speakerName(lines, sid, t("narrator"));
+                return (
+                  <MenuRow
+                    key={sid}
+                    look={look}
+                    before={<Avatar id={sid} name={name} size={30} dark={look.dark} />}
+                    label={name}
+                    on={sid === choosing.speaker}
+                    onPress={async () => {
+                      const unit = choosing;
+                      setChoosing(null);
+                      await send({ unit: unit.key, speaker: sid });
+                    }}
+                  />
+                );
+              })}
+              <MenuRow look={look} icon="back" label={t("cancel")} last onPress={() => setChoosing(null)} />
+            </>
+          ) : (
+            <>
+              <MenuRow
                 look={look}
-                label={speakerName(lines, sid, t("narrator"))}
-                on={sid === choosing.speaker}
-                onPress={async () => {
-                  const unit = choosing;
-                  setChoosing(null);
-                  await send({ unit: unit.key, speaker: sid });
-                }}
+                icon="refresh"
+                disabled={done || busy}
+                label={t("flagRetake")}
+                last={units.length === 0}
+                onPress={() => send({ unit: run.key })}
               />
-            ))}
-            <Chip look={look} label={t("cancel")} onPress={() => setChoosing(null)} />
-          </View>
-        ) : (
-          <View style={panel.choices}>
-            <Chip look={look} on disabled={done} label={t("flagRetake")} onPress={() => send({ unit: run.key })} />
-            {units.map((u) => (
-              <Chip
-                key={u.key}
-                look={look}
-                disabled={done}
-                label={`${t("flagSpeaker")} ${speakerName(lines, u.speaker, t("narrator"))} ›`}
-                onPress={() => setChoosing(u)}
-              />
-            ))}
-          </View>
-        )}
-        {done ? <Text style={[ui.small, { color: look.muted }]}>{t("flagDone")}</Text> : null}
-        {error ? <Text style={[ui.small, { color: look.warn }]}>{error}</Text> : null}
+              {units.map((u, i) => {
+                const name = speakerName(lines, u.speaker, t("narrator"));
+                return (
+                  <MenuRow
+                    key={u.key}
+                    look={look}
+                    before={<Avatar id={u.speaker} name={name} size={30} dark={look.dark} />}
+                    more
+                    disabled={done || busy}
+                    label={`${t("flagSpeaker")} ${name}`}
+                    last={i === units.length - 1}
+                    onPress={() => setChoosing(u)}
+                  />
+                );
+              })}
+            </>
+          )}
+        </View>
+        {done ? <Small look={look} live>{t("flagDone")}</Small> : null}
+        {error ? <Small look={look} warn live>{error}</Small> : null}
       </ScrollView>
     </Sheet>
   );
 }
 
-// --- colours of the mark ----------------------------------------------------------------------------
-
-/**
- * The backgrounds of marked text: the sentence being read, and the rest of its line,
- * lighter. With speaker colours on, a character's lines are washed in that speaker's
- * colour (the narrator keeps the reader's accent). Only backgrounds: the layout stays.
- */
-export function markColours(look: Look, speaker: string, speakerColours: boolean): { line: string; now: string } {
-  const hue = speakerColours && speaker && speaker !== "narrator" ? tagColour(speaker).ink : look.accent;
-  return { line: tone(hue, look.dark ? 0.12 : 0.07), now: tone(hue, look.dark ? 0.28 : 0.17) };
-}
-
-const draw = StyleSheet.create({
-  cup: { position: "absolute", bottom: 0, borderRadius: 3 },
-  dot: { position: "absolute", width: 3, height: 3, borderRadius: 1.5 },
-});
+const lifted = { elevation: 6, shadowOpacity: 0.14, shadowRadius: 16, shadowOffset: { width: 0, height: 4 } };
 
 const bar = StyleSheet.create({
-  row: { flex: 1, flexDirection: "row", alignItems: "center", gap: 10, minHeight: 24 },
-  play: { width: 28, height: 24, borderRadius: 12, alignItems: "center", justifyContent: "center" },
-  playText: { fontFamily: font.mono, fontSize: 11, lineHeight: 14 },
-  open: { flex: 1, flexDirection: "row", alignItems: "center", gap: 10, minHeight: 24 },
-  text: { fontFamily: font.mono, fontSize: 11, lineHeight: 16 },
-  link: { textDecorationLine: "underline" },
+  // Its height is fixed (LISTEN_BAR with the margins): a new speaker or a longer time never
+  // changes the page's room.
+  box: {
+    height: LISTEN_BAR - 10,
+    marginHorizontal: 12,
+    marginTop: 2,
+    marginBottom: 8,
+    paddingHorizontal: 12,
+    paddingTop: 10,
+    paddingBottom: 11,
+    justifyContent: "space-between",
+    borderRadius: radius.surface,
+    borderWidth: 1,
+    ...lifted,
+  },
+  alone: { justifyContent: "center" }, // no progress under the row
+  row: { flexDirection: "row", alignItems: "center", gap: 6, minHeight: 46 },
+  open: { flex: 1, minHeight: TOUCH, flexDirection: "row", alignItems: "center", gap: 10 },
+  name: { fontSize: size.control, lineHeight: 19 },
+  track: { height: 3, borderRadius: radius.pill, overflow: "hidden" },
+  fill: { height: 3, borderRadius: radius.pill },
+  inArrow: { alignItems: "center", justifyContent: "center", paddingTop: 1 },
+  disc: { alignItems: "center", justifyContent: "center" },
 });
 
-const panel = StyleSheet.create({
+const sheet = StyleSheet.create({
   body: { flexGrow: 0, flexShrink: 1 },
   list: { gap: 10 },
-  times: { flexDirection: "row", justifyContent: "space-between", marginTop: -6 },
-  row: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
-  key: { flexGrow: 1, minWidth: 52, paddingHorizontal: 8 },
-  speed: { flexDirection: "row", alignItems: "center", gap: 10 },
-  label: { width: 64, fontFamily: font.mono, fontSize: 12 },
-  rate: { minWidth: 56, minHeight: 40, alignItems: "center", justifyContent: "center" },
-  rateText: { fontFamily: font.mono, fontSize: 14 },
-  sleep: { gap: 8 },
-  choices: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
+  speed: { flexGrow: 1, flexBasis: "28%" }, // three in a row
+  rate: { alignSelf: "center", fontFamily: font.mono, fontVariant: ["tabular-nums"], fontWeight: semibold(font.mono), fontSize: size.h1, lineHeight: 36 },
+  excerpt: { fontSize: size.body, lineHeight: 23 },
 });
 
 const float = StyleSheet.create({
-  holder: { justifyContent: "flex-end", paddingBottom: 56, paddingHorizontal: 12 },
+  holder: { justifyContent: "flex-end", paddingHorizontal: 12 },
   window: {
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
     padding: 8,
     paddingLeft: 12,
-    borderRadius: 14,
-    borderWidth: StyleSheet.hairlineWidth,
-    shadowOpacity: 0.18,
-    shadowRadius: 8,
-    shadowOffset: { width: 0, height: 2 },
-    elevation: 6,
+    borderRadius: radius.panel,
+    borderWidth: 1,
+    ...lifted,
   },
   bubble: {
     position: "absolute",
     width: BUBBLE,
     height: BUBBLE,
     borderRadius: BUBBLE / 2,
-    borderWidth: StyleSheet.hairlineWidth,
+    borderWidth: 1,
     alignItems: "center",
     justifyContent: "center",
-    elevation: 6,
-    shadowOpacity: 0.18,
-    shadowRadius: 6,
-    shadowOffset: { width: 0, height: 2 },
+    ...lifted,
   },
 });
 
 const card = StyleSheet.create({
-  box: {
-    marginHorizontal: 12,
-    padding: 14,
-    gap: 8,
-    borderRadius: 14,
-    borderWidth: StyleSheet.hairlineWidth,
-    elevation: 6,
-    shadowOpacity: 0.18,
-    shadowRadius: 8,
-    shadowOffset: { width: 0, height: 2 },
-  },
-  text: { fontFamily: font.mono, fontSize: 13, lineHeight: 20 },
+  box: { marginHorizontal: 12, padding: 16, gap: 10, borderRadius: radius.surface, borderWidth: 1 },
+  text: { fontSize: size.body, lineHeight: 23 },
   row: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
-});
-
-const hold = StyleSheet.create({
-  excerpt: { fontSize: 15, lineHeight: 22 },
 });

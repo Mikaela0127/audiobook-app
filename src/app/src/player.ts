@@ -123,6 +123,9 @@ let chapterTitle: (c: Chapter) => string = (c) => c.title;
 // `done`: settles when that open has, opened or not.
 let opening: { seq: number; id: string; index: number; done: Promise<void> } | null = null;
 
+/** A chapter is on its way to being the one open: nothing loaded for a moment is not the end. */
+export const isOpening = () => opening !== null;
+
 // Freeing space (cloud.tsx) leaves alone the MP3 the player has open, or is opening:
 // the player reopens a file by its path on a seek.
 setPlayingHere((id, index) => {
@@ -655,9 +658,9 @@ export function schedulePoll() {
 }
 
 /** After flagging: the lines are pending now; start checking for the new audio. */
-export function markPending() {
+export function markPending(book: string, chapter: number) {
   const now = state.now;
-  if (!now) return;
+  if (!now || now.book.id !== book || now.index !== chapter) return;
   set({ now: { ...now, lines: { ...now.lines, pending: true } } });
   schedulePoll();
 }
@@ -817,6 +820,11 @@ export async function resume(book: BookRef, offline: boolean): Promise<void> {
       ? (pos.seconds ?? ((lines: Lines) => paragraphStart(lines.runs, pos.paragraph)))
       : undefined;
   await openChapter(book, c.index, { autoplay: true, at, follow: true });
+}
+
+/** To `t` in the chapter open, and plays from there. */
+export function playFrom(t: number): Promise<void> {
+  return moveTo(t, true);
 }
 
 /** To the start of a line of the chapter open (the long-press menu's line, the panel). */

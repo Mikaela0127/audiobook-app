@@ -1,49 +1,65 @@
 // The laptop's job queue: running or paused (the GPU freed for games), with a toggle.
-import { StyleSheet, View } from "react-native";
+import { useState } from "react";
+import { StyleSheet, Text, View } from "react-native";
 
 import { api } from "../api";
 import { useI18n } from "../i18n";
-import { isUnauthorised, useNav } from "../nav";
-import { color, radius } from "../theme";
+import { errorText, isUnauthorised, useNav } from "../nav";
+import { makeStyles, radius, useTheme } from "../theme";
 import type { Queue } from "../types";
-import { Button, Muted } from "../ui";
+import { Button, useLargeText, Warn } from "../ui";
 
 /** onChange: reload the screen after the toggle. */
 export function QueueBar({ queue: q, onChange }: { queue: Queue | null; onChange: () => void | Promise<void> }) {
-  const { t } = useI18n();
+  const styles = useStyles();
+  const { base } = useTheme();
+  const { t, lang } = useI18n();
   const nav = useNav();
+  const large = useLargeText();
+  const [error, setError] = useState("");
   if (!q) return null;
   const jobs = t("queueJobs", { queued: q.jobs.queued, running: q.jobs.running });
   return (
     <View style={[styles.bar, q.paused && styles.paused]}>
-      <Muted style={styles.text}>{(q.paused ? t("queuePaused") : t("queueRunning")) + jobs}</Muted>
-      <Button
-        label={q.paused ? t("resume") : t("pause")}
-        onPress={async () => {
-          try {
-            await api<Queue>("/api/queue", { method: "POST", body: { paused: !q.paused } });
-            await onChange();
-          } catch (err) {
-            if (isUnauthorised(err)) nav.unpaired();
-          }
-        }}
-      />
+      <View style={large ? styles.stack : styles.row}>
+        <Text style={[base.muted, !large && styles.text, q.paused && styles.pausedText]}>{(q.paused ? t("queuePaused") : t("queueRunning")) + jobs}</Text>
+        <Button
+          small
+          icon={q.paused ? "play" : "pause"}
+          label={q.paused ? t("resume") : t("pause")}
+          style={q.paused && styles.resume}
+          onPress={async () => {
+            setError("");
+            try {
+              await api<Queue>("/api/queue", { method: "POST", body: { paused: !q.paused } });
+              await onChange();
+            } catch (err) {
+              if (isUnauthorised(err)) nav.unpaired();
+              else setError(errorText(lang, err));
+            }
+          }}
+        />
+      </View>
+      {error ? <Warn>{error}</Warn> : null}
     </View>
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = makeStyles(({ color }) => ({
   bar: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 12,
-    padding: 10,
-    paddingLeft: 14,
-    borderRadius: radius.control,
+    gap: 6,
+    paddingVertical: 10,
+    paddingLeft: 16,
+    paddingRight: 12,
+    borderRadius: radius.panel,
     backgroundColor: color.surface,
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: color.border,
   },
-  paused: { backgroundColor: color.lavender, borderColor: color.lavender },
+  row: { flexDirection: "row", alignItems: "center", gap: 12 },
+  stack: { alignItems: "flex-start", gap: 8 },
+  paused: { backgroundColor: color.accentSoft, borderColor: color.accentSoft },
+  pausedText: { color: color.accentInk },
+  resume: { backgroundColor: color.surface },
   text: { flex: 1 },
-});
+}));

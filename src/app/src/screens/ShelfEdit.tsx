@@ -2,16 +2,17 @@
 // author, name a group) and the group editor (new, rename, move up or down, delete). Each
 // change goes to the laptop at once; the shelf reloads afterwards.
 import { useState } from "react";
-import { Alert, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import { Alert, Modal, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { useSwipeCloses } from "../back";
 import { useI18n } from "../i18n";
 import { errorText, isUnauthorised, useNav } from "../nav";
 import { addGroup, deleteGroup, orderGroups, renameGroup } from "../shelfApi";
 import { MAX_GROUP_NAME } from "../shelfdata";
-import { base, color, radius, space } from "../theme";
+import { makeStyles, radius, space, useTheme } from "../theme";
 import type { ShelfGroup } from "../types";
-import { Button, Muted, OverKeyboard, Warn } from "../ui";
+import { Button, Field, IconButton, Muted, OverKeyboard, Warn } from "../ui";
 
 export type FormField = { key: string; label: string; value: string; placeholder?: string; maxLength?: number };
 
@@ -30,6 +31,8 @@ export function FormSheet({
   submit: (values: Record<string, string>) => Promise<void>;
   onClose: () => void;
 }) {
+  const styles = useStyles();
+  const { base } = useTheme();
   const { t, lang } = useI18n();
   const nav = useNav();
   const [values, setValues] = useState<Record<string, string>>(() =>
@@ -50,7 +53,7 @@ export function FormSheet({
     }
   }
   return (
-    <Modal transparent animationType="fade" visible onRequestClose={onClose}>
+    <Modal transparent statusBarTranslucent animationType="fade" visible onRequestClose={onClose}>
       <Pressable style={styles.back} onPress={onClose} accessibilityLabel={t("cancel")} />
       <OverKeyboard style={styles.center}>
         <View style={styles.card}>
@@ -58,19 +61,15 @@ export function FormSheet({
             {title}
           </Text>
           {fields.map((f, i) => (
-            <View key={f.key} style={styles.field}>
-              <Text style={base.meta}>{f.label}</Text>
-              <TextInput
-                value={values[f.key]}
-                onChangeText={(v) => setValues((old) => ({ ...old, [f.key]: v }))}
-                placeholder={f.placeholder}
-                placeholderTextColor={color.muted}
-                maxLength={f.maxLength}
-                autoFocus={i === 0}
-                style={styles.input}
-                accessibilityLabel={f.label}
-              />
-            </View>
+            <Field
+              key={f.key}
+              label={f.label}
+              value={values[f.key]}
+              onChangeText={(v) => setValues((old) => ({ ...old, [f.key]: v }))}
+              placeholder={f.placeholder}
+              maxLength={f.maxLength}
+              autoFocus={i === 0}
+            />
           ))}
           {error ? <Warn>{error}</Warn> : null}
           <View style={styles.buttons}>
@@ -93,8 +92,11 @@ export function GroupsSheet({
   onChanged: () => void;
   onClose: () => void;
 }) {
+  const styles = useStyles();
+  const { base } = useTheme();
   const { t, lang } = useI18n();
   const nav = useNav();
+  const { bottom } = useSafeAreaInsets();
   const [list, setList] = useState(groups);
   const [form, setForm] = useState<{ group: ShelfGroup | null } | null>(null);
   const [error, setError] = useState("");
@@ -117,27 +119,30 @@ export function GroupsSheet({
     run(() => orderGroups(ids));
   };
   return (
-    <Modal transparent animationType="slide" visible onRequestClose={onClose}>
-      <Pressable style={styles.back} onPress={onClose} accessibilityLabel={t("cancel")} />
-      <View style={styles.sheet}>
+    <Modal transparent statusBarTranslucent animationType="slide" visible onRequestClose={onClose}>
+      <Pressable style={styles.above} onPress={onClose} accessibilityLabel={t("cancel")} />
+      <View style={[styles.sheet, { paddingBottom: Math.max(space.page, bottom) }]}>
         <Text style={base.h3} accessibilityRole="header">
           {t("shelfGroups")}
         </Text>
         <Muted>{t("shelfGroupsHelp")}</Muted>
         {error ? <Warn>{error}</Warn> : null}
         <ScrollView style={styles.list}>
-          {list.length === 0 ? <Muted>{t("shelfNoGroups")}</Muted> : null}
+          {list.length === 0 ? <Muted style={styles.none}>{t("shelfNoGroups")}</Muted> : null}
           {list.map((g, i) => (
             <View key={g.id} style={styles.row}>
               <Text style={[base.body, styles.flex]} numberOfLines={1}>
                 {g.name}
               </Text>
-              <Small label="↑" hint={t("shelfMoveUp")} disabled={i === 0} onPress={() => move(i, -1)} />
-              <Small label="↓" hint={t("shelfMoveDown")} disabled={i === list.length - 1} onPress={() => move(i, 1)} />
-              <Small label={t("shelfRename")} onPress={() => setForm({ group: g })} />
-              <Small
-                label={t("remove")}
+              <IconButton bare icon="arrowUp" drawn={36} label={`${t("shelfMoveUp")}: ${g.name}`} disabled={i === 0} onPress={() => move(i, -1)} />
+              <IconButton bare icon="arrowDown" drawn={36} label={`${t("shelfMoveDown")}: ${g.name}`} disabled={i === list.length - 1} onPress={() => move(i, 1)} />
+              <IconButton bare icon="edit" drawn={36} label={`${t("shelfRename")}: ${g.name}`} onPress={() => setForm({ group: g })} />
+              <IconButton
+                bare
                 danger
+                icon="trash"
+                drawn={36}
+                label={`${t("remove")}: ${g.name}`}
                 onPress={() =>
                   Alert.alert(t("shelfGroupDelete"), t("shelfGroupDeleteConfirm", { name: g.name }), [
                     { text: t("cancel"), style: "cancel" },
@@ -169,75 +174,41 @@ export function GroupsSheet({
   );
 }
 
-/** A small text button in a row. */
-export function Small({
-  label,
-  hint,
-  onPress,
-  disabled,
-  danger,
-}: {
-  label: string;
-  hint?: string;
-  onPress: () => void;
-  disabled?: boolean;
-  danger?: boolean;
-}) {
-  return (
-    <Pressable
-      onPress={onPress}
-      disabled={disabled}
-      hitSlop={6}
-      accessibilityRole="button"
-      accessibilityLabel={hint ?? label}
-      accessibilityState={{ disabled: Boolean(disabled) }}
-      style={({ pressed }) => [styles.small, pressed && styles.pressed, disabled && styles.off]}
-    >
-      <Text style={[base.muted, danger && { color: color.warn }]}>{label}</Text>
-    </Pressable>
-  );
-}
-
-const styles = StyleSheet.create({
-  back: { position: "absolute", top: 0, right: 0, bottom: 0, left: 0, backgroundColor: "rgba(36, 34, 41, 0.28)" },
+const useStyles = makeStyles(({ color }) => ({
+  back: { position: "absolute", top: 0, right: 0, bottom: 0, left: 0, backgroundColor: color.scrim },
   center: { flex: 1, justifyContent: "center", padding: space.page },
-  card: { gap: 10, padding: space.page, borderRadius: radius.control, backgroundColor: color.surface },
-  field: { gap: 4 },
-  input: {
-    ...base.input,
-    paddingVertical: 8,
-    paddingHorizontal: 12,
-    borderRadius: radius.inner,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: color.border,
-    backgroundColor: color.background,
+  card: {
+    gap: 10,
+    padding: space.page,
+    borderRadius: radius.surface,
+    borderWidth: 1,
+    borderColor: color.sheetEdge,
+    backgroundColor: color.surface,
   },
-  buttons: { flexDirection: "row", justifyContent: "flex-end", gap: 10, marginTop: 6 },
+  buttons: { flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: 10, marginTop: 6 },
+  // As the menus of ui.tsx (ActionSheet): the page's dimness goes on under the round corners.
+  above: { flex: 1, marginBottom: -radius.surface, backgroundColor: color.scrim },
   sheet: {
-    position: "absolute",
-    left: 0,
-    right: 0,
-    bottom: 0,
     maxHeight: "80%",
     gap: 8,
     paddingHorizontal: space.page,
-    paddingTop: 18,
-    paddingBottom: 28,
+    paddingTop: space.page,
+    borderTopWidth: 1,
+    borderColor: color.sheetEdge,
     backgroundColor: color.surface,
-    borderTopLeftRadius: radius.control,
-    borderTopRightRadius: radius.control,
+    borderTopLeftRadius: radius.surface,
+    borderTopRightRadius: radius.surface,
   },
-  list: { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: color.border },
+  none: { paddingVertical: 14 },
+  list: { flexGrow: 0, flexShrink: 1, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: color.border },
   row: {
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
-    paddingVertical: 10,
+    minHeight: 48,
+    paddingVertical: 4,
     borderBottomWidth: StyleSheet.hairlineWidth,
     borderBottomColor: color.border,
   },
   flex: { flex: 1 },
-  small: { paddingHorizontal: 8, paddingVertical: 6, borderRadius: radius.inner, backgroundColor: color.control },
-  pressed: { opacity: 0.7 },
-  off: { opacity: 0.35 },
-});
+}));

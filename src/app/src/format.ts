@@ -24,6 +24,12 @@ export function runAt(lines: Pick<Lines, "runs">, time: number): Run | null {
   return found >= 0 ? lines.runs[found] : null;
 }
 
+/** The speaker id of what is read at `time`; the narrator before the first line. */
+export function speakerAt(lines: Pick<Lines, "runs">, time: number): string {
+  const run = runAt(lines, time);
+  return run?.units?.[0]?.speaker || run?.voice || "narrator";
+}
+
 /** A speaker id ("a", "a+b", "narrator") as names; narrator gets the given label. */
 export function speakerName(lines: Pick<Lines, "names">, id: string | null | undefined, narrator: string): string {
   if (!id || id === "narrator") return narrator;

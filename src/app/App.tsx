@@ -1,20 +1,21 @@
 // The app shell: pairing until the laptop accepts a token, then the screen of the tab
-// shown (each tab keeps its own back stack, see src/navstate.ts), a slim now-playing bar,
-// and the bottom tabs Shelf / Studio / Me. The reader takes the whole screen; listening
-// happens there, so the now-playing bar opens the playing book's reader.
+// shown (each tab keeps its own back stack, see src/navstate.ts), the mini player floating
+// over it (src/mini.tsx), and the bottom tabs Shelf / Studio / Me. The reader takes the whole
+// screen and draws everything in its own theme; the player lies over the page it opens from.
 import { StatusBar } from "expo-status-bar";
-import * as SystemUI from "expo-system-ui";
 import { useCallback, useEffect, useState } from "react";
-import { Appearance, KeyboardAvoidingView, Platform, Pressable, StyleSheet, Text, View } from "react-native";
+import { KeyboardAvoidingView, Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { loadSession } from "./src/api";
 import { keepOutOfBackups } from "./src/backup";
 import { startCloud } from "./src/cloud";
 import { I18nProvider, useI18n } from "./src/i18n";
+import { Icon, type IconName } from "./src/icon";
+import { MiniPlayer } from "./src/mini";
 import { NavProvider, useNav, type Route, type Tab } from "./src/nav";
 import { TABS } from "./src/navstate";
-import { followVoice, prepareAudio, setChapterNamer, stopHere, toggle, usePlayer } from "./src/player";
+import { followVoice, getPlayerState, prepareAudio, setChapterNamer } from "./src/player";
 import { migratePositions } from "./src/positions";
 import { loadReaderSettings } from "./src/readerSettings";
 import { startFonts } from "./src/fontStore";
@@ -24,28 +25,33 @@ import { ShelfScreen } from "./src/screens/Shelf";
 import { MeScreen } from "./src/screens/Me";
 import { ModelsScreen } from "./src/screens/Models";
 import { PairScreen } from "./src/screens/Pair";
+import { Player } from "./src/screens/Player";
 import { ProductionScreen } from "./src/screens/Production";
 import { ReaderScreen } from "./src/screens/Reader";
 import { StudioScreen } from "./src/screens/Studio";
 import { VoicesScreen } from "./src/screens/Voices";
-import { color, font, space } from "./src/theme";
-import { Loading, Segmented } from "./src/ui";
+import { makeStyles, size, ThemeProvider, useTheme } from "./src/theme";
+import { Loading } from "./src/ui";
 
-SystemUI.setBackgroundColorAsync(color.background);
 keepOutOfBackups(); // before the first file is written
-// The app has light colours only. Android is told so in app.json; on iOS that would hide the
-// system's dark mode for good, and the reader can follow it (Reader.tsx, useSystemDark).
-if (Platform.OS === "ios") Appearance.setColorScheme("light");
 
 export default function App() {
   return (
     <SafeAreaProvider>
       <I18nProvider>
-        <StatusBar style="dark" />
-        <Root />
+        <ThemeProvider>
+          <Bars />
+          <Root />
+        </ThemeProvider>
       </I18nProvider>
     </SafeAreaProvider>
   );
+}
+
+/** The system's bars, readable on the app's own background whatever the phone's mode is. */
+function Bars() {
+  const { dark } = useTheme();
+  return <StatusBar style={dark ? "light" : "dark"} />;
 }
 
 function Root() {
@@ -77,21 +83,48 @@ function Root() {
 }
 
 function Shell({ onUnpaired }: { onUnpaired: () => void }) {
+  const styles = useStyles();
   const nav = useNav();
+  const { top } = useSafeAreaInsets();
   // An add-on's cloud copies, if it was built with one.
   useEffect(() => startCloud(), []);
   // The reader has the screen to itself: no now-playing bar, no tabs.
   if (nav.route.name === "reader") return <ReaderScreen key={nav.route.id} id={nav.route.id} />;
+  // The player lies over the page it was opened from, which stays as it was.
+  const player = nav.route.name === "player";
+  const page = player ? (nav.below ?? nav.route) : nav.route;
+  const read = () => {
+    const s = getPlayerState();
+    const id = (s.now ?? s.held)?.book.id;
+    if (!id) return nav.pop();
+    followVoice(id).catch(() => {});
+    nav.openReader(id);
+  };
   return (
-    <SafeAreaView style={styles.safe} edges={["top", "left", "right"]}>
-      {/* Keyed by tab: the same page kind in two tabs (a book's cast) never shares state. */}
-      {/* The window goes edge to edge, so Android does not shrink it for the keyboard. */}
-      <KeyboardAvoidingView behavior="padding" style={styles.body} key={nav.tab}>
-        <Screen route={nav.route} onUnpaired={onUnpaired} />
-      </KeyboardAvoidingView>
-      <MiniPlayer />
-      <TabBar />
-    </SafeAreaView>
+    <View style={styles.safe}>
+      <SafeAreaView
+        style={styles.safe}
+        edges={["top", "left", "right"]}
+        accessibilityElementsHidden={player}
+        importantForAccessibility={player ? "no-hide-descendants" : "auto"}
+      >
+        {/* Keyed by tab: the same page kind in two tabs (a book's cast) never shares state. */}
+        {/* The window goes edge to edge, so Android does not shrink it for the keyboard. */}
+        <View style={styles.body}>
+          {/* It measures itself from the box around it, which starts below the status bar. */}
+          <KeyboardAvoidingView behavior="padding" keyboardVerticalOffset={top} style={styles.body} key={nav.tab}>
+            <Screen route={page} onUnpaired={onUnpaired} />
+          </KeyboardAvoidingView>
+          <MiniPlayer />
+        </View>
+        <TabBar />
+      </SafeAreaView>
+      {player ? (
+        <View style={StyleSheet.absoluteFill}>
+          <Player onClose={nav.pop} onRead={read} />
+        </View>
+      ) : null}
+    </View>
   );
 }
 
@@ -120,111 +153,54 @@ function Screen({ route, onUnpaired }: { route: Route; onUnpaired: () => void })
 
 const TAB_LABEL: Record<Tab, string> = { shelf: "tabShelf", studio: "tabStudio", me: "tabMe" };
 
-/** The tabs on white down to the edge of the screen, under the system's gesture bar too. */
+const TAB_ICON: Record<Tab, IconName> = { shelf: "shelf", studio: "studio", me: "me" };
+
+/** The tabs, down to the edge of the screen, under the system's gesture bar too. */
 function TabBar() {
+  const styles = useStyles();
+  const { color } = useTheme();
   const { t } = useI18n();
   const nav = useNav();
   const { bottom } = useSafeAreaInsets();
+  // The iPhone's home bar leaves room above itself; Android's three buttons do not.
+  const under = Platform.OS === "ios" ? bottom - 6 : bottom;
   return (
-    <View style={[styles.tabs, { paddingBottom: 8 + bottom }]}>
-      <Segmented
-        items={TABS.map((tab) => ({ key: tab, label: t(TAB_LABEL[tab]) }))}
-        value={nav.tab}
-        onChange={nav.setTab}
-      />
+    <View style={[styles.tabs, { paddingBottom: Math.max(4, under) }]} accessibilityRole="tablist">
+      {TABS.map((tab) => {
+        const on = nav.tab === tab;
+        const ink = on ? color.accentInk : color.muted;
+        return (
+          <Pressable
+            key={tab}
+            onPress={() => nav.setTab(tab)}
+            accessibilityRole="tab"
+            accessibilityState={{ selected: on }}
+            style={({ pressed }) => [styles.tab, pressed && styles.pressed]}
+          >
+            <Icon name={TAB_ICON[tab]} colour={ink} size={24} />
+            <Text numberOfLines={1} maxFontSizeMultiplier={1.3} style={[styles.tabText, { color: ink }, on && styles.tabOn]}>
+              {t(TAB_LABEL[tab])}
+            </Text>
+          </Pressable>
+        );
+      })}
     </View>
   );
 }
 
-/**
- * The book playing, under the tabs. A tap opens that book's reader, following the voice:
- * listening happens in the reader, so there is no player screen to open (and the reader
- * shows where the voice is, its listen bar has every control the old player had).
- */
-function MiniPlayer() {
-  const p = usePlayer();
-  const nav = useNav();
-  const { t } = useI18n();
-  const book = p.now?.book ?? p.held?.book;
-  if (!book) return null;
-  const frac = p.now && p.duration > 0 ? Math.min(1, p.currentTime / p.duration) : 0;
-  const open = () => {
-    followVoice(book.id).catch(() => {});
-    nav.openReader(book.id);
-  };
-  return (
-    <View style={styles.mini}>
-      <View style={[styles.miniFill, { width: `${frac * 100}%` }]} />
-      <Pressable
-        style={styles.miniText}
-        onPress={open}
-        accessibilityRole="button"
-        accessibilityHint={t("miniOpen")}
-      >
-        <Text numberOfLines={1} style={styles.miniTitle}>
-          {p.now?.title ?? book.title}
-        </Text>
-        <Text numberOfLines={1} style={styles.miniBook}>
-          {p.now ? book.title : t("miniWaiting")}
-        </Text>
-      </Pressable>
-      <Pressable
-        onPress={toggle}
-        disabled={!p.now}
-        style={[styles.miniButton, !p.now && styles.miniOff]}
-        accessibilityRole="button"
-        accessibilityLabel={p.playing ? t("playPause") : t("playPlay")}
-      >
-        <Text style={styles.miniIcon}>{p.playing ? "❚❚" : "▶"}</Text>
-      </Pressable>
-      {/* Stores where the audio is, then stops and clears the lock screen; the place stays.
-          A chapter opened meanwhile is left playing. */}
-      <Pressable
-        onPress={() => void stopHere()}
-        style={styles.miniClose}
-        accessibilityRole="button"
-        accessibilityLabel={t("miniClose")}
-      >
-        <Text style={styles.miniCloseIcon}>✕</Text>
-      </Pressable>
-    </View>
-  );
-}
-
-const styles = StyleSheet.create({
+const useStyles = makeStyles(({ color, body }) => ({
   safe: { flex: 1, backgroundColor: color.background },
-  tabs: {
-    paddingTop: 8,
-    paddingHorizontal: space.page,
-    borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: color.border,
-    backgroundColor: color.surface,
-  },
   body: { flex: 1 },
-  mini: {
+  tabs: {
     flexDirection: "row",
-    alignItems: "center",
-    gap: 12,
-    paddingHorizontal: space.page,
-    paddingVertical: 10,
+    paddingTop: 6,
+    paddingHorizontal: 24,
     borderTopWidth: StyleSheet.hairlineWidth,
     borderTopColor: color.border,
-    backgroundColor: color.surface,
+    backgroundColor: color.background,
   },
-  miniFill: { position: "absolute", top: 0, left: 0, height: 2, backgroundColor: color.lavenderInk, opacity: 0.5 },
-  miniText: { flex: 1 },
-  miniTitle: { fontFamily: font.mono, fontSize: 13, color: color.text },
-  miniBook: { fontFamily: font.mono, fontSize: 11, color: color.muted },
-  miniButton: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    backgroundColor: color.lavender,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  miniOff: { opacity: 0.4 },
-  miniIcon: { fontSize: 14, color: color.lavenderInk },
-  miniClose: { width: 36, height: 44, alignItems: "center", justifyContent: "center" },
-  miniCloseIcon: { fontSize: 14, color: color.muted },
-});
+  tab: { flex: 1, minHeight: 48, alignItems: "center", justifyContent: "center", gap: 3 },
+  tabText: { fontFamily: body, fontSize: size.tab, lineHeight: 15 },
+  tabOn: { fontWeight: "600" },
+  pressed: { opacity: 0.6 },
+}));

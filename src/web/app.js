@@ -243,15 +243,65 @@ const Logic = (() => {
     return best;
   }
 
-  const COVER_COLOURS = ["#e7dcf7", "#dcebf7", "#dff2e4", "#f7eedc", "#f7dfdc", "#e4e1f0", "#dcf3f1", "#efe6d8"];
-
-  function coverColour(title) {
+  // FNV-1a over a text: the same number on every device, and as the app has it.
+  function hash(text) {
     let h = 2166136261;
-    for (const ch of String(title)) {
+    for (const ch of String(text)) {
       h ^= ch.codePointAt(0);
       h = Math.imul(h, 16777619) >>> 0;
     }
-    return COVER_COLOURS[h % COVER_COLOURS.length];
+    return h;
+  }
+
+  // A cover made from the title, as shelf.ts of the app makes it: an old binding, the title
+  // in white on a deep colour taken from it, over a field of thin lines.
+  const COVER_COLOURS = ["#3f6657", "#5a4a78", "#7a3f4b", "#3a5f6b", "#6b4a35", "#6f5a3a", "#33506b", "#4f5d3a", "#50555f"];
+  const coverColour = (title) => COVER_COLOURS[hash(title) % COVER_COLOURS.length];
+
+  const WIDE = /[\u2e80-\u2fdf\u3005-\u3007\u3040-\u9fff\uf900-\ufaff\u{20000}-\u{3ffff}]/u;
+  // Brackets around a title, and marks that have a form of their own in upright text.
+  const NOT_DOWN = /[\u300a\u300b\u3008\u3009\u300c\u300d\u300e\u300f\u3010\u3011\uff08\uff09()\[\]"\u201c\u201d]/gu;
+  const BREAKS = /[\s:\uff1a,\uff0c\u3001\u00b7\u2014\u2013-]+/u;
+  // "... author: ..." at the end of a title, as names of text files have it.
+  const AUTHOR = /[\s:\uff1a,\uff0c\u3001\u00b7\u2014\u2013_|/\-\u300a\u300b\u3008\u3009\u300c\u300d\u300e\u300f\u3010\u3011\uff08\uff09()[\]"\u201c\u201d]*\u4f5c\u8005\s*[:\uff1a][\s\S]*$/;
+
+  // How it sets its title: a Chinese one in columns of characters from the right, any other
+  // in lines. size: the type size as a share of the cover's width.
+  function coverTitle(title) {
+    const clean = String(title).replace(AUTHOR, "").trim() || String(title).trim();
+    if (!WIDE.test(clean)) return { way: "across", text: clean, size: clean.length > 24 ? 0.115 : 0.14 };
+    const parts = clean
+      .replace(NOT_DOWN, " ")
+      .split(BREAKS)
+      .map((p) => Array.from(p))
+      .filter((p) => p.length > 0);
+    const length = parts.reduce((n, p) => n + p.length, 0);
+    const [size, tall, most] = length <= 4 && parts.length <= 2 ? [0.2, 4, 2] : length <= 12 ? [0.165, 6, 3] : [0.14, 7, 3];
+    const columns = [];
+    for (const part of parts) {
+      const rows = Math.ceil(part.length / Math.ceil(part.length / tall)); // its columns as even as they go
+      for (let i = 0; i < part.length; i += rows) columns.push(part.slice(i, i + rows).join(""));
+    }
+    if (columns.length > most) {
+      columns.length = most;
+      columns[most - 1] = Array.from(columns[most - 1]).slice(0, tall - 1).join("") + "\u2026";
+    }
+    return { way: "down", columns, size };
+  }
+
+  // The lines over its foot, as shares of the cover's height: how high the field is (it keeps
+  // clear of the title; 0: no room for three lines).
+  const COVER_ACROSS = 5; // the most lines a title in lines takes
+  function coverField(set, width) {
+    const height = Math.round(width * 1.4);
+    const size = Math.round(width * set.size);
+    const down = set.way === "down";
+    const pad = Math.round(down ? size * 0.5 : width * 0.1);
+    const rows = down ? Math.max(0, ...set.columns.map((c) => Array.from(c).length)) : COVER_ACROSS;
+    const room = Math.min(Math.round(height * 0.32), height - pad - rows * Math.round(size * 1.23) - Math.round(size * 0.25));
+    const step = width < 70 ? 5 : 7;
+    const lines = Math.max(0, Math.ceil((room - 0.5) / step));
+    return lines < 3 ? 0 : ((lines - 1) * step + 1) / height;
   }
 
   function validGroups(data) {
@@ -754,25 +804,226 @@ const Logic = (() => {
     return i < runs.length ? i : null;
   }
 
-  // A speaker's colour, the same as the app's (FNV-1a over the id).
-  const TAG_COLOURS = [
-    { ink: "#8a2f4f", wash: "#fbe4ec" },
-    { ink: "#7a4a12", wash: "#fbecd2" },
-    { ink: "#3f6212", wash: "#e7f3d4" },
-    { ink: "#0f5e57", wash: "#d5f1ec" },
-    { ink: "#1f4e8c", wash: "#dfeafb" },
-    { ink: "#8a3a1c", wash: "#fde5d8" },
-    { ink: "#3d4a5c", wash: "#e3e8ee" },
-    { ink: "#7a2d6e", wash: "#f6e1f1" },
-  ];
-  function tagColour(id) {
-    let h = 2166136261;
-    for (let i = 0; i < id.length; i++) {
-      h ^= id.charCodeAt(i);
-      h = Math.imul(h, 16777619);
-    }
-    return TAG_COLOURS[(h >>> 0) % TAG_COLOURS.length];
+  // A character's colour, by the id the cast, the voices and the lines all carry: one of
+  // eight tints (style.css has them, as the app's tokens.ts), or the narrator's grey.
+  const CAST_TINTS = 8;
+  const NARRATOR_ID = "narrator";
+  const castName = (id) => (id === NARRATOR_ID ? "narrator" : "cast-" + (hash(id) % CAST_TINTS));
+
+  // What an avatar shows: the name's first character; after 阿, 小, 老 the next one.
+  function initialOf(name) {
+    const chars = Array.from(String(name).trim());
+    if (chars.length === 0) return "?";
+    const at = chars.length > 1 && "\u963f\u5c0f\u8001".includes(chars[0]) ? 1 : 0;
+    return chars[at].toLocaleUpperCase();
   }
+
+  // --- colours that are worked out, as look.ts of the app ----------------------------------
+
+  const channels = (hex) => {
+    const n = Number.parseInt(hex.slice(1), 16);
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+  };
+  const join = (a, b, how) => {
+    const other = channels(b);
+    return "#" + channels(a).map((v, i) => Math.round(how(v, other[i])).toString(16).padStart(2, "0")).join("");
+  };
+  const mix = (a, b, share) => join(a, b, (x, y) => x + (y - x) * share);
+  function contrast(a, b) {
+    const [x, y] = [luminance(a), luminance(b)];
+    return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
+  }
+
+  // The backgrounds of marked text: the sentence being read, and the rest of its line,
+  // lighter. The wash is laid on the page as ink on paper (on a dark page as light), and
+  // thinned where the text would fall below 4.5:1.
+  function markColours({ dark, paper, ink }, wash) {
+    const laid = join(paper, wash, dark ? (p, w) => 255 - ((255 - p) * (255 - w)) / 255 : (p, w) => (p * w) / 255);
+    const share = [1, 0.8, 0.6, 0.4, 0.25].find((s) => contrast(ink, mix(paper, laid, s)) >= 4.5) ?? 0.25;
+    return { line: mix(paper, laid, share * 0.45), now: mix(paper, laid, share) };
+  }
+
+  // What marks a line that has no colour of a character: the light and the dark accentSoft.
+  const ACCENT_SOFT = { light: "#ebe3ff", dark: "#352b52" };
+
+  // --- chapter headings in a list, as chapters.ts of the app ---------------------------------
+
+  const DIGITS = "\u96f6\u4e00\u4e8c\u4e09\u56db\u4e94\u516d\u4e03\u516b\u4e5d";
+  const UNITS = { "\u5341": 10, "\u767e": 100, "\u5343": 1000 };
+
+  // A whole number written in Chinese or in digits; null: neither.
+  function chineseNumber(text) {
+    const ascii = text.replace(/[\uff10-\uff19]/g, (d) => String(d.charCodeAt(0) - 0xff10));
+    if (/^[0-9]{1,6}$/.test(ascii)) return Number(ascii);
+    const plain = text.replace(/\u3007/g, "\u96f6").replace(/[\u4e24\u5169]/g, "\u4e8c");
+    if (!Array.from(plain).every((c) => DIGITS.includes(c) || c in UNITS) || !plain) return null;
+    if (!Array.from(plain).some((c) => c in UNITS)) return Number(Array.from(plain, (c) => DIGITS.indexOf(c)).join(""));
+    let sum = 0;
+    let digit = 0;
+    let last = Infinity;
+    for (const c of plain) {
+      const unit = UNITS[c];
+      if (unit === undefined) digit = DIGITS.indexOf(c);
+      else {
+        if (unit >= last) return null;
+        sum += (digit || 1) * unit;
+        last = unit;
+        digit = 0;
+      }
+    }
+    return sum + digit;
+  }
+
+  const HEADING =
+    /^(?:\u7b2c\s*([^\s\u7b2c\u7ae0\u56de\u8282\u7bc0]{1,9})\s*[\u7ae0\u56de\u8282\u7bc0]|chapter\s+(\d{1,6})(?![0-9a-z]|[.\u2013-]\d))[\s:\uff1a.\uff0e\u3001\u00b7\u2014\u2013-]*/i;
+  // The number alone, then a mark or a space, and no further digit (1.5, 1-2).
+  const NUMBERED =
+    /^([0-9\uff10-\uff19]{1,6}|[\u96f6\u3007\u4e00\u4e8c\u4e24\u5169\u4e09\u56db\u4e94\u516d\u4e03\u516b\u4e5d\u5341\u767e\u5343]{1,9})[\s:\uff1a.\uff0e\u3001\u00b7\u2014\u2013-]+(?![\s:\uff1a.\uff0e\u3001\u00b7\u2014\u20130-9\uff10-\uff19-])/;
+
+  // One line for each chapter: its place among the chapters (not counting the text before the
+  // first heading), and its name, without its own number when that says the same.
+  function chapterLines(chapters, nameOf) {
+    let n = 0;
+    return chapters.map((c) => {
+      const name = nameOf(c);
+      if (c.kind !== "chapter") {
+        if (c.kind !== "preamble") n++;
+        return { number: "", name };
+      }
+      n++;
+      const m = HEADING.exec(name) ?? NUMBERED.exec(name);
+      const said = m ? chineseNumber(m[1] ?? m[2]) : null;
+      const rest = m ? name.slice(m[0].length).trim() : "";
+      return { number: String(n), name: said === n && rest ? rest : name };
+    });
+  }
+
+  // --- what the player shows of a chapter, as spokenLines.ts of the app ----------------------
+
+  function room(text) {
+    let n = 0;
+    for (const ch of text) n += ch.codePointAt(0) >= 0x2e80 ? 1 : 0.5;
+    return n;
+  }
+
+  const BEAT_MOST = 56; // about three rows of the largest type
+  const speakerOf = (run) => (run.units && run.units[0] && run.units[0].speaker) || run.voice || NARRATOR_ID;
+
+  // The lines as they are shown: one too long for the page is cut between sentences.
+  function beatsOf(runs, most = BEAT_MOST) {
+    const out = [];
+    runs.forEach((run, i) => {
+      const speaker = speakerOf(run);
+      const text = run.text ?? "";
+      const starts = room(text) > most ? sentenceStarts(text, 0, text.length) : [0];
+      let from = 0; // where the piece being gathered starts
+      const add = (to) => {
+        const piece = text.slice(from, to).trim();
+        const share = text.length > 0 ? from / text.length : 0;
+        if (piece || from === 0) out.push({ run: i, text: piece, speaker, from: run.start + (run.end - run.start) * share });
+        from = to;
+      };
+      starts.forEach((start, k) => {
+        const next = starts[k + 1] ?? text.length;
+        if (start > from && room(text.slice(from, next)) > most) add(start);
+      });
+      add(text.length);
+    });
+    return out;
+  }
+
+  // The beat heard at `time` (the last that has started); -1 before the first.
+  function beatAt(beats, time) {
+    let lo = 0;
+    let hi = beats.length - 1;
+    let found = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (beats[mid].from <= time) {
+        found = mid;
+        lo = mid + 1;
+      } else hi = mid - 1;
+    }
+    return found;
+  }
+
+  // The chapter's length cut where the speaker changes, as shares that add up to 1. At most
+  // `most` parts, none narrower than half an even share.
+  function stretches(runs, seconds, most = 12) {
+    const starts = [];
+    let last = "";
+    for (const run of runs) {
+      const speaker = speakerOf(run);
+      if (speaker !== last && run.start < seconds) starts.push(starts.length === 0 ? 0 : run.start);
+      last = speaker;
+    }
+    if (starts.length === 0 || !(seconds > 0)) return [1];
+    const parts = starts.map((s, i) => ((starts[i + 1] ?? seconds) - s) / seconds).filter((p) => p > 0);
+    while (parts.length > 1) {
+      const at = parts.indexOf(Math.min(...parts));
+      if (parts.length <= most && parts[at] >= 0.5 / most) break;
+      const into = at === 0 ? 1 : at === parts.length - 1 || parts[at - 1] <= parts[at + 1] ? at - 1 : at + 1;
+      parts[into] += parts[at];
+      parts.splice(at, 1);
+    }
+    return parts;
+  }
+
+  // --- icons ---------------------------------------------------------------------------------
+
+  // The app's icons (iconPaths.ts there; web.test.mjs keeps the two in step): lines on a 24 by
+  // 24 grid. The shapes are from Lucide (https://lucide.dev), licence ISC, Copyright (c) Lucide
+  // Contributors; parts from Feather, licence MIT, Copyright (c) 2013-present Cole Bemis.
+  const ICONS = {
+    back: "m15 18-6-6 6-6",
+    forward: "m9 18 6-6-6-6",
+    down: "m6 9 6 6 6-6",
+    up: "m18 15-6-6-6 6",
+    arrowUp: "m5 12 7-7 7 7M12 19V5",
+    arrowDown: "M12 5v14M19 12l-7 7-7-7",
+    close: "M18 6 6 18M6 6l12 12",
+    less: "M5 12h14",
+    more: "M3 12a2 2 0 1 0 4 0a2 2 0 1 0 -4 0M10 12a2 2 0 1 0 4 0a2 2 0 1 0 -4 0M17 12a2 2 0 1 0 4 0a2 2 0 1 0 -4 0",
+    shelf: "m16 6 4 14M12 6v14M8 8v12M4 4v16",
+    studio: "M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3zM19 10v2a7 7 0 0 1-14 0v-2M12 19v3",
+    me: "M7 8a5 5 0 1 0 10 0a5 5 0 1 0 -10 0M20 21a8 8 0 0 0-16 0",
+    search: "M3 11a8 8 0 1 0 16 0a8 8 0 1 0 -16 0M21 21l-4.34-4.34",
+    add: "M5 12h14M12 5v14",
+    sort: "M3 6h18M7 12h10M10 18h4",
+    read: "M12 7v14M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z",
+    listen: "M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3",
+    check: "M20 6 9 17l-5-5",
+    pin: "M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z",
+    folder: "M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2z",
+    picture: "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-14a2 2 0 0 1 2 -2zM7 9a2 2 0 1 0 4 0a2 2 0 1 0 -4 0M21 15l-3.086-3.086a2 2 0 0 0-2.828 0L6 21",
+    edit: "M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497zM15 5l4 4",
+    trash: "M3 6h18M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2M10 11v6M14 11v6",
+    refresh: "M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8M21 3v5h-5M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16M8 16H3v5",
+    list: "M3 12h.01M3 18h.01M3 6h.01M8 12h13M8 18h13M8 6h13",
+    covers: "M4 3h5a1 1 0 0 1 1 1v5a1 1 0 0 1 -1 1h-5a1 1 0 0 1 -1 -1v-5a1 1 0 0 1 1 -1zM15 3h5a1 1 0 0 1 1 1v5a1 1 0 0 1 -1 1h-5a1 1 0 0 1 -1 -1v-5a1 1 0 0 1 1 -1zM15 14h5a1 1 0 0 1 1 1v5a1 1 0 0 1 -1 1h-5a1 1 0 0 1 -1 -1v-5a1 1 0 0 1 1 -1zM4 14h5a1 1 0 0 1 1 1v5a1 1 0 0 1 -1 1h-5a1 1 0 0 1 -1 -1v-5a1 1 0 0 1 1 -1z",
+    cast: "M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M5 7a4 4 0 1 0 8 0a4 4 0 1 0 -8 0M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75",
+    off: "M3 12a9 9 0 1 0 18 0a9 9 0 1 0 -18 0",
+    on: "M3 12a9 9 0 1 0 18 0a9 9 0 1 0 -18 0M8.5 12.2l2.4 2.4 4.8-4.9",
+    info: "M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0M12 16v-4M12 8h.01",
+    play: "M8 4.9v14.2a.8.8 0 0 0 1.22.68l11.4-7.1a.8.8 0 0 0 0-1.36L9.22 4.22A.8.8 0 0 0 8 4.9z",
+    pause: "M7 4h2a1 1 0 0 1 1 1v14a1 1 0 0 1 -1 1h-2a1 1 0 0 1 -1 -1v-14a1 1 0 0 1 1 -1zM15 4h2a1 1 0 0 1 1 1v14a1 1 0 0 1 -1 1h-2a1 1 0 0 1 -1 -1v-14a1 1 0 0 1 1 -1z",
+    stop: "M8 6h8a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-8a2 2 0 0 1 -2 -2v-8a2 2 0 0 1 2 -2z",
+    previous: "M19 20 9 12l10-8v16zM5 19V5",
+    next: "M5 4l10 8-10 8V4zM19 5v14",
+    jumpBack: "M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8M3 3v5h5",
+    jumpOn: "M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8M21 3v5h-5",
+    timer: "M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9z",
+    flag: "M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1zM4 22v-7",
+    text: "M21 14h-5M16 16v-3.5a2.5 2.5 0 0 1 5 0V16M4.5 13h6M3 16l4.5-9 4.5 9",
+    bookmark: "m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z",
+    bookmarked: "m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z",
+  };
+  const FILLED = ["play", "pause", "stop", "more"]; // drawn as areas
+  const SOLID = ["previous", "next", "bookmarked"]; // areas with a line around them
+
+  // The light and dark choice for everything but the reader's page.
+  const THEMES = ["auto", "light", "dark"];
+  const validTheme = (value) => (THEMES.includes(value) ? value : "auto");
 
   // A time as h:mm:ss or m:ss.
   function clock(seconds) {
@@ -1128,7 +1379,11 @@ const Logic = (() => {
     sortEntries,
     searchEntries,
     continueEntry,
+    hash,
+    COVER_COLOURS,
     coverColour,
+    coverTitle,
+    coverField,
     validGroups,
     validTrash,
     groupTabs,
@@ -1179,7 +1434,21 @@ const Logic = (() => {
     rateText,
     lineBefore,
     lineAfter,
-    tagColour,
+    CAST_TINTS,
+    castName,
+    initialOf,
+    markColours,
+    ACCENT_SOFT,
+    chineseNumber,
+    chapterLines,
+    beatsOf,
+    beatAt,
+    stretches,
+    ICONS,
+    FILLED,
+    SOLID,
+    THEMES,
+    validTheme,
     clock,
     minSec,
     SIZE_MIN,
@@ -1247,6 +1516,8 @@ function startPage() {
     searchEntries,
     continueEntry,
     coverColour,
+    coverTitle,
+    coverField,
     validGroups,
     validTrash,
     groupTabs,
@@ -1285,7 +1556,18 @@ function startPage() {
     rateText,
     lineBefore,
     lineAfter,
-    tagColour,
+    castName,
+    initialOf,
+    markColours,
+    ACCENT_SOFT,
+    chapterLines,
+    beatsOf,
+    beatAt,
+    stretches,
+    ICONS,
+    FILLED,
+    SOLID,
+    validTheme,
     clock,
     minSec,
     LINE_SPACINGS,
@@ -1349,7 +1631,8 @@ function startPage() {
 
   function t(key, vars = {}) {
     const table = window.I18N[lang] || window.I18N.en;
-    const text = table[key] ?? window.I18N.en[key] ?? key;
+    // The app shares these strings; an arrow or a tick at their ends is an icon here.
+    const text = (table[key] ?? window.I18N.en[key] ?? key).replace(/^[\u2039\u2191]\s*|\s*[\u203a\u2713]$/g, "");
     return text.replace(/\{(\w+)\}/g, (_, k) => (k in vars ? String(vars[k]) : ""));
   }
 
@@ -1363,9 +1646,160 @@ function startPage() {
     });
     document.querySelectorAll("[data-i18n-label]").forEach((el) => {
       el.setAttribute("aria-label", t(el.dataset.i18nLabel));
+      if (el.matches(".round, .bare")) el.title = t(el.dataset.i18nLabel); // an icon alone
     });
-    $("#lang").value = lang;
+    setSegs($("#lang"), lang);
   }
+
+  // --- icons and small parts ------------------------------------------------------------
+
+  const SVG = "http://www.w3.org/2000/svg";
+
+  // Says nothing to a screen reader: the control around it does.
+  function icon(name) {
+    const svg = document.createElementNS(SVG, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("aria-hidden", "true");
+    svg.setAttribute("class", "icon" + (FILLED.includes(name) ? " filled" : SOLID.includes(name) ? " solid" : ""));
+    const path = document.createElementNS(SVG, "path");
+    path.setAttribute("d", ICONS[name]);
+    svg.append(path);
+    return svg;
+  }
+
+  // The icons of index.html stand before the words of their control.
+  for (const node of document.querySelectorAll("[data-icon]")) node.prepend(icon(node.dataset.icon));
+  for (const link of document.querySelectorAll("a.link")) link.append(icon("forward"));
+
+  // A control with an icon alone: what it does is its label.
+  function iconOnly(node, name, label) {
+    if (node.dataset.shows !== name) {
+      node.dataset.shows = name;
+      node.replaceChildren(icon(name));
+    }
+    node.setAttribute("aria-label", label);
+    node.title = label;
+    return node;
+  }
+
+  const setPlay = (node, on) => iconOnly(node, on ? "pause" : "play", t(on ? "playPause" : "playPlay"));
+
+  // A segmented control: which option is on, and where the sliding surface sits.
+  function setSegs(box, value) {
+    const options = [...box.querySelectorAll("button")];
+    for (const b of options) b.setAttribute(b.getAttribute("role") === "tab" ? "aria-selected" : "aria-pressed", String(b.dataset.value === String(value)));
+    const at = options.findIndex((b) => b.dataset.value === String(value));
+    box.style.setProperty("--n", String(options.length));
+    box.style.setProperty("--at", String(Math.max(0, at)));
+    box.classList.toggle("none", at < 0);
+  }
+
+  // How far a slider is filled.
+  function paintRange(input) {
+    const [min, max] = [Number(input.min) || 0, Number(input.max) || 0];
+    const share = max > min ? (Number(input.value) - min) / (max - min) : 0;
+    input.style.setProperty("--fill", (share * 100).toFixed(2) + "%");
+  }
+  document.addEventListener("input", (ev) => ev.target.type === "range" && paintRange(ev.target));
+
+  // Left and Right move along a row of tabs, as a screen reader's user expects.
+  document.addEventListener("keydown", (ev) => {
+    const tab = (ev.key === "ArrowLeft" || ev.key === "ArrowRight") && ev.target instanceof Element && ev.target.closest('[role="tab"]');
+    if (!tab) return;
+    const tabs = [...tab.closest('[role="tablist"]').querySelectorAll('[role="tab"]')];
+    const at = tabs.indexOf(tab) + (ev.key === "ArrowRight" ? 1 : -1);
+    if (!tabs[at]) return;
+    ev.preventDefault();
+    const row = tab.closest('[role="tablist"]');
+    tabs[at].click();
+    row.querySelectorAll('[role="tab"]')[at].focus(); // the click may have drawn the row anew
+  });
+
+  // The one accent button of a card, or a quiet one.
+  const setAccent = (node, on) => node.classList.toggle("quiet", !on);
+
+  // A character's avatar: the colour comes from its id, the letter from its name.
+  function paintAvatar(node, id, name) {
+    node.className = "avatar " + castName(id || "narrator");
+    node.textContent = initialOf(name);
+    node.setAttribute("aria-hidden", "true");
+    return node;
+  }
+
+  // News that needs no answer.
+  let toastTimer = null;
+  function toast(text) {
+    const box = $("#toast");
+    box.textContent = text;
+    box.classList.add("on");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => box.classList.remove("on"), 4000);
+  }
+
+  // A question before something is lost or replaced: true for yes. Escape, a tap beside it
+  // and leaving the page are no.
+  const askBox = $("#ask-box");
+  const ASK_GUARD_MS = 400;
+  let askDone = null;
+  let askedAt = 0;
+  function answer(yes) {
+    if (askBox.open) askBox.close();
+    const done = askDone;
+    askDone = null;
+    if (done) done(yes);
+  }
+  function ask(text, yes, danger = false) {
+    answer(false); // a question still open is not answered by the answer to this one
+    askedAt = performance.now();
+    $("#ask-text").textContent = text;
+    $("#ask-yes").textContent = yes;
+    $("#ask-yes").classList.toggle("danger", danger);
+    // In the reader it has the reader's colours, as the other dialogs there.
+    (document.body.classList.contains("in-reader") ? $("#view-read") : document.body).append(askBox);
+    askBox.showModal();
+    $("#ask-no").focus();
+    return new Promise((done) => (askDone = done));
+  }
+  // On a phone "yes" can come up under the finger that just asked: the second tap of a double
+  // tap is not an answer.
+  $("#ask-yes").addEventListener("click", () => performance.now() - askedAt > ASK_GUARD_MS && answer(true));
+  $("#ask-no").addEventListener("click", () => answer(false));
+  askBox.addEventListener("close", () => !askBox.open && answer(false)); // Escape
+  askBox.addEventListener("click", (ev) => {
+    const edge = askBox.getBoundingClientRect();
+    const inside = ev.clientX >= edge.left && ev.clientX < edge.right && ev.clientY >= edge.top && ev.clientY < edge.bottom;
+    if (ev.target === askBox && !inside) answer(false);
+  });
+
+  // --- light and dark -------------------------------------------------------------------
+
+  // Auto, light or dark, kept in this browser. i18n.js puts it on the page before the first
+  // paint. The reader's page has colours of its own.
+  const systemDark = matchMedia("(prefers-color-scheme: dark)");
+
+  function showTheme() {
+    const theme = validTheme(localStorage.getItem("theme"));
+    if (theme === "auto") delete document.documentElement.dataset.theme;
+    else document.documentElement.dataset.theme = theme;
+    setSegs($("#theme"), theme);
+    showBarColour();
+  }
+
+  // The browser's own bar takes the page's colour.
+  function showBarColour() {
+    const page = document.body.classList.contains("in-reader") ? $("#view-read") : document.documentElement;
+    $('meta[name="theme-color"]').content = getComputedStyle(page).getPropertyValue("--background").trim();
+  }
+  systemDark.addEventListener("change", showBarColour);
+
+  $("#theme").addEventListener("click", (ev) => {
+    const b = ev.target.closest("button[data-value]");
+    if (!b) return;
+    keep("theme", b.dataset.value);
+    showTheme();
+  });
+
+  const smooth = () => (matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth");
 
   // --- storage ----------------------------------------------------------------------
 
@@ -1446,7 +1880,8 @@ function startPage() {
   }
 
   // back: [href, i18n key] for the header's back link, or null on a tab's first view.
-  function show(name, heading = null, back = null) {
+  // sub: a line under the heading.
+  function show(name, heading = null, back = null, sub = "") {
     // First, while its text is still on screen: the reader measures where the user is.
     if (name !== "read") leaveReader();
     VIEWS.forEach((v) => {
@@ -1459,13 +1894,16 @@ function startPage() {
     link.hidden = !back;
     if (back) {
       link.href = back[0];
-      link.textContent = t(back[1]);
+      link.setAttribute("aria-label", t(back[1]));
+      link.title = t(back[1]);
     }
-    document.title = heading ?? t("appTitle");
+    $("#subheading").textContent = sub;
+    $("#subheading").hidden = !sub;
+    $("#bar-shelf").hidden = name !== "shelf";
+    document.title = [heading ?? t("appTitle"), sub].filter(Boolean).join(" \u00b7 ");
     document.body.classList.toggle("in-reader", name === "read");
     document.body.classList.toggle("no-tabs", !(name in TAB_OF));
     const tab = TAB_OF[name];
-    $("#tabs").dataset.active = tab || ""; // where the sliding surface sits
     for (const button of document.querySelectorAll("#tabs [data-tab]")) {
       if (button.dataset.tab === tab) button.setAttribute("aria-current", "page");
       else button.removeAttribute("aria-current");
@@ -1474,6 +1912,7 @@ function startPage() {
     if (name !== "voices") stopVoiceAudio();
     if (name !== "production") stopPreview();
     if (name !== "models" && modelCard) modelCard.reset(); // no key stays in a hidden field
+    showBarColour();
     showMini();
   }
 
@@ -1554,7 +1993,7 @@ function startPage() {
       const jobs = t("queueJobs", { queued: queue.jobs.queued, running: queue.jobs.running });
       box.querySelector(".queue-state").textContent = (queue.paused ? t("queuePaused") : t("queueRunning")) + jobs;
       box.classList.toggle("paused", queue.paused);
-      box.querySelector(".queue-toggle").textContent = queue.paused ? t("resume") : t("pause");
+      box.querySelector(".queue-toggle").replaceChildren(icon(queue.paused ? "play" : "pause"), el("span", "", queue.paused ? t("resume") : t("pause")));
     });
   }
 
@@ -1814,13 +2253,14 @@ function startPage() {
   // --- the shelf ------------------------------------------------------------------------
 
   // The start screen: the continue card, search, five orders, a list or a grid of covers,
-  // groups as tabs, and a menu per book (its ⋯ button, a long press, or a right click)
+  // groups as tabs, and a menu per book (its "more" button, a long press, or a right click)
   // with the shelf's actions. The arrangement (title, author, group, pin, manual order,
   // cover) is kept on the laptop, so the phone app shows the same shelf.
   let shelf = null; // {books, groups} as the laptop listed them
   let shelfQuery = "";
   const placesAsked = new Set(); // books whose places were asked of the laptop this visit
   const bookDetails = new Map(); // book id -> its details, for the continue card
+  const summaries = new Map(); // book id -> its entry in the book list, which knows its cover
   const LONG_PRESS_MS = 550;
 
   const shelfPrefs = () => validPrefs(readJSON("shelf:prefs"));
@@ -1847,6 +2287,7 @@ function startPage() {
       books: Array.isArray(data && data.books) ? data.books.filter((b) => b && Logic.BOOK_ID_RE.test(b.id)) : [],
       groups: validGroups(data && data.groups),
     };
+    shelf.books.forEach((b) => summaries.set(b.id, b));
   }
 
   async function showShelf() {
@@ -1882,14 +2323,27 @@ function startPage() {
       return;
     }
     if (shown === "shelf") renderShelf();
-    $("#shelf-msg").textContent = message;
+    $("#shelf-msg").textContent = "";
+    if (message) toast(message);
   }
 
+  // Decoration: the title is written beside every cover. small: a cover in a row.
   function coverOf(summary, small = false) {
-    const box = el("div", "cover" + (small ? " small" : ""));
+    const box = el("div", "cover");
+    box.setAttribute("aria-hidden", "true");
     const made = () => {
-      box.replaceChildren(el("span", "cover-title", summary.title));
-      box.classList.add("made");
+      const set = coverTitle(summary.title);
+      const words = el("span", "cover-title " + set.way, set.way === "across" ? set.text : null);
+      if (set.way === "down") words.append(...set.columns.map((column) => el("span", "", column)));
+      words.style.setProperty("--type", String(set.size));
+      box.replaceChildren(words);
+      const field = coverField(set, small ? 68 : 110);
+      if (field > 0) {
+        const lines = el("span", "cover-field");
+        lines.style.setProperty("--field", (field * 100).toFixed(1) + "%");
+        lines.style.setProperty("--step", small ? "5px" : "7px");
+        box.append(lines);
+      }
       box.style.background = coverColour(summary.title);
     };
     const version = coverVersion(summary);
@@ -1905,20 +2359,25 @@ function startPage() {
     return box;
   }
 
-  function entryMeta(e) {
-    const parts = [];
-    const p = progressOf(e);
-    if (p !== null) parts.push(percent(p));
-    const production = e.summary.production;
-    if (production && production.audio > 0) parts.push(t("shelfAudio", { done: fmt(production.audio), total: fmt(e.summary.chapter_count) }));
-    if (production) {
-      const stage = studioStage(production, e.summary.chapter_count);
-      if (stage.key === "approval" || stage.key === "rendering" || stage.key === "analysing") parts.push(stageText(stage));
-    }
-    return parts.join(" · ");
+  // What is under way, and how much can be heard: [text, whether there is something to hear].
+  function audioTags({ summary }) {
+    const production = summary.production;
+    if (!production) return [];
+    const tags = [];
+    if (production.audio > 0) tags.push([t("shelfAudio", { done: fmt(production.audio), total: fmt(summary.chapter_count) }), true]);
+    const stage = studioStage(production, summary.chapter_count);
+    if (stage.key === "approval" || stage.key === "rendering" || stage.key === "analysing") tags.push([stageText(stage), false]);
+    return tags;
   }
 
-  function shelfItem(e) {
+  // Its size, and how far into it the reader is; under a cover only the last.
+  function entryMeta(e, grid) {
+    const p = progressOf(e);
+    const size = grid ? [] : [t("chapterCount", { n: fmt(e.summary.chapter_count) }), e.summary.chars ? t("charCount", { n: fmt(e.summary.chars) }) : ""];
+    return [...size, p === null ? "" : percent(p)].filter(Boolean).join(" \u00b7 ");
+  }
+
+  function shelfItem(e, grid) {
     const { summary } = e;
     const li = el("li", "shelf-book");
     li.dataset.id = summary.id;
@@ -1928,16 +2387,16 @@ function startPage() {
     const title = el("strong", "", summary.title);
     text.append(title);
     if (summary.author) text.append(el("span", "author", summary.author));
+    const meta = entryMeta(e, grid);
+    if (meta) text.append(el("span", "meta", meta));
     const badges = el("span", "badges");
-    if (summary.pinned) badges.append(el("span", "badge", t("shelfPinned")));
-    if (isNew(e)) badges.append(el("span", "badge new", t("shelfNew")));
+    for (const [text, heard] of audioTags(e)) badges.append(el("span", heard ? "badge new" : "badge", text));
+    if (isNew(e)) badges.append(el("span", "badge", t("shelfNew")));
     else if (newAudio(e)) badges.append(el("span", "badge new", t("shelfNewAudio")));
+    if (summary.pinned) badges.append(el("span", "badge", t("shelfPinned")));
     if (badges.childElementCount > 0) text.append(badges);
-    const meta = entryMeta(e);
-    if (meta) text.append(el("span", "muted meta", meta));
-    link.append(coverOf(summary), text);
-    const more = button("⋯", () => openBookMenu(summary.id), "plain more");
-    more.setAttribute("aria-label", t("shelfActions"));
+    link.append(coverOf(summary, !grid), text);
+    const more = iconOnly(button("", () => openBookMenu(summary.id), "bare more"), "more", t("shelfActions") + ": " + summary.title);
     li.append(link, more);
     // A long press (or a right click) opens the book's menu instead of the book.
     let timer = null;
@@ -1980,22 +2439,24 @@ function startPage() {
     const sortBox = $("#shelf-sort");
     if (sortBox.dataset.lang !== lang) {
       sortBox.dataset.lang = lang;
-      sortBox.replaceChildren(...SHELF_SORTS.map((s) => option(s, t("shelfOrder", { sort: t("sort." + s) }))));
+      sortBox.replaceChildren(...SHELF_SORTS.map((s) => option(s, t("sort." + s))));
     }
     sortBox.value = prefs.sort;
-    $("#shelf-view").textContent = prefs.view === "list" ? t("shelfGrid") : t("shelfList");
+    const grid = prefs.view !== "list";
+    iconOnly($("#shelf-view"), grid ? "list" : "covers", grid ? t("shelfList") : t("shelfGrid"));
     $("#shelf-search").placeholder = t("shelfSearch");
+    $("#group-name").placeholder = t("shelfGroupName");
     // The group tabs: All, each group, Ungrouped; none while there are no groups.
     const tab = validTab(localStorage.getItem("shelf:tab") || "all", groups);
     const tabs = $("#shelf-tabs");
     tabs.hidden = groups.length === 0;
+    const tabName = (id) => (id === "all" ? t("shelfAll") : id === "none" ? t("shelfUngrouped") : groups.find((g) => g.id === id).name);
     tabs.replaceChildren(
       ...groupTabs(groups).map((id) => {
-        const name = id === "all" ? t("shelfAll") : id === "none" ? t("shelfUngrouped") : groups.find((g) => g.id === id).name;
-        const b = button(name, () => {
+        const b = button(tabName(id), () => {
           keep("shelf:tab", id);
           renderShelf();
-        }, "plain");
+        });
         b.setAttribute("role", "tab");
         b.setAttribute("aria-selected", String(id === tab));
         return b;
@@ -2004,7 +2465,9 @@ function startPage() {
     const shownEntries = sortEntries(searchEntries(inTab(all, tab, groups), shelfQuery), prefs.sort, lang);
     const list = $("#shelf-books");
     list.className = "shelf view-" + prefs.view;
-    list.replaceChildren(...shownEntries.map(shelfItem));
+    list.replaceChildren(...shownEntries.map((e) => shelfItem(e, grid)));
+    $("#shelf-heading").textContent = tabName(tab);
+    $("#shelf-count").textContent = fmt(shownEntries.length);
     const empty = $("#shelf-empty");
     empty.hidden = shownEntries.length > 0;
     empty.textContent = books.length === 0 ? t("noBooks") : t("shelfNoMatch");
@@ -2017,23 +2480,27 @@ function startPage() {
     card.hidden = !e;
     if (!e) return;
     const { summary } = e;
-    $("#continue-cover").replaceWith(Object.assign(coverOf(summary, true), { id: "continue-cover" }));
+    $("#continue-cover").replaceWith(Object.assign(coverOf(summary), { id: "continue-cover" }));
     $("#continue-title").textContent = summary.title;
     $("#continue-read").href = "#/read/" + summary.id;
     $("#continue-listen").onclick = () => {
       pendingListen = summary.id;
       go("#/read/" + summary.id);
     };
-    $("#continue-listen").hidden = !(summary.production && summary.production.audio > 0);
+    const heard = Boolean(summary.production && summary.production.audio > 0);
+    $("#continue-listen").hidden = !heard;
+    setAccent($("#continue-read"), !heard); // listening first, where there is something to hear
     const details = bookDetails.get(summary.id);
     const parts = [];
     if (details && e.position) {
       const ch = details.chapters.find((c) => c.index === e.position.chapter);
       if (ch) parts.push(chapterName(ch));
     }
+    $("#continue-meta").textContent = parts.join(" \u00b7 ");
     const p = progressOf(e);
-    if (p !== null) parts.push(percent(p));
-    $("#continue-meta").textContent = parts.join(" · ");
+    $("#continue-progress").hidden = p === null;
+    $("#continue-bar").value = p ?? 0;
+    $("#continue-percent").textContent = p === null ? "" : percent(p);
     if (!details) {
       api(bookPath(summary.id)).then(
         (book) => {
@@ -2054,9 +2521,20 @@ function startPage() {
     setPrefs({ view: shelfPrefs().view === "list" ? "grid" : "list" });
     renderShelf();
   });
+  // On a phone the field opens from its button; closing it ends the search.
+  $("#search-open").addEventListener("click", () => {
+    const open = $("#search-box").classList.toggle("open");
+    $("#search-open").setAttribute("aria-expanded", String(open));
+    if (open) return $("#shelf-search").focus();
+    if (!shelfQuery) return;
+    shelfQuery = $("#shelf-search").value = "";
+    renderShelf();
+  });
   $("#shelf-search").addEventListener("input", (ev) => {
     if (ev.isComposing) return; // not while an input method is putting a word together
     shelfQuery = ev.target.value;
+    $("#search-box").classList.add("open"); // in case the window gets narrow
+    $("#search-open").setAttribute("aria-expanded", "true");
     renderShelf();
   });
   $("#shelf-search").addEventListener("compositionend", (ev) => {
@@ -2070,15 +2548,19 @@ function startPage() {
     const file = input.files && input.files[0];
     input.value = "";
     if (!file) return;
-    const msg = $("#shelf-msg");
+    // The button stays at the top while the shelf scrolls: what it says is brought into view.
+    const say = (text) => {
+      $("#shelf-msg").textContent = text;
+      if (text) $("#shelf-msg").scrollIntoView({ block: "nearest" });
+    };
     if (file.size > MAX_IMPORT_BYTES) {
-      msg.textContent = t("err.too_large");
+      say(t("err.too_large"));
       return;
     }
     const label = input.closest("label");
     label.classList.add("busy");
     input.disabled = true;
-    msg.textContent = t("uploading");
+    say(t("uploading"));
     try {
       const { id } = await api("/api/books", {
         method: "POST",
@@ -2089,11 +2571,11 @@ function startPage() {
           "Content-Type": "application/octet-stream",
         },
       });
-      msg.textContent = "";
+      say("");
       go("#/read/" + id);
     } catch (err) {
       if (err.status === 401) return fail(err);
-      msg.textContent = errorText(err);
+      say(errorText(err));
     } finally {
       label.classList.remove("busy");
       input.disabled = false;
@@ -2123,8 +2605,8 @@ function startPage() {
     $("#menu-title").textContent = summary.title;
     const act = (name) => menuBox.querySelector('[data-act="' + name + '"]');
     const started = summary.production && (summary.production.analysed > 0 || summary.production.audio > 0);
-    act("studio").textContent = started ? t("menuStudio") : t("menuMake");
-    act("pin").textContent = summary.pinned ? t("shelfUnpin") : t("shelfPin");
+    act("studio").lastElementChild.textContent = started ? t("menuStudio") : t("menuMake");
+    act("pin").lastElementChild.textContent = summary.pinned ? t("shelfUnpin") : t("shelfPin");
     const groupBox = $("#menu-group");
     groupBox.replaceChildren(option("", t("shelfUngrouped")), ...shelf.groups.map((g) => option(g.id, g.name)));
     groupBox.value = shelf.groups.some((g) => g.id === summary.group) ? summary.group : "";
@@ -2194,7 +2676,7 @@ function startPage() {
       case "delete": {
         // The laptop stops the book's jobs, waits for its workers to leave the book,
         // and moves it to the trash (Me › Trash restores it).
-        if (!confirm(t("webDeleteConfirm", { title: summary.title }))) return;
+        if (!(await ask(t("webDeleteConfirm", { title: summary.title }), t("shelfDelete"), true))) return;
         const controls = [...menuBox.querySelectorAll("button, select, input")];
         controls.forEach((c) => (c.disabled = true));
         $("#menu-msg").textContent = t("shelfDeleting");
@@ -2295,11 +2777,12 @@ function startPage() {
         const save = button(t("shelfRename"), () => {
           const text = cleanName(name.value, MAX_GROUP_NAME);
           if (text && text !== g.name) groupChange(() => api("/api/shelf/groups/" + g.id, { method: "POST", body: { name: text } }));
-        }, "plain");
-        const drop = button(t("shelfGroupDelete"), () => {
-          if (confirm(t("shelfGroupDeleteConfirm", { name: g.name })))
+        }, "quiet small-key");
+        const drop = button("", async () => {
+          if (await ask(t("shelfGroupDeleteConfirm", { name: g.name }), t("shelfGroupDelete"), true))
             groupChange(() => api("/api/shelf/groups/" + g.id + "/delete", { method: "POST" }));
-        }, "plain danger");
+        }, "bare danger");
+        iconOnly(drop, "trash", t("shelfGroupDelete") + ": " + g.name);
         li.append(name, save, drop);
         return li;
       }),
@@ -2365,6 +2848,7 @@ function startPage() {
     if (seq !== viewSeq || location.hash !== "#/studio") return;
     rerender = showStudio;
     const books = Array.isArray(data && data.books) ? data.books : [];
+    books.forEach((b) => summaries.set(b.id, b));
     const placed = books.map((summary) => {
       const stage = summary.production ? studioStage(summary.production, summary.chapter_count) : { key: "idle" };
       return { summary, stage, group: studioGroup(stage) };
@@ -2379,12 +2863,25 @@ function startPage() {
             const li = el("li");
             const a = el("a");
             a.href = "#/studio/" + summary.id;
-            a.append(el("strong", "", summary.title), el("span", "muted", stageText(stage)));
+            const words = el("span", "words");
+            words.append(el("strong", "", summary.title), el("span", "stage" + (stage.key === "approval" ? " wait" : stage.key === "failed" ? " failed" : ""), stageText(stage)));
+            if (studioBusy(stage) && stage.total > 0) {
+              const bar = el("progress");
+              bar.max = stage.total;
+              bar.value = stage.done;
+              bar.setAttribute("aria-hidden", "true"); // the words say it
+              words.append(bar);
+            }
+            a.append(coverOf(summary, true), words, icon("forward"));
             li.append(a);
             return li;
           }),
         );
-        return [el("h2", "group-head", t(label)), list];
+        const head = el("div", "section-head");
+        head.append(el("h2", "", t(label)), el("span", "num", fmt(members.length)));
+        const box = el("section", "studio-group");
+        box.append(head, list);
+        return [box];
       }),
     );
     $("#studio-empty").hidden = books.length > 0;
@@ -2403,13 +2900,23 @@ function startPage() {
   // own (it never moves the book's places), approval, rendering, and "render this next"
   // per chapter. A long chapter list has two floating shortcuts: go to chapter N, and
   // back to the top.
+  let coverAsked = null;
   async function showProduction(id) {
     stopPolling();
     const seq = ++viewSeq;
     const hash = "#/studio/" + id;
-    const [book] = await Promise.all([api(bookPath(id)), loadQueue()]);
+    // The book list knows the cover; asked for once, when this page is the first one shown.
+    const listed = summaries.has(id) || coverAsked === id ? null : loadShelf().catch(() => {});
+    const [book] = await Promise.all([api(bookPath(id)), loadQueue(), listed]);
+    coverAsked = id; // not before: a page that failed to load asks again
     if (seq !== viewSeq || location.hash !== hash) return;
     rerender = () => showProduction(id);
+    const cover = coverOf({ id, title: book.title, cover: summaries.get(id)?.cover });
+    if ($("#prod-cover").dataset.of !== cover.outerHTML) {
+      cover.dataset.of = cover.outerHTML; // a poll does not draw it again
+      cover.id = "prod-cover";
+      $("#prod-cover").replaceWith(cover);
+    }
     rememberChapters(book);
     $("#prod-stage").textContent = stageText(studioStage(Logic.productionOf(book), book.chapters.length));
     $("#book-count").textContent = fmt(book.chapter_count);
@@ -2417,7 +2924,9 @@ function startPage() {
     $("#book-split").hidden = book.split !== "none";
     $("#prod-read").href = "#/read/" + id;
     const sel = pickState(id, book);
-    $("#chapters").replaceChildren(...book.chapters.map((ch, pos) => chapterRow(id, book, ch, pos, sel)));
+    const lines = chapterLines(book.chapters, chapterName);
+    $("#chapters").replaceChildren(...book.chapters.map((ch, pos) => chapterRow(id, book, ch, pos, sel, lines[pos])));
+    $("#chapters-count").textContent = fmt(book.chapters.length);
     jumpKinds = book.chapters.map((ch) => ch.kind);
     $("#prod-jump").hidden = jumpCount(jumpKinds) < JUMP_FROM;
     renderAttribution(id, book);
@@ -2442,7 +2951,7 @@ function startPage() {
   }
   window.addEventListener("scroll", showTopShortcut, { passive: true });
 
-  $("#prod-top").addEventListener("click", () => window.scrollTo({ top: 0, behavior: "smooth" }));
+  $("#prod-top").addEventListener("click", () => window.scrollTo({ top: 0, behavior: smooth() }));
 
   $("#prod-jump").addEventListener("click", () => {
     const hint = t("jumpHint", { n: fmt(jumpCount(jumpKinds)) });
@@ -2468,17 +2977,21 @@ function startPage() {
       return;
     }
     jumpBox.close();
-    row.scrollIntoView({ block: "start", behavior: "smooth" });
+    row.scrollIntoView({ block: "start", behavior: smooth() });
     for (const old of document.querySelectorAll("#chapters li.flash")) old.classList.remove("flash");
     row.classList.add("flash");
     clearTimeout(flashTimer);
     flashTimer = setTimeout(() => row.classList.remove("flash"), FLASH_MS);
   });
 
-  function chapterRow(id, book, ch, pos, sel) {
+  function chapterRow(id, book, ch, pos, sel, line) {
     const li = el("li");
-    let name = el("span", "", chapterName(ch));
-    name.classList.toggle("done", ch.attributed);
+    const name = el("span", "name");
+    // While chapters are chosen, the number is the row's place in the list, because the range
+    // counts so; the name then keeps the number it has in the book.
+    name.append(el("span", "num place", sel.scope === "pick" ? String(pos + 1) : line.number));
+    name.append(el("span", "words", sel.scope === "pick" ? chapterName(ch) : line.name));
+    if (ch.attributed) name.append(icon("check"), el("span", "unseen", t("webAnalysed")));
     if (sel.scope === "pick") {
       // Choosing chapters to analyse: the whole row is the switch, coloured when chosen.
       const chosen = sel.chosen.has(ch.index);
@@ -2504,13 +3017,13 @@ function startPage() {
           toggle();
         }
       });
-      const wrap = el("span", "pick");
-      wrap.append(el("span", "num", String(pos + 1)), name);
-      name = wrap;
     }
     const side = el("span", "side");
-    if (ch.audio_seconds > 0) side.append(el("span", "muted", "♪ " + clock(ch.audio_seconds) + (ch.audio_stale ? " *" : "")));
-    else side.append(el("span", "muted", t("charCount", { n: fmt(ch.chars) })));
+    if (ch.audio_seconds > 0) {
+      const audio = el("span", "num audio");
+      audio.append(icon("listen"), clock(ch.audio_seconds) + (ch.audio_stale ? " *" : ""));
+      side.append(audio);
+    } else side.append(el("span", "num", t("charCount", { n: fmt(ch.chars) })));
     // "Render this next" (decision 6): only where it would change something.
     const next = renderNext(book.render, ch);
     if (next) {
@@ -2528,7 +3041,7 @@ function startPage() {
               ev.target.disabled = false;
               ev.target.textContent = errorText(err);
             }
-          }, "plain small"),
+          }, "quiet small-key"),
         );
       }
     }
@@ -2642,10 +3155,12 @@ function startPage() {
     const provider = model.provider_name;
     peakLine.textContent = a.peak_now ? t("peakNow", { time: hhmm(a.peak_ends), provider }) : t("offpeakNow", { provider });
     const scope = $("#attrib-scope");
-    scope.value = sel.scope;
-    scope.disabled = active;
-    scope.onchange = () => {
-      sel.scope = scope.value;
+    setSegs(scope, sel.scope);
+    for (const b of scope.querySelectorAll("button")) b.disabled = active;
+    scope.onclick = (ev) => {
+      const b = ev.target.closest("button[data-value]");
+      if (!b || b.dataset.value === sel.scope) return;
+      sel.scope = b.dataset.value;
       Promise.resolve(rerender()).catch(fail);
     };
     const range = $("#attrib-range");
@@ -2670,6 +3185,7 @@ function startPage() {
     const nothingChosen = sel.scope === "pick" && sel.chosen.size === 0;
     toggle.hidden = !active && left.length === 0 && !nothingChosen;
     toggle.disabled = !active && nothingChosen;
+    setAccent(toggle, !active);
     toggle.textContent = active ? t("attribStop") : a.chapters_done > 0 || a.failed.length > 0 ? t("attribContinue") : t("attribStart");
     toggle.onclick = async () => {
       toggle.disabled = true;
@@ -2688,11 +3204,9 @@ function startPage() {
     const link = $("#cast-link");
     link.hidden = a.chapters_done === 0;
     link.href = "#/studio/" + id + "/cast";
-    link.textContent = t("castLink");
     const voicesLink = $("#voices-link");
     voicesLink.hidden = a.chapters_done === 0;
     voicesLink.href = "#/studio/" + id + "/voices";
-    voicesLink.textContent = t("voicesLink");
   }
 
   // The trial chapter's own small player, inside Studio.
@@ -2742,6 +3256,7 @@ function startPage() {
     const behind = (c) => c.attributed && (!has(c) || c.audio_stale);
     const missing = r.approved ? book.chapters.some(behind) : !firstReady || first.audio_stale;
     toggle.hidden = !active && !missing;
+    setAccent(toggle, !active && (r.approved || !firstReady)); // else approving is the main one
     toggle.textContent = active ? t("voicesStop") : r.approved ? t("voicesContinue") : firstReady ? t("renderAgain") : t("renderStart");
     const post = async (control, action) => {
       control.disabled = true;
@@ -2768,13 +3283,15 @@ function startPage() {
 
   function castItem(c) {
     const li = el("li");
+    const about = el("div", "about");
     const who = el("div", "who");
-    who.append(el("strong", "", c.name), el("span", "muted", t("castLines", { n: fmt(c.lines) })));
-    li.append(who);
-    if (c.aliases.length) li.append(el("div", "aliases", c.aliases.join(t("listSep"))));
+    who.append(el("strong", "", c.name), el("span", "num", t("castLines", { n: fmt(c.lines) })));
+    about.append(who);
+    if (c.aliases.length) about.append(el("div", "aliases", c.aliases.join(t("listSep"))));
     const traits = [c.gender, c.age_band].filter((x) => x && x !== "unknown").map((x) => t("trait." + x));
-    if (traits.length) li.append(el("div", "traits", traits.join(" · ")));
-    if (c.voice) li.append(el("div", "voice", c.voice));
+    if (traits.length) about.append(el("div", "traits", traits.join(" \u00b7 ")));
+    if (c.voice) about.append(el("div", "voice", c.voice));
+    li.append(paintAvatar(el("span"), c.id, c.name), about);
     return li;
   }
 
@@ -2805,7 +3322,7 @@ function startPage() {
     joint.textContent = t("castJoint", {
       list: cast.joint.map((j) => j.names.join("+") + " (" + fmt(j.lines) + ")").join(t("listSep")),
     });
-    show("cast", t("castTitle") + " · " + book.title, ["#/studio/" + id, "backBook"]);
+    show("cast", t("castTitle"), ["#/studio/" + id, "backBook"], book.title);
   }
 
   // --- voices ---------------------------------------------------------------------------
@@ -2814,15 +3331,21 @@ function startPage() {
   let playingButton = null; // the play button whose clip is playing
   function stopVoiceAudio() {
     voicePlayer.pause();
-    if (playingButton) playingButton.textContent = playingButton.dataset.label;
+    if (playingButton) iconOnly(playingButton, "play", playingButton.dataset.label);
     playingButton = null;
+  }
+
+  // Said in the clip's own row.
+  function voiceFailed(play) {
+    iconOnly(play, "play", play.dataset.label);
+    play.parentElement.querySelector(".state").textContent = t("voicePlayFailed");
   }
   voicePlayer.addEventListener("ended", () => {
     stopVoiceAudio();
     refreshIfStale();
   });
   voicePlayer.addEventListener("error", () => {
-    if (playingButton) playingButton.textContent = t("voicePlayFailed");
+    if (playingButton) voiceFailed(playingButton);
     playingButton = null;
     refreshIfStale();
   });
@@ -2849,18 +3372,23 @@ function startPage() {
   const voicePost = (id, path, body) => api(bookPath(id) + "/voices" + path, { method: "POST", body });
 
   function candidateBox(id, member, round, c) {
-    const box = el("div", "cand");
+    const box = el("li", "cand");
     const chosen = member.chosen && member.chosen.round === round.round && member.chosen.n === c.n;
     box.classList.toggle("chosen", Boolean(chosen));
-    const play = el("button");
+    const play = el("button", "round");
     play.type = "button";
-    play.dataset.label = "▶ " + c.n;
-    play.textContent = play.dataset.label;
-    const choose = el("button", "pick", chosen ? t("voiceChosen") : t("voicePick"));
+    play.dataset.label = t("webVoicePlay", { n: c.n });
+    iconOnly(play, "play", play.dataset.label);
+    const state = el("span", "state muted");
+    state.setAttribute("role", "status");
+    const choose = el("button", "pick small-key", chosen ? t("voiceChosen") : t("voicePick"));
     choose.type = "button";
+    choose.setAttribute("aria-pressed", String(Boolean(chosen)));
+    choose.setAttribute("aria-label", choose.textContent + ": " + t("webVoice", { n: c.n }));
+    box.append(play, el("span", "words", t("webVoice", { n: c.n })), state);
     if (!c.ready) {
-      play.disabled = choose.disabled = true;
-      box.append(play, el("span", "muted", c.failed ? voiceError(c.failed) : t("voiceWaiting")));
+      play.disabled = true;
+      state.textContent = c.failed ? voiceError(c.failed) : t("voiceWaiting");
       return box;
     }
     const base = bookPath(id) + "/voices/" + member.slot + "/" + round.round + "/" + c.n;
@@ -2872,11 +3400,12 @@ function startPage() {
         return;
       }
       playingButton = play;
-      play.textContent = "■ " + c.n;
+      state.textContent = "";
+      iconOnly(play, "stop", t("webVoiceStop", { n: c.n }));
       voicePlayer.src = base + "/line.wav";
       voicePlayer.play().catch(() => {
         if (playingButton === play) {
-          play.textContent = t("voicePlayFailed");
+          voiceFailed(play);
           playingButton = null;
           refreshIfStale();
         }
@@ -2892,28 +3421,28 @@ function startPage() {
         fail(err);
       }
     };
-    box.append(play, choose);
+    box.append(choose);
     return box;
   }
 
   function voiceItem(id, member) {
-    const li = el("li");
+    const li = el("li", "card voice-card");
+    li.dataset.id = member.id;
+    li.dataset.picked = member.chosen ? "1" : "";
+    const name = member.narrator ? t("narrator") : member.name;
     const who = el("div", "who");
-    who.append(el("strong", "", member.narrator ? t("narrator") : member.name));
-    if (member.chosen) who.append(el("span", "chosen-tag", t("voiceChosenTag", { round: member.chosen.round, n: member.chosen.n })));
+    const words = el("div", "words");
+    words.append(el("strong", "", name));
+    if (member.voice) words.append(el("div", "desc", member.voice));
+    who.append(paintAvatar(el("span"), member.id, name), words);
     li.append(who);
-    if (member.voice) li.append(el("div", "desc", member.voice));
     for (const round of member.rounds) {
-      const box = el("div", "round");
-      const label = el(
-        "div",
-        "round-label",
-        round.description ? t("voiceRoundOwn", { round: round.round, text: round.description }) : t("voiceRound", { round: round.round }),
-      );
-      const cands = el("div", "cands");
+      // Its heading says nothing when it is the only one, made from the description above.
+      if (round.description || member.rounds.length > 1)
+        li.append(el("div", "round-label", round.description ? t("voiceRoundOwn", { round: round.round, text: round.description }) : t("voiceRound", { round: round.round })));
+      const cands = el("ul", "cands");
       cands.append(...round.candidates.map((c) => candidateBox(id, member, round, c)));
-      box.append(label, cands);
-      li.append(box);
+      li.append(cands);
     }
     if (member.rounds.length) {
       const more = el("details");
@@ -2934,12 +3463,46 @@ function startPage() {
           send.disabled = false;
           fail(err);
         }
-      });
+      }, "quiet");
       more.append(el("summary", "", t("voiceDescribe")), area, send);
       li.append(more);
     }
     return li;
   }
+
+  // All of them, or those still without a voice. Who has just been picked stays in the
+  // second list until it is chosen again, or the page is opened again.
+  let voicesLeft = false;
+  let leftIds = new Set();
+  let voicesOf = []; // the characters shown, as the laptop has them
+
+  function filterVoices() {
+    const left = voicesOf.filter((m) => !m.chosen).length;
+    const box = $("#voices-filter");
+    box.hidden = !voicesOf.some((m) => m.rounds.length);
+    if (box.hidden) voicesLeft = false;
+    const [all, none] = box.querySelectorAll("button");
+    all.textContent = t("webVoicesAll", { n: fmt(voicesOf.length) });
+    none.textContent = t("webVoicesLeft", { n: fmt(left) });
+    setSegs(box, voicesLeft ? "left" : "all");
+    const rows = [...$("#voices-list").children];
+    for (const m of voicesOf) if (!m.chosen) leftIds.add(m.id); // also one found since
+    for (const li of rows) li.hidden = voicesLeft && !leftIds.has(li.dataset.id); // by id: the rows may be older than voicesOf
+    $("#voices-none").hidden = !(voicesLeft && rows.every((li) => li.hidden));
+    $("#subheading").textContent = [voicesTitle, box.hidden ? "" : t("webVoicesPicked", { n: fmt(voicesOf.length - left), total: fmt(voicesOf.length) })].filter(Boolean).join(" \u00b7 ");
+  }
+  let voicesTitle = "";
+
+  $("#voices-filter").addEventListener("click", (ev) => {
+    const b = ev.target.closest("button[data-value]");
+    if (!b) return;
+    voicesLeft = b.dataset.value === "left";
+    leftIds = new Set(voicesOf.filter((m) => !m.chosen).map((m) => m.id));
+    filterVoices();
+    if (!playingButton || playingButton.offsetParent) return;
+    stopVoiceAudio(); // its row has just been put away
+    refreshIfStale();
+  });
 
   let voicesShown = null;
   let voicesStale = false; // a refresh skipped rebuilding the list (typing or playing)
@@ -2973,6 +3536,7 @@ function startPage() {
     const missing = v.characters.some((m) => !m.rounds.length || m.rounds.some((r) => r.candidates.some((c) => !c.ready && !c.failed)));
     const toggle = $("#voices-toggle");
     toggle.hidden = !active && !missing;
+    setAccent(toggle, !active);
     toggle.textContent = active ? t("voicesStop") : v.characters.some((m) => m.rounds.length) ? t("voicesContinue") : t("voicesStart");
     toggle.onclick = async () => {
       toggle.disabled = true;
@@ -2994,8 +3558,13 @@ function startPage() {
       voicesStale = false;
       pendingForce = false;
     } else voicesStale = true;
+    if (voicesShown !== id) voicesLeft = false;
+    if ($("#view-voices").hidden) leftIds = new Set();
     voicesShown = id;
-    show("voices", t("voicesTitle") + " · " + book.title, ["#/studio/" + id, "backBook"]);
+    voicesOf = v.characters;
+    voicesTitle = book.title;
+    show("voices", t("voicesTitle"), ["#/studio/" + id, "backBook"], book.title);
+    filterVoices();
     if (active) scheduleVoicePoll(id);
   }
 
@@ -3004,7 +3573,7 @@ function startPage() {
   async function showMe() {
     rerender = showMe;
     $("#me-paired").textContent = t("webPaired", { host: location.host });
-    $("#lang").value = lang;
+    setSegs($("#lang"), lang);
     show("me", t("tabMe"));
     loadModelLine();
     loadTrash();
@@ -3049,6 +3618,7 @@ function startPage() {
       },
       load: () => api("/api/models"),
       changed: () => {},
+      ask: (text) => ask(text, t("keyDelete"), true),
     });
     modelCard.relabel();
     const at = modelCard.version();
@@ -3073,7 +3643,7 @@ function startPage() {
     $("#trash-help").textContent = books.length > 0 ? t("trashHelp", { size: byteSize(size) }) : t("trashNone");
     $("#trash-empty").hidden = books.length === 0;
     $("#trash-empty").onclick = async () => {
-      if (!confirm(t("trashEmptyConfirm", { n: fmt(books.length) }))) return;
+      if (!(await ask(t("trashEmptyConfirm", { n: fmt(books.length) }), t("trashEmpty"), true))) return;
       $("#trash-empty").disabled = true;
       try {
         // The books counted in the question, not whatever the trash holds by now (books
@@ -3085,7 +3655,8 @@ function startPage() {
           (ids) => api("/api/trash/empty", { method: "POST", body: { books: ids } }),
           (err) => err.status === 409,
         );
-        msg.textContent = t("trashEmptied");
+        msg.textContent = "";
+        toast(t("trashEmptied"));
       } catch (err) {
         if (err.status === 401) return fail(err);
         msg.textContent = errorText(err);
@@ -3100,26 +3671,29 @@ function startPage() {
         const li = el("li", "trash-row");
         const text = el("div", "trash-text");
         const when = b.deleted ? t("trashDeletedOn", { date: new Date(b.deleted).toLocaleDateString(lang) }) : "";
-        text.append(el("strong", "", b.title || b.id), el("span", "muted", [when, byteSize(b.size)].filter(Boolean).join(" · ")));
+        text.append(el("strong", "", b.title || b.id), el("span", "muted small", [when, byteSize(b.size)].filter(Boolean).join(" · ")));
         const restore = button(t("trashRestore"), async () => {
           restore.disabled = true;
           try {
             await api("/api/trash/" + b.id + "/restore", { method: "POST" });
-            msg.textContent = t("trashRestored", { title: b.title || b.id });
+            msg.textContent = "";
+            toast(t("trashRestored", { title: b.title || b.id }));
           } catch (err) {
             if (err.status === 401) return fail(err);
             msg.textContent = errorText(err);
           }
           loadTrash();
-        }, "plain");
+        }, "quiet small-key");
         li.append(text, restore);
         return li;
       }),
     );
   }
 
-  $("#lang").addEventListener("change", (ev) => {
-    lang = ev.target.value;
+  $("#lang").addEventListener("click", (ev) => {
+    const b = ev.target.closest("button[data-value]");
+    if (!b || b.dataset.value === lang) return;
+    lang = b.dataset.value;
     keep("lang", lang);
     applyStaticText();
     renderQueue();
@@ -3155,7 +3729,6 @@ function startPage() {
   const SWIPE_PX = 40;
   const SLIDER_STEPS = 1000;
   const MAX_LINE_EM = 40; // a wide window gets one centred column, at most this wide
-  const systemDark = matchMedia("(prefers-color-scheme: dark)");
   let look = validSettings(readJSON("reader"));
   // The book in the reader, null while that is not shown: {id, book, meta, text, at,
   // part, from, els, lines, page, pages, pitch, place, moved, menu, hit, hits, follow,
@@ -3218,10 +3791,11 @@ function startPage() {
     return { at: at + dir, part: dir > 0 ? 0 : partCount(beside.paragraphs.length) - 1 };
   }
 
+  const dirOf = (b) => (b.id === "read-prev" ? "up" : "down");
   function showTurns() {
     const set = (b, to, part, chapter) => {
       b.hidden = !to;
-      if (to) b.textContent = t(to.at === reader.at ? part : chapter);
+      if (to) b.replaceChildren(icon(dirOf(b)), el("span", "", t(to.at === reader.at ? part : chapter)));
     };
     set($("#read-prev"), partBeside(-1), "readPartPrev", "playPrev");
     set($("#read-next"), partBeside(1), "readPartNext", "playNext");
@@ -3644,6 +4218,7 @@ function startPage() {
     $("#read-page-next").hidden = !paged;
     if (!sliding) {
       slider.value = String(Math.round(fraction * SLIDER_STEPS));
+      paintRange(slider);
       slider.setAttribute("aria-valuetext", progress);
       $("#read-slide-label").textContent = progress;
     }
@@ -3672,7 +4247,7 @@ function startPage() {
     const set = marksHere().length > 0;
     const toggle = $("#read-mark");
     toggle.classList.toggle("on", set);
-    toggle.setAttribute("aria-label", t(set ? "readBookmarkRemove" : "readBookmarkAdd"));
+    iconOnly(toggle, set ? "bookmarked" : "bookmark", t(set ? "readBookmarkRemove" : "readBookmarkAdd"));
     if (contentsBox.open) renderMarks();
   }
 
@@ -3702,8 +4277,7 @@ function startPage() {
   // --- contents and bookmarks -------------------------------------------------------------
 
   function showTab(marks) {
-    $("#read-tab-chapters").setAttribute("aria-selected", String(!marks));
-    $("#read-tab-marks").setAttribute("aria-selected", String(marks));
+    setSegs($("#read-tab-chapters").parentElement, marks ? "marks" : "chapters");
     $("#read-chapters").hidden = marks;
     $("#read-marks-box").hidden = !marks;
   }
@@ -3722,11 +4296,10 @@ function startPage() {
         const listed = reader.meta.get(chapter.index);
         li.append(row);
         if (listed && listed.audio_seconds > 0) {
-          const listen = el("button", "plain listen-chapter", "▶");
+          const listen = el("button", "bare");
           listen.type = "button";
           listen.dataset.listen = chapter.index;
-          listen.setAttribute("aria-label", t("listenFromChapter"));
-          listen.title = t("listenFromChapter");
+          iconOnly(listen, "listen", t("listenFromChapter"));
           li.append(listen);
         }
         if (at === reader.at) {
@@ -3754,11 +4327,11 @@ function startPage() {
         row.append(
           el("strong", "", readName(m.chapter)),
           el("span", "", excerpt(chapters.get(m.chapter).paragraphs[m.paragraph])),
-          el("span", "muted", new Date(m.created).toLocaleDateString(lang)),
+          el("span", "num muted", new Date(m.created).toLocaleDateString(lang)),
         );
-        const drop = el("button", "plain drop", "×");
+        const drop = el("button", "bare drop");
         drop.type = "button";
-        drop.setAttribute("aria-label", t("readBookmarkRemove"));
+        iconOnly(drop, "trash", t("readBookmarkRemove"));
         for (const b of [row, drop]) {
           b.dataset.chapter = m.chapter;
           b.dataset.paragraph = m.paragraph;
@@ -3821,7 +4394,7 @@ function startPage() {
     row.dataset.hit = n;
     const words = el("span");
     words.append(hit.before, el("mark", "", hit.match), hit.after); // strings become text, never HTML
-    row.append(el("span", "muted", readName(hit.chapter)), words);
+    row.append(el("span", "muted small", readName(hit.chapter)), words);
     li.append(row);
     return li;
   }
@@ -3881,9 +4454,14 @@ function startPage() {
   function showLook() {
     const colours = coloursOf(look, systemDark.matches);
     for (const name of Object.keys(Logic.READER_THEMES)) readView.classList.toggle("theme-" + name, name === colours.name);
-    for (const b of readView.querySelectorAll("[data-look]")) b.setAttribute("aria-pressed", String(String(look[b.dataset.look]) === b.dataset.value));
+    readView.classList.toggle("dark", colours.dark);
+    readView.classList.toggle("light", !colours.dark);
+    showBarColour();
+    for (const box of $("#read-settings").querySelectorAll(".segs")) setSegs(box, look[box.querySelector("[data-look]").dataset.look]);
+    for (const b of readView.querySelectorAll(".swatch")) b.setAttribute("aria-pressed", String(look.theme === b.dataset.value));
     for (const box of readView.querySelectorAll("[data-check]")) box.checked = Boolean(look[box.dataset.check]);
     $("#read-size-slider").value = String(look.size);
+    paintRange($("#read-size-slider"));
     $("#read-size").textContent = String(look.size);
     $("#read-tap-hint").hidden = look.tap !== "anywhere";
     $("#read-night").setAttribute("aria-pressed", String(colours.night));
@@ -3902,11 +4480,7 @@ function startPage() {
     showLook();
     if (!reader) return;
     if (changesLayout(change) || "showTitle" in change) relayout();
-    if ("speakerColours" in change) {
-      painted.forEach((p) => paintParagraph(p, null));
-      painted = new Set();
-      paintMarks();
-    }
+    if (["speakerColours", "theme", "night", "followSystem"].some((key) => key in change)) repaintMarks();
     if ("awake" in change) keepAwake();
     showChrome();
   }
@@ -3935,7 +4509,17 @@ function startPage() {
     const night = coloursOf(look, systemDark.matches).night;
     setLook({ night: !night, followSystem: false });
   });
-  systemDark.addEventListener("change", () => showLook());
+  systemDark.addEventListener("change", () => {
+    showLook();
+    repaintMarks();
+  });
+
+  // The marks are colours worked out from the page's: laid again when either changes.
+  function repaintMarks() {
+    painted.forEach((p) => paintParagraph(p, null));
+    painted = new Set();
+    paintMarks();
+  }
 
   async function keepAwake() {
     const wanted = () => Boolean(reader) && look.awake && !document.hidden && "wakeLock" in navigator;
@@ -4368,6 +4952,15 @@ function startPage() {
     painted = new Set([...want].filter((p) => reader.els[p - reader.from]));
   }
 
+  // With speaker colours on, a character's lines are washed in that character's colour, the
+  // one of the avatar; the narrator keeps the accent's.
+  function litColours(who) {
+    const { dark, background, text } = coloursOf(look, systemDark.matches);
+    const own = look.speakerColours && who && who !== "narrator";
+    const wash = own ? getComputedStyle(readView).getPropertyValue("--" + castName(who)).trim() : ACCENT_SOFT[dark ? "dark" : "light"];
+    return markColours({ dark, paper: background, ink: text }, wash);
+  }
+
   function paintParagraph(p, mark) {
     const node = reader.els[p - reader.from];
     if (!node) return;
@@ -4377,17 +4970,13 @@ function startPage() {
       return;
     }
     const pieces = piecesOf(L.model.cuts.get(p), text.length, mark, p);
-    const who = mark.speaker;
-    const wash = look.speakerColours && who && who !== "narrator" && !who.includes("+") ? tagColour(who).wash : null;
+    const lit = litColours(mark.speaker);
     node.replaceChildren(
       ...pieces.map((piece) => {
         const words = text.slice(piece.from, piece.to);
         if (!piece.lit) return document.createTextNode(words);
         const span = el("span", "lit" + piece.lit, words);
-        if (wash) {
-          span.classList.add("spk");
-          span.style.setProperty("--wash", wash);
-        }
+        span.style.setProperty("--lit", piece.lit === 2 ? lit.now : lit.line);
         return span;
       }),
     );
@@ -4499,14 +5088,19 @@ function startPage() {
 
   // --- where listening starts -------------------------------------------------------------
 
-  // The headphone: from the first line that starts on this page, or on at the listening
+  // The headphone (listenHere): from the first line that starts on this page, or on at the listening
   // place's exact second when that is on screen. fromPage: "Listen from this page" (the
   // listening place is not resumed).
+  // Another book is being heard: whether this one takes its place (and is still on screen).
+  async function askReplace(id) {
+    return (await ask(t("listenReplace", { title: L.title }), t("shelfListen"))) && Boolean(reader) && reader.id === id;
+  }
+
   async function listenHere(fromPage = false) {
     if (!reader) return;
     settleReader();
     const id = reader.id;
-    if (L && L.id !== id && !confirm(t("listenReplace", { title: L.title }))) return;
+    if (L && L.id !== id && !(await askReplace(id))) return;
     const chapter = readChapter();
     const range = pageRange();
     // The voice is on this page already: follow it, and play.
@@ -4548,10 +5142,10 @@ function startPage() {
   }
 
   // From a chapter's start (the contents' "Listen from this chapter").
-  async function listenChapter(index, ask = true) {
+  async function listenChapter(index, question = true) {
     if (!reader) return;
     const id = reader.id;
-    if (ask && L && L.id !== id && !confirm(t("listenReplace", { title: L.title }))) return;
+    if (question && L && L.id !== id && !(await askReplace(id))) return;
     const meta = reader.meta.get(index);
     const state = meta ? audioState(reader.book, meta) : { kind: "unrendered", offer: false };
     if (state.kind !== "play") return sayWhy(id, index, state);
@@ -4570,7 +5164,7 @@ function startPage() {
     const heard = getPlaces(id).listening;
     const meta = heard && reader.meta.get(heard.chapter);
     if (!meta) return listenHere();
-    if (L && !confirm(t("listenReplace", { title: L.title }))) return;
+    if (L && !(await askReplace(id))) return;
     const state = audioState(reader.book, meta);
     if (state.kind !== "play") return sayWhy(id, heard.chapter, state);
     let lines = null;
@@ -4882,13 +5476,7 @@ function startPage() {
 
   function showPlayState() {
     const on = playsNow();
-    const label = t(on ? "playPause" : "playPlay");
-    for (const id of ["#bar-toggle", "#mini-toggle"]) {
-      const b = $(id);
-      b.textContent = on ? "❚❚" : "▶";
-      b.setAttribute("aria-label", label);
-    }
-    $("#panel-toggle").textContent = label;
+    for (const id of ["#bar-toggle", "#mini-toggle", "#panel-toggle"]) setPlay($(id), on);
     if ("mediaSession" in navigator && L) navigator.mediaSession.playbackState = on ? "playing" : "paused";
     if (reader) showListenBar();
   }
@@ -4903,15 +5491,18 @@ function startPage() {
     if (!L || !reader) return;
     const mine = L.id === reader.id;
     $("#bar-goto").hidden = mine;
-    $("#bar-text").textContent = !mine
-      ? t("listenOther", { title: L.title })
-      : L.blocked
-        ? t("miniWaiting")
-        : speakerName(L.mark ? L.mark.speaker : "narrator");
+    const who = L.mark ? L.mark.speaker : "narrator";
+    const words = !mine ? t("listenOther", { title: L.title }) : L.blocked ? t("miniWaiting") : speakerName(who);
+    $("#bar-text").textContent = words;
+    $("#listen-bar").classList.toggle("other", !mine);
+    paintAvatar($("#bar-avatar"), who, speakerName(who));
     const length = audioLength();
+    $("#bar-time").textContent = clock(playTime()) + " / " + clock(length);
     const share = length > 0 ? Math.min(1, playTime() / length) : 0;
-    $("#bar-ring").style.setProperty("--p", (share * 100).toFixed(1) + "%");
-    $("#bar-open").title = t("listenRing", { n: Math.round(share * 100) });
+    $("#bar-line").value = share;
+    const open = $("#bar-open");
+    open.setAttribute("aria-label", (mine ? t("listenControls") : t("miniOpen")) + ": " + words);
+    open.title = t("listenRing", { n: Math.round(share * 100) });
   }
 
   function showMini() {
@@ -4922,10 +5513,13 @@ function startPage() {
     if (!on) return;
     $("#mini-title").textContent = L.title;
     const c = chapterOf(L.book, L.index);
+    const who = L.mark ? L.mark.speaker : "narrator";
+    paintAvatar($("#mini-avatar"), who, speakerName(who));
+    $("#mini-open").setAttribute("aria-label", t("miniOpen") + ": " + L.title);
+    const length = audioLength();
+    $("#mini-line").value = length > 0 ? Math.min(1, playTime() / length) : 0;
     $("#mini-meta").textContent = L.blocked ? t("miniWaiting") : (c ? chapterName(c) + " · " : "") + clock(playTime());
-    const playing = playsNow();
-    $("#mini-toggle").textContent = playing ? "❚❚" : "▶";
-    $("#mini-toggle").setAttribute("aria-label", t(playing ? "playPause" : "playPlay"));
+    setPlay($("#mini-toggle"), playsNow());
   }
 
   // Opens the reader of the book being heard, at the voice.
@@ -5000,8 +5594,10 @@ function startPage() {
       seek.setAttribute("aria-valuetext", clock(time));
       $("#panel-elapsed").textContent = clock(time);
     }
+    showParts(length, scrubbing ? Number(seek.value) : time);
+    showSpoken(time);
     const runs = L.lines ? L.lines.runs : [];
-    $("#panel-toggle").textContent = t(playsNow() ? "playPause" : "playPlay");
+    setPlay($("#panel-toggle"), playsNow());
     $("#panel-next-line").disabled = lineAfter(runs, time) === null;
     $("#panel-prev-line").disabled = lineBefore(runs, time) === null;
     $("#panel-flag").disabled = runAt(runs, time) < 0;
@@ -5010,8 +5606,66 @@ function startPage() {
     $("#panel-next-chapter").disabled = !chapterBeside(L.book.chapters, L.index, 1);
     $("#panel-progress").textContent = t("playBookProgress", { n: pos + 1, total: L.book.chapters.length });
     $("#panel-rate").value = String(rate);
+    paintRange($("#panel-rate"));
     $("#panel-rate-reset").textContent = rateText(rate);
     showSleepLeft();
+  }
+
+  // The progress, cut where the speaker changes.
+  function showParts(length, time) {
+    const box = $("#panel-parts");
+    const of = L.id + "|" + L.index + "|" + (L.lines ? L.lines.signature : "") + "|" + Math.round(length);
+    if (box.dataset.of !== of) {
+      box.dataset.of = of;
+      const parts = stretches(L.lines ? L.lines.runs : [], length);
+      box.replaceChildren(
+        ...["", "done"].map((name) => {
+          const row = el("div", name);
+          row.append(
+            ...parts.map((share) => {
+              const piece = el("span");
+              piece.style.flexGrow = String(share);
+              return piece;
+            }),
+          );
+          return row;
+        }),
+      );
+    }
+    box.style.setProperty("--done", (length > 0 ? Math.min(100, (time / length) * 100) : 0).toFixed(2) + "%");
+  }
+
+  // The line spoken now, large under its speaker, and the ones around it: a tap goes there.
+  let beats = { of: null, list: [], at: -1 };
+  function showSpoken(time) {
+    const lines = L.lines;
+    if (beats.of !== lines) beats = { of: lines, list: lines ? beatsOf(lines.runs) : [], at: -1 };
+    const { list } = beats;
+    const at = Math.max(0, beatAt(list, time));
+    beats.at = at;
+    const beat = list[at];
+    const who = beat ? beat.speaker : "narrator";
+    const name = speakerName(who);
+    paintAvatar($("#panel-avatar"), who, name);
+    $("#panel-who").textContent = name;
+    const say = $("#panel-line");
+    const words = beat ? beat.text : "";
+    if (say.textContent !== words) {
+      say.textContent = words;
+      say.scrollTop = 0;
+    }
+    for (const [id, i] of [["#line-before", at - 1], ["#line-after", at + 1]]) {
+      $(id).textContent = list[i] ? list[i].text : "";
+      $(id).disabled = !list[i];
+    }
+  }
+  for (const [id, step] of [["#line-before", -1], ["#line-after", 1]]) {
+    $(id).addEventListener("click", () => {
+      const to = beats.list[beats.at + step];
+      if (!L || !to) return;
+      seekTo(to.from + Logic.LINE_NUDGE);
+      setFollow("listen");
+    });
   }
 
   $("#panel-toggle").addEventListener("click", listenToggle);
@@ -5049,6 +5703,7 @@ function startPage() {
   scrub.addEventListener("input", () => {
     scrubbing = true;
     $("#panel-elapsed").textContent = clock(Number(scrub.value));
+    if (L) showParts(audioLength(), Number(scrub.value));
   });
   function endScrub(drop) {
     if (!scrubbing) return;
@@ -5066,6 +5721,7 @@ function startPage() {
     audio.playbackRate = rate;
     keep("rate", String(rate));
     $("#panel-rate").value = String(rate);
+    paintRange($("#panel-rate"));
     $("#panel-rate-reset").textContent = rateText(rate);
   }
   $("#panel-rate").addEventListener("input", (ev) => setRate(Number(ev.target.value)));
@@ -5114,7 +5770,9 @@ function startPage() {
         return box;
       }),
     );
-    $("#flag-box").hidden = false;
+    const box = $("#flag-box");
+    box.hidden = false;
+    box.scrollIntoView({ block: "nearest", behavior: smooth() }); // it opens under the last button
   }
 
   async function sendFlag(body, control) {
@@ -5141,7 +5799,7 @@ function startPage() {
 
   $("#panel-flag").addEventListener("click", openFlag);
   $("#flag-retake").addEventListener("click", (ev) => {
-    if (flagRun) sendFlag({ unit: flagRun.key }, ev.target);
+    if (flagRun) sendFlag({ unit: flagRun.key }, ev.currentTarget); // not the icon in it
   });
 
   // New audio is being made for this chapter (a flag): asked after until it is there, then
@@ -5178,6 +5836,7 @@ function startPage() {
 
   async function route() {
     stopPolling();
+    answer(false); // the question was about the page that is left
     settleReader(); // where the user got to is the reading place for the next view
     let hash = location.hash || "#/";
     // Addresses of the page before the tabs.
@@ -5228,6 +5887,7 @@ function startPage() {
   window.addEventListener("hashchange", navigate);
 
   applyStaticText();
+  showTheme();
   setRate(rate);
   show("loading");
   navigate();

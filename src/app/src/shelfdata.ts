@@ -58,9 +58,11 @@ export function groupTabs(groups: ShelfGroup[]): GroupTab[] {
   return ["all", ...groups.map((g) => g.id), "none"];
 }
 
-/** The tab to show: a remembered one that still exists, else All. */
+/** The tab to show: a remembered one that still exists, else All (the only one without
+ *  groups: the tabs are hidden then, so there would be no way out of Ungrouped). */
 export function validTab(tab: GroupTab, groups: ShelfGroup[]): GroupTab {
-  return tab === "all" || tab === "none" || groups.some((g) => g.id === tab) ? tab : "all";
+  if (tab === "none") return groups.length > 0 ? tab : "all";
+  return groups.some((g) => g.id === tab) ? tab : "all";
 }
 
 /** The group a book is in, if that group still exists. */

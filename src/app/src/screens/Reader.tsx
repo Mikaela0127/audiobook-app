@@ -39,33 +39,24 @@
 // reader may set the screen's brightness (restored when it is left or the app goes to the
 // background) and take the volume keys as page turns (volumeKeys.ts) while nothing plays
 // and nothing is open.
-import { getBatteryLevelAsync } from "expo-battery";
 import { setStringAsync } from "expo-clipboard";
 import { activateKeepAwakeAsync, deactivateKeepAwake } from "expo-keep-awake";
-import { getCalendars } from "expo-localization";
 import { StatusBar } from "expo-status-bar";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { ReactNode, RefObject } from "react";
+import type { RefObject } from "react";
 import {
   ActivityIndicator,
   Alert,
   Animated,
-  Appearance,
   AppState,
   Easing,
-  FlatList,
-  Keyboard,
   PanResponder,
   PixelRatio,
   Platform,
   Pressable,
   ScrollView,
   StyleSheet,
-  Switch,
   Text,
-  TextInput,
-  useColorScheme,
-  useWindowDimensions,
   View,
   type HostInstance,
   type LayoutChangeEvent,
@@ -74,14 +65,13 @@ import {
   type ViewStyle,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-
 import { api } from "../api";
 import { onBack } from "../back";
 import { removeBookmark, syncBookmarks, syncBookmarksSoon, toggleBookmarks, useBookmarks } from "../bookmarks";
 import { localBook, onLocalChange, playableIndexes, type BookSnapshot } from "../downloads";
-import { importFont, removeFont, useFont, useImportedFonts } from "../fontStore";
-import { BUILT_IN_FONTS, FONT_LABELS, FONT_LIMIT, type ImportedFont } from "../fonts";
+import { useFont } from "../fontStore";
 import { useI18n } from "../i18n";
+import { Icon } from "../icon";
 import { errorText, isNetwork, isUnauthorised, useNav } from "../nav";
 import type { Route } from "../navstate";
 import { speakerName } from "../format";
@@ -138,41 +128,28 @@ import { getPosition, setPosition, syncPosition } from "../positions";
 import {
   asPosition,
   autoAwakeMs,
-  batteryText,
   brightnessAt,
   brightnessFraction,
-  autoStep,
   autoTurning,
-  AWAKE_CHOICES,
   awakeMs,
   bookIndex,
   changesLayout,
-  clockText,
-  colourLeft,
   coloursOf,
-  contrast,
   chapterNumber,
   chapterPosition,
   clampPlace,
   earlyMoveStands,
   excerpt,
   hasBookmarkIn,
-  hexColour,
   keyboardShrink,
   layoutKeyOf,
   layoutOf,
   lineHeightFor,
   lineHeightStyle,
-  LOW_CONTRAST,
-  MARGIN_LABELS,
-  MARGIN_NAMES,
   MARGINS,
-  MODE_LABELS,
   movedElsewhere,
   pageOf,
   pagesOf,
-  PARAGRAPH_LABELS,
-  PARAGRAPH_NAMES,
   PARAGRAPH_SPACINGS,
   paragraphsInView,
   paragraphsOnPage,
@@ -181,43 +158,24 @@ import {
   partEnd,
   partOf,
   partStart,
-  placeAtFraction,
   placeAtScroll,
   placeOf,
+  placeOfLine,
   placeOfPage,
   progressOf,
-  READER_MODES,
-  READER_THEMES,
   samePart,
-  SCRIPTS,
   SCROLL_REST_MS,
   scrollOffsetFor,
   scrollTopOf,
   SEARCH_LIMIT,
   searchBook,
   shouldStore,
-  SIZE_MAX,
-  SIZE_MIN,
-  sizeAt,
-  sizeFraction,
-  sizeStep,
-  SPACING_LABELS,
-  SPACING_NAMES,
   SYNC_DELAY_MS,
-  TAP_LABELS,
-  TAP_MODES,
   tapZone,
-  THEME_LABELS,
-  THEME_NAMES,
   turnPage,
-  TURN_LABELS,
-  TURN_MODES,
-  visibleBookmarks,
   volumeKeysTurn,
   volumeStep,
   waitsForFace,
-  type Awake,
-  type BookIndex,
   type Bookmark,
   type Layout,
   type LineSpacing,
@@ -227,48 +185,47 @@ import {
   type ParagraphRef,
   type ReaderPlace,
   type ReaderSettings,
-  type SearchHit,
   type SearchResult,
   type TurnMode,
 } from "../reader";
+import { markColours } from "../look";
 import { useReaderSettings } from "../readerSettings";
 import { mergeHits, searchQueries, writtenInTraditional } from "../script";
 import { useTraditional, type Display } from "../scriptConvert";
 import { markOpened } from "../shelfStore";
 import { localText, syncText } from "../store";
-import { color, font, space } from "../theme";
+import { font, radius, size, space, useSystemDark, useTheme } from "../theme";
+import { NARRATOR_ID } from "../tokens";
 import type { Book, BookText } from "../types";
-import type { Lines, Run } from "../types";
+import type { Lines } from "../types";
 import { Link, Muted } from "../ui";
+import { useLate } from "../useLate";
 import { useRemote } from "../useRemote";
-import { takeVolumeKeys, volumeKeysAvailable } from "../volumeKeys";
+import { takeVolumeKeys } from "../volumeKeys";
 import { useChapterName } from "./Book";
-import { AudioCard, FlagSheet, FloatWindow, Headphone, HoldMenu, ListenBar, ListenPanel, markColours } from "./Listen";
-import { Chip, Close, lookOf, Sheet, Slider, spoken, useStable, type Look } from "./readerUi";
+import { AudioCard, FlagSheet, type Flagged, FloatWindow, HoldMenu, LISTEN_BAR, ListenBar } from "./Listen";
+import { Player } from "./Player";
+import { lookOf, spoken, useStable } from "./readerUi";
+import { Battery, BottomBar, Clock, EDGE_CAP, Ribbon, TopBar } from "./readerMenu";
+import { ContentsSheet, DisplaySheet, SearchSheet, type Found } from "./readerSheets";
 
 const PAGE_TOP = 10; // above it
+const FOOT = 38; // the row under it (progress, clock, battery, the menu's handle), and without one
+const FOOTLESS = 8;
 const INDENT = "　　"; // a paragraph's first line starts two characters in
 const DRAG = 12; // a finger that has moved this far is dragging, not tapping
-const ROW = 48; // a chapter in the contents
-const ENTRY = 60; // a bookmark, a search result: at least this tall
 const SHOWN_EVERY_MS = 150; // how often the progress line follows a scroll under way
 const AWAKE_TAG = "reader";
-// The custom colours' quick choices (any other is typed as hex).
-const TEXT_SWATCHES = ["#000000", "#2b2b2b", "#5b4636", "#253826", "#c9c9d1", "#ffffff"];
-const BACKGROUND_SWATCHES = ["#ffffff", "#faf6ee", "#f4ecd8", "#cfe6cf", "#1e2a36", "#000000"];
 
 const FACE_WAIT_MS = 4000; // the longest the reader waits for its font or the converter before showing the text
-const BATTERY_EVERY_MS = 60_000; // the battery's level is asked for once a minute (its listener only tells low and okay)
 
 type Timer = ReturnType<typeof setTimeout>;
 type SheetName = "contents" | "display" | "search" | "listen";
-type DisplayTab = "text" | "colours" | "page";
-type Found = { query: string; result: SearchResult };
 /** A generation's column as measured; `startY`: where scroll mode first shows it. */
 type Laid = { gen: string; layout: Layout; startY: number };
 /** What the voice reads now, and the line of the column it is on (-1: not in this column). */
 type Voice = { mark: Mark; key: string; line: number };
-/** The backgrounds of the marked text (see markColours in Listen.tsx). */
+/** The backgrounds of the marked text (see markColours in look.ts). */
 type Wash = { line: string; now: string };
 
 /** Sizes of the text: `line` is how tall a line is drawn, `asked` what the style says to get that. */
@@ -301,48 +258,6 @@ function typeOf(size: number, spacing: LineSpacing, paragraph: ParagraphSpacing,
 
 // --- small helpers ---------------------------------------------------------------------------
 
-/** True once `on` has lasted `ms`: a wait that short shows nothing. */
-function useLate(on: boolean, ms: number): boolean {
-  const [late, setLate] = useState(false);
-  useEffect(() => {
-    if (!on) return setLate(false);
-    const timer = setTimeout(() => setLate(true), ms);
-    return () => clearTimeout(timer);
-  }, [on, ms]);
-  return on && late;
-}
-
-/**
- * Whether the system is in dark mode, asked only while `follow` is on. The app is set to
- * light (app.json "userInterfaceStyle"; iOS: App.tsx), which also hides the system's mode
- * from it. So
- * while the reader follows the system, the app's own mode is set to follow the system too
- * (the reader draws everything in its own colours), and put back to light afterwards for
- * the rest of the app, which has only light colours.
- */
-function useSystemDark(follow: boolean): boolean {
-  const scheme = useColorScheme();
-  useEffect(() => {
-    if (!follow) return;
-    Appearance.setColorScheme("unspecified");
-    return () => Appearance.setColorScheme("light");
-  }, [follow]);
-  return follow && scheme === "dark";
-}
-
-/**
- * Whether the phone shows a 24-hour clock (unknown: yes). Asked at each drawing of the clock
- * (once a minute, and on coming back to the app), so a change in the phone's settings shows
- * without a restart; the call is synchronous and cheap.
- */
-function uses24hourClock(): boolean {
-  try {
-    return getCalendars()[0]?.uses24hourClock !== false;
-  } catch {
-    return true;
-  }
-}
-
 /** Only this redraws as the player reports the time, twice a second; it tells the reader. */
 function Ticker({ onTick }: { onTick: (time: number) => void }) {
   const time = usePlayerWith(timeOf);
@@ -361,6 +276,7 @@ export function ReaderScreen({ id }: { id: string }) {
   const nav = useNav();
   const backLabel = backKey(nav.below);
   const [settings, , loaded] = useReaderSettings();
+  const theme = useTheme();
   const systemDark = useSystemDark(loaded && settings.followSystem);
   // The font and the Traditional characters are ready before the text is first laid out
   // (or, if they take too long, the text shows without them and is laid out again later).
@@ -407,13 +323,13 @@ export function ReaderScreen({ id }: { id: string }) {
   }, [id, unpaired]);
 
   if (!opened || !loaded || waitsForFace({ shown: readingShown, preparing, gaveUp })) {
-    const paper = loaded ? coloursOf(settings, systemDark).background : color.background;
+    const paper = loaded ? coloursOf(settings, systemDark).background : theme.color.background;
     return <SafeAreaView style={[styles.root, { backgroundColor: paper }]} />;
   }
   const { text } = opened;
   if (!text || text.chapters.every((c) => c.paragraphs.length === 0)) {
     return (
-      <SafeAreaView style={[styles.root, styles.none]} edges={["top", "left", "right", "bottom"]}>
+      <SafeAreaView style={[styles.root, styles.none, { backgroundColor: theme.color.background }]} edges={["top", "left", "right", "bottom"]}>
         <Link label={t(backLabel)} onPress={nav.pop} />
         <Muted>{t("readNoText")}</Muted>
       </SafeAreaView>
@@ -442,9 +358,10 @@ function Reading({ id, text, written, start, systemDark }: ReadingProps) {
   const [settings, update] = useReaderSettings();
   const index = useMemo(() => bookIndex(text), [text]);
   const colours = coloursOf(settings, systemDark);
+  const { body } = useTheme();
   const look = useMemo(
-    () => lookOf({ background: colours.background, text: colours.text, dark: colours.dark }),
-    [colours.background, colours.text, colours.dark],
+    () => lookOf({ background: colours.background, text: colours.text, dark: colours.dark }, body),
+    [colours.background, colours.text, colours.dark, body],
   );
   const ratio = PixelRatio.get();
   const type = useMemo(
@@ -510,9 +427,9 @@ function Reading({ id, text, written, start, systemDark }: ReadingProps) {
   const [found, setFound] = useState<Found | null>(null);
   const [note, setNote] = useState("");
   const [error, setError] = useState("");
-  const [panel, setPanel] = useState(false); // the listen panel
+  const [panel, setPanel] = useState(false); // the player, over the page
   const [touch, setTouch] = useState<ReaderPlace | null>(null); // a long press: its menu
-  const [flagging, setFlagging] = useState<Run | null>(null);
+  const [flagging, setFlagging] = useState<Flagged | null>(null);
   const [active, setActive] = useState(() => AppState.currentState === "active");
   const marks = useBookmarks(id);
 
@@ -611,6 +528,7 @@ function Reading({ id, text, written, start, systemDark }: ReadingProps) {
   );
   const [voice, setVoice] = useState<Voice | null>(null);
   const voiceRef = useRef<Voice | null>(null);
+  const heard = useRef<ReaderPlace | null>(null); // where the voice was last, also once it has stopped
   // Each paragraph's real line breaks, as its onTextLayout reported them, for this column.
   const breaks = useRef({ gen: "", starts: new Map<number, number[]>() }).current;
   if (breaks.gen !== gen) {
@@ -900,6 +818,7 @@ function Reading({ id, text, written, start, systemDark }: ReadingProps) {
     settings.showTitle,
     settings.showProgress || settings.showClock || settings.showBattery || (mode === "pages" && settings.tap === "anywhere"),
     settings.statusBar,
+    ls.book !== null, // the listening bar
   ].join();
   const boxFrame = useRef(frame);
   const onBox = useStable((e: LayoutChangeEvent) => {
@@ -909,7 +828,13 @@ function Reading({ id, text, written, start, systemDark }: ReadingProps) {
     // for a while: the page behind it keeps its size, so the place read does not move (and
     // a search hit is gone to, and stored, on the page it is read on).
     if (keyboardShrink(box && { ...box, frame: boxFrame.current }, { width, height, frame }, sheet !== null)) return;
-    if (box) keepPlace();
+    // Only the height, in pages: the lines stay as they are, and the page is the one with the
+    // place told to show, or with what was heard last. (The start of the page shown would move
+    // back a little each time the listening bar comes or goes.)
+    if (box && mode === "pages" && box.width === width) {
+      const spoken = heardHere();
+      if (spoken) setAnchor(spoken);
+    } else if (box) keepPlace();
     boxFrame.current = frame;
     setBox({ width, height });
   });
@@ -1011,13 +936,15 @@ function Reading({ id, text, written, start, systemDark }: ReadingProps) {
   // on by a screen less a line. At the end of the book it says so and stops: nothing
   // changes after that, so the wait does not start again.
   // A turn being dragged or animated holds it too; its wait starts again after the turn.
+  // The player counts as a sheet: it hides the page, which must not go on behind it.
+  const open = menu || sheet !== null || touch !== null || panel || flagging !== null;
   const autoOn =
     !turning &&
     autoTurning({
       autoTurn: settings.autoTurn,
       playing,
       menu,
-      sheet: sheet !== null,
+      sheet: open,
       active,
       ready: ready !== null,
     });
@@ -1085,7 +1012,6 @@ function Reading({ id, text, written, start, systemDark }: ReadingProps) {
   // the module takes them, otherwise (and always once the reader or the app is left) the
   // keys set the volume. Scroll mode moves by about a screen, like auto page turn. While the
   // text is laid out (a turn into another part) they stay taken and a press does nothing.
-  const open = menu || sheet !== null || touch !== null || panel || flagging !== null;
   const keysTurn = volumeKeysTurn({
     volumeKeys: settings.volumeKeys,
     playing: ls.anyPlaying,
@@ -1161,6 +1087,14 @@ function Reading({ id, text, written, start, systemDark }: ReadingProps) {
     if (point.paragraph < part.from || point.paragraph >= part.to) return -1;
     return layoutLineOf(ready.layout, point, startsOf(point.paragraph));
   };
+  /** The place of the line heard last, if it is on the page shown. */
+  const heardHere = (): ReaderPlace | null => {
+    const at = heard.current;
+    if (!ready || !pages || !at || !samePart(partOf(index, at), part)) return null;
+    const line = layoutLineOf(ready.layout, at, startsOf(at.paragraph));
+    if (pageOfLine(pages, line) !== pageNo) return null;
+    return placeOfLine(ready.layout, line);
+  };
   /** The time as the player reports it: the mark changes only when what is marked does. */
   const onTick = useStable((time: number) => {
     const mark = model && ls.lines ? markAt(model, ls.lines.runs, time) : null;
@@ -1169,6 +1103,7 @@ function Reading({ id, text, written, start, systemDark }: ReadingProps) {
       if (was) setVoice((voiceRef.current = null));
       return;
     }
+    if (ls.index !== null) heard.current = { chapter: ls.index, paragraph: mark.point.paragraph, offset: mark.point.offset };
     const key = markKey(mark);
     const line = lineOfVoice(mark.point);
     if (was && was.key === key && was.line === line) return;
@@ -1355,276 +1290,281 @@ function Reading({ id, text, written, start, systemDark }: ReadingProps) {
   const handle = mode === "pages" && settings.tap === "anywhere";
   const listening = ls.book !== null; // a book is loaded in the player: the listen bar shows
   // The row keeps its height whatever it shows (a battery level not known shows nothing).
-  const foot = settings.showProgress || settings.showClock || settings.showBattery || handle || listening;
-  const voiceRun = voice && ls.lines ? (ls.lines.runs[voice.mark.run] ?? null) : null;
-  const speakerShown = voice && ls.lines ? speakerName(ls.lines, voice.mark.speaker, t("narrator")) : "";
+  const foot = settings.showProgress || settings.showClock || settings.showBattery || handle;
+  const speakerShown =
+    voice && ls.lines ? { id: voice.mark.speaker || NARRATOR_ID, name: speakerName(ls.lines, voice.mark.speaker, t("narrator")) } : null;
+  const below = (listening ? LISTEN_BAR : 0) + (foot ? FOOT : FOOTLESS); // what stands under the page
 
   return (
-    <SafeAreaView style={[styles.root, { backgroundColor: look.paper }]} edges={["top", "left", "right", "bottom"]}>
-      <StatusBar style={look.dark ? "light" : "dark"} hidden={!settings.statusBar} />
-      {mine && ls.loaded ? <Ticker onTick={onTick} /> : null}
-      {/* Any touch counts for keeping the screen on: it only listens, it takes nothing. */}
-      <View style={styles.fill} onTouchStart={poke}>
-        {settings.showTitle ? (
-          <Text numberOfLines={1} style={[styles.head, { color: look.muted, paddingHorizontal: margin }]}>
-            {nameOf(here.chapter)}
-          </Text>
-        ) : null}
-        <View ref={pageRef} style={styles.page} onLayout={onBox}>
-          {box && mode === "pages" ? (
-            <PagePane
-              {...column}
-              margin={margin}
-              page={page}
-              width={box.width}
-              layout={ready ? ready.layout : null}
-              pageBefore={animatedTurns && pages && pageNo > 0 ? pages[pageNo - 1] : null}
-              pageAfter={animatedTurns && pages && pageNo + 1 < pages.length ? pages[pageNo + 1] : null}
-              turnMode={settings.turn}
-              paper={look.paper}
-              turner={turner}
-              onTurned={turned}
-              onBusy={setTurning}
-              menuLabel={t(handle ? "readNextPage" : "readMenu")} // what a tap on the page does
-              prevLabel={t("readPrevPage")}
-              nextLabel={t("readNextPage")}
-              onTap={tapPage}
-              onTurn={turn}
-              onGrab={onGrab}
-              onHold={onHold}
+    <View style={styles.root}>
+      {/* Under the player it is out of a screen reader's reach. */}
+      <SafeAreaView
+        style={[styles.root, { backgroundColor: look.paper }]}
+        edges={["top", "left", "right", "bottom"]}
+        accessibilityElementsHidden={panel}
+        importantForAccessibility={panel ? "no-hide-descendants" : "auto"}
+      >
+        <StatusBar style={look.dark ? "light" : "dark"} hidden={!settings.statusBar} />
+        {mine && ls.loaded ? <Ticker onTick={onTick} /> : null}
+        {/* Any touch counts for keeping the screen on: it only listens, it takes nothing. */}
+        <View style={styles.fill} onTouchStart={poke}>
+          {settings.showTitle ? (
+            <Text numberOfLines={1} maxFontSizeMultiplier={EDGE_CAP} style={[styles.head, { color: look.muted, paddingHorizontal: margin }]}>
+              {nameOf(here.chapter)}
+            </Text>
+          ) : null}
+          <View ref={pageRef} style={styles.page} onLayout={onBox}>
+            {box && mode === "pages" ? (
+              <PagePane
+                {...column}
+                margin={margin}
+                page={page}
+                width={box.width}
+                layout={ready ? ready.layout : null}
+                pageBefore={animatedTurns && pages && pageNo > 0 ? pages[pageNo - 1] : null}
+                pageAfter={animatedTurns && pages && pageNo + 1 < pages.length ? pages[pageNo + 1] : null}
+                turnMode={settings.turn}
+                paper={look.paper}
+                turner={turner}
+                onTurned={turned}
+                onBusy={setTurning}
+                menuLabel={t(handle ? "readNextPage" : "readMenu")} // what a tap on the page does
+                prevLabel={t("readPrevPage")}
+                nextLabel={t("readNextPage")}
+                onTap={tapPage}
+                onTurn={turn}
+                onGrab={onGrab}
+                onHold={onHold}
+              />
+            ) : null}
+            {box && mode === "scroll" ? (
+              <ScrollPane
+                key={gen}
+                {...column}
+                margin={margin}
+                rule={look.rule}
+                muted={look.muted}
+                scroller={scroller}
+                startY={ready ? scrollOffsetFor(ready.startY, ratio) : null}
+                before={beforeLabel}
+                after={afterLabel}
+                ended={t("readEndOfBook")}
+                onScrollY={onScrollY}
+                onDrag={onDrag}
+                onExtent={onExtent}
+                onTap={tapText}
+                onHold={onHold}
+                onBefore={toBefore}
+                onAfter={toAfter}
+              />
+            ) : null}
+            {marked ? (
+              <View pointerEvents="none" style={styles.pageMark}>
+                <Ribbon colour={look.accent} />
+              </View>
+            ) : null}
+            {late ? (
+              <View pointerEvents="none" style={styles.wait}>
+                <ActivityIndicator color={look.faint} />
+              </View>
+            ) : null}
+          </View>
+          {listening ? (
+            <ListenBar
+              look={look}
+              other={other}
+              speaker={speakerShown}
+              loaded={ls.loaded}
+              onOpen={() => setPanel(true)}
+              onGoTo={(to) => {
+                followVoice(to).catch(() => {});
+                nav.openReader(to);
+              }}
+              onDisplay={() => setSheet("display")}
             />
           ) : null}
-          {box && mode === "scroll" ? (
-            <ScrollPane
-              key={gen}
-              {...column}
-              margin={margin}
-              rule={look.rule}
-              muted={look.muted}
-              scroller={scroller}
-              startY={ready ? scrollOffsetFor(ready.startY, ratio) : null}
-              before={beforeLabel}
-              after={afterLabel}
-              ended={t("readEndOfBook")}
-              onScrollY={onScrollY}
-              onDrag={onDrag}
-              onExtent={onExtent}
-              onTap={tapText}
-              onHold={onHold}
-              onBefore={toBefore}
-              onAfter={toAfter}
+          {foot ? (
+            <View style={[styles.foot, { paddingHorizontal: margin }]}>
+              {settings.showProgress ? (
+                <Text numberOfLines={1} maxFontSizeMultiplier={EDGE_CAP} style={[styles.footText, styles.grow, { color: look.muted }]}>
+                  {t("readProgress", progress)}
+                </Text>
+              ) : (
+                <View style={styles.grow} />
+              )}
+              {settings.showProgress && pages ? (
+                <Text maxFontSizeMultiplier={EDGE_CAP} style={[styles.footText, { color: look.muted }]}>
+                  {pageNo + 1} / {pages.length}
+                </Text>
+              ) : null}
+              {settings.showClock ? <Clock colour={look.muted} /> : null}
+              {settings.showBattery ? <Battery colour={look.muted} /> : null}
+              {handle ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={t("readMenu")}
+                  onPress={() => setMenu(!menu)}
+                  hitSlop={10}
+                  style={({ pressed }) => [styles.menuHandle, { backgroundColor: look.control }, pressed && styles.pressed]}
+                >
+                  <Icon name="more" colour={look.muted} size={18} />
+                </Pressable>
+              ) : null}
+            </View>
+          ) : (
+            <View style={styles.footless} />
+          )}
+          {note ? (
+            <View pointerEvents="none" style={[styles.noteBox, { bottom: below + 6 }]}>
+              <Text
+                accessibilityLiveRegion="polite"
+                style={[styles.note, { color: look.paper, backgroundColor: look.ink }]}
+              >
+                {note}
+              </Text>
+            </View>
+          ) : null}
+          {mine && ls.follow?.mode === "away" && !ls.held && !menu && !sheet ? (
+            <FloatWindow look={look} book={id} state={ls.follow} low={below} onBack={backToVoice} onHere={listenHere} />
+          ) : null}
+          {ls.held ? (
+            <View style={[styles.cardBox, { bottom: below + 6 }]} pointerEvents="box-none">
+              <AudioCard
+                key={ls.held.index}
+                look={look}
+                held={ls.held}
+                name={nameOf(ls.held.index)}
+                book={book && "attribution" in book ? (book as Book) : null}
+                onStudio={() => nav.openStudio(id)}
+              />
+            </View>
+          ) : null}
+          {menu ? (
+            <TopBar
+              look={look}
+              title={nameOf(here.chapter)}
+              marked={marked}
+              back={backKey(nav.below)}
+              onBack={nav.pop}
+              onMark={toggleMark}
+              onSearch={() => setSheet("search")}
+              onListen={book ? listenHere : null}
             />
           ) : null}
-          {marked ? (
-            <View pointerEvents="none" style={styles.pageMark}>
-              <Ribbon colour={look.accent} cut={look.paper} />
-            </View>
+          {menu ? (
+            <BottomBar
+              look={look}
+              index={index}
+              here={here}
+              nameOf={nameOf}
+              night={colours.night}
+              error={error}
+              onGo={jump}
+              onNight={toggleNight}
+              onContents={() => setSheet("contents")}
+              onDisplay={() => setSheet("display")}
+            />
           ) : null}
-          {late ? (
-            <View pointerEvents="none" style={styles.wait}>
-              <ActivityIndicator color={look.faint} />
-            </View>
+          {sheet === "contents" ? (
+            <ContentsSheet
+              look={look}
+              text={text}
+              index={index}
+              current={here.chapter}
+              marks={marks}
+              nameOf={nameOf}
+              showText={showText}
+              hasAudio={(chapter) => (chapters.get(chapter)?.audio_seconds ?? 0) > 0 || have.has(chapter)}
+              onListen={book ? listenChapter : null}
+              onGo={goFromSheet}
+              onRemove={removeMark}
+              onClose={() => setSheet(null)}
+            />
+          ) : null}
+          {sheet === "display" ? (
+            <DisplaySheet
+              look={look}
+              settings={settings}
+              night={colours.night}
+              playing={playing}
+              onChange={change}
+              onBrightnessDrag={setBrightDrag}
+              onOwnBrightness={ownBrightness}
+              onClose={() => setSheet(null)}
+            />
+          ) : null}
+          {sheet === "search" ? (
+            <SearchSheet
+              look={look}
+              found={found}
+              nameOf={nameOf}
+              showParts={display ? display.parts : null}
+              onSearch={(query) => setFound(query.trim() ? { query, result: search(query) } : null)}
+              onGo={(hit) =>
+                goFromSheet(
+                  { chapter: hit.chapter, paragraph: hit.paragraph, offset: hit.offset },
+                  { chapter: hit.chapter, paragraph: hit.paragraph },
+                )
+              }
+              onClose={() => setSheet(null)}
+            />
+          ) : null}
+          {touch ? (
+            <HoldMenu
+              look={look}
+              excerpt={excerpt(showText(paragraphsOf(touch.chapter)[touch.paragraph] ?? ""))}
+              canListen={Boolean(book)}
+              canFlag={touchRun !== null}
+              marked={touchMarked}
+              onListen={() => {
+                const at = touch;
+                setTouch(null);
+                listenAt(at);
+              }}
+              onMark={() => {
+                const at = touch;
+                setTouch(null);
+                const range = { chapter: at.chapter, first: at.paragraph, last: at.paragraph };
+                toggleBookmarks(id, range, at).then(
+                  () => syncBookmarksSoon(id),
+                  () => {},
+                );
+              }}
+              onCopy={() => {
+                // The paragraph as it is shown (in Traditional characters when that is on).
+                const shownText = showText(paragraphsOf(touch.chapter)[touch.paragraph] ?? "");
+                setTouch(null);
+                setStringAsync(shownText).then(
+                  () => setNote(t("readCopied")),
+                  () => {},
+                );
+              }}
+              onFlag={() => {
+                const run = touchRun;
+                setTouch(null);
+                if (run && ls.lines && ls.index !== null) setFlagging({ run, chapter: ls.index, lines: ls.lines });
+              }}
+              onClose={() => setTouch(null)}
+            />
+          ) : null}
+          {flagging ? (
+            <FlagSheet look={look} book={id} flagged={flagging} onClose={() => setFlagging(null)} />
           ) : null}
         </View>
-        {foot ? (
-          <View style={[styles.foot, { paddingHorizontal: margin }]}>
-            {listening ? (
-              <ListenBar
-                look={look}
-                other={other}
-                speaker={speakerShown}
-                loaded={ls.loaded}
-                onOpen={() => setPanel(true)}
-                onGoTo={(to) => {
-                  followVoice(to).catch(() => {});
-                  nav.openReader(to);
-                }}
-              />
-            ) : settings.showProgress ? (
-              <Text numberOfLines={1} style={[styles.footText, styles.grow, { color: look.muted }]}>
-                {t("readProgress", progress)}
-              </Text>
-            ) : (
-              <View style={styles.grow} />
-            )}
-            {settings.showProgress && pages && !listening ? (
-              <Text style={[styles.footText, { color: look.muted }]}>
-                {pageNo + 1} / {pages.length}
-              </Text>
-            ) : null}
-            {settings.showClock ? <Clock colour={look.muted} /> : null}
-            {settings.showBattery ? <Battery colour={look.muted} /> : null}
-            {handle ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={t("readMenu")}
-                onPress={() => setMenu(!menu)}
-                hitSlop={10}
-                style={({ pressed }) => [styles.menuHandle, { backgroundColor: look.control }, pressed && styles.pressed]}
-              >
-                <Text style={[styles.menuHandleText, { color: look.muted }]}>···</Text>
-              </Pressable>
-            ) : null}
-          </View>
-        ) : (
-          <View style={styles.footless} />
-        )}
-        {note ? (
-          <View pointerEvents="none" style={styles.noteBox}>
-            <Text
-              accessibilityLiveRegion="polite"
-              style={[styles.note, { color: look.paper, backgroundColor: look.ink }]}
-            >
-              {note}
-            </Text>
-          </View>
-        ) : null}
-        {mine && ls.follow?.mode === "away" && !ls.held && !menu && !sheet ? (
-          <FloatWindow look={look} book={id} state={ls.follow} onBack={backToVoice} onHere={listenHere} />
-        ) : null}
-        {ls.held ? (
-          <View style={styles.cardBox} pointerEvents="box-none">
-            <AudioCard
-              look={look}
-              held={ls.held}
-              name={nameOf(ls.held.index)}
-              book={book && "attribution" in book ? (book as Book) : null}
-              onStudio={() => nav.openStudio(id)}
-            />
-          </View>
-        ) : null}
-        {menu ? (
-          <TopBar
-            look={look}
-            title={nameOf(here.chapter)}
-            marked={marked}
-            back={backKey(nav.below)}
-            onBack={nav.pop}
-            onMark={toggleMark}
-            onSearch={() => setSheet("search")}
-            onListen={book ? listenHere : null}
-          />
-        ) : null}
-        {menu ? (
-          <BottomBar
-            look={look}
-            index={index}
-            here={here}
-            nameOf={nameOf}
-            night={colours.night}
-            error={error}
-            onGo={jump}
-            onNight={toggleNight}
-            onContents={() => setSheet("contents")}
-            onDisplay={() => setSheet("display")}
-          />
-        ) : null}
-        {sheet === "contents" ? (
-          <ContentsSheet
-            look={look}
-            text={text}
-            index={index}
-            current={here.chapter}
-            marks={marks}
-            nameOf={nameOf}
-            showText={showText}
-            hasAudio={(chapter) => (chapters.get(chapter)?.audio_seconds ?? 0) > 0 || have.has(chapter)}
-            onListen={book ? listenChapter : null}
-            onGo={goFromSheet}
-            onRemove={removeMark}
-            onClose={() => setSheet(null)}
-          />
-        ) : null}
-        {sheet === "display" ? (
-          <DisplaySheet
-            look={look}
-            settings={settings}
-            night={colours.night}
-            playing={playing}
-            onChange={change}
-            onBrightnessDrag={setBrightDrag}
-            onOwnBrightness={ownBrightness}
-            onClose={() => setSheet(null)}
-          />
-        ) : null}
-        {sheet === "search" ? (
-          <SearchSheet
-            look={look}
-            found={found}
-            nameOf={nameOf}
-            showParts={display ? display.parts : null}
-            onSearch={(query) => setFound(query.trim() ? { query, result: search(query) } : null)}
-            onGo={(hit) =>
-              goFromSheet(
-                { chapter: hit.chapter, paragraph: hit.paragraph, offset: hit.offset },
-                { chapter: hit.chapter, paragraph: hit.paragraph },
-              )
-            }
-            onClose={() => setSheet(null)}
-          />
-        ) : null}
-        {panel && mine && ls.loaded ? (
-          <ListenPanel
-            look={look}
-            lines={ls.lines}
-            run={voiceRun}
-            onFlag={(run) => {
-              setPanel(false);
-              setFlagging(run);
-            }}
+      </SafeAreaView>
+      {panel ? (
+        <View style={styles.over} onTouchStart={poke} accessibilityViewIsModal>
+          <Player
+            dark={look.dark}
             onClose={() => setPanel(false)}
+            onRead={() => {
+              setPanel(false);
+              backToVoice();
+            }}
           />
-        ) : null}
-        {touch ? (
-          <HoldMenu
-            look={look}
-            excerpt={excerpt(showText(paragraphsOf(touch.chapter)[touch.paragraph] ?? ""))}
-            canListen={Boolean(book)}
-            canFlag={touchRun !== null}
-            marked={touchMarked}
-            onListen={() => {
-              const at = touch;
-              setTouch(null);
-              listenAt(at);
-            }}
-            onMark={() => {
-              const at = touch;
-              setTouch(null);
-              const range = { chapter: at.chapter, first: at.paragraph, last: at.paragraph };
-              toggleBookmarks(id, range, at).then(
-                () => syncBookmarksSoon(id),
-                () => {},
-              );
-            }}
-            onCopy={() => {
-              // The paragraph as it is shown (in Traditional characters when that is on).
-              const shownText = showText(paragraphsOf(touch.chapter)[touch.paragraph] ?? "");
-              setTouch(null);
-              setStringAsync(shownText).then(
-                () => setNote(t("readCopied")),
-                () => {},
-              );
-            }}
-            onFlag={() => {
-              const run = touchRun;
-              setTouch(null);
-              if (run) setFlagging(run);
-            }}
-            onClose={() => setTouch(null)}
-          />
-        ) : null}
-        {flagging && ls.lines && ls.index !== null ? (
-          <FlagSheet
-            look={look}
-            book={id}
-            chapter={ls.index}
-            lines={ls.lines}
-            run={flagging}
-            onClose={() => setFlagging(null)}
-          />
-        ) : null}
-      </View>
-    </SafeAreaView>
+        </View>
+      ) : null}
+    </View>
   );
 }
 
@@ -2179,988 +2119,12 @@ function Turner(props: { label: string; rule: string; ink: string; onPress: () =
   );
 }
 
-// --- the menu --------------------------------------------------------------------------------
-
-/** A bookmark ribbon: a strip with a notch cut out of its foot. */
-function Ribbon({ colour, cut }: { colour: string; cut: string }) {
-  return (
-    <View style={[styles.ribbon, { backgroundColor: colour }]}>
-      <View style={[styles.ribbonCut, { backgroundColor: cut }]} />
-    </View>
-  );
-}
-
-/** A magnifying glass, drawn: the system fonts are not sure to have one. */
-function Glass({ colour }: { colour: string }) {
-  return (
-    <View style={styles.glass}>
-      <View style={[styles.lens, { borderColor: colour }]} />
-      <View style={[styles.handle, { backgroundColor: colour }]} />
-    </View>
-  );
-}
-
-type TopBarProps = {
-  look: Look;
-  title: string;
-  marked: boolean;
-  back: string; // the string key of the back control's words
-  onBack: () => void;
-  onMark: () => void;
-  onSearch: () => void;
-  onListen: (() => void) | null; // null: the book's details are not known yet
-};
-
-function TopBar({ look, title, marked, back, onBack, onMark, onSearch, onListen }: TopBarProps) {
-  const { t } = useI18n();
-  return (
-    <View style={[styles.bar, styles.topBar, { backgroundColor: look.paper, borderBottomColor: look.rule }]}>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={spoken(t(back))}
-        onPress={onBack}
-        style={styles.icon}
-      >
-        <Text style={[styles.backArrow, { color: look.ink }]}>‹</Text>
-      </Pressable>
-      <Text numberOfLines={1} accessibilityRole="header" style={[styles.barTitle, { color: look.ink }]}>
-        {title}
-      </Text>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={marked ? t("readBookmarkRemove") : t("readBookmarkAdd")}
-        accessibilityState={{ selected: marked }}
-        onPress={onMark}
-        style={styles.icon}
-      >
-        <Ribbon colour={marked ? look.accent : look.faint} cut={look.paper} />
-      </Pressable>
-      <Pressable accessibilityRole="button" accessibilityLabel={t("readSearch")} onPress={onSearch} style={styles.icon}>
-        <Glass colour={look.ink} />
-      </Pressable>
-      {onListen ? (
-        <Pressable accessibilityRole="button" accessibilityLabel={t("listenHere")} onPress={onListen} style={styles.icon}>
-          <Headphone colour={look.accent} />
-        </Pressable>
-      ) : null}
-    </View>
-  );
-}
-
-type BottomBarProps = {
-  look: Look;
-  index: BookIndex;
-  here: ReaderPlace;
-  nameOf: (chapter: number) => string;
-  night: boolean;
-  error: string;
-  onGo: (place: ReaderPlace) => void;
-  onContents: () => void;
-  onDisplay: () => void;
-  onNight: () => void;
-};
-
-function BottomBar(props: BottomBarProps) {
-  const { look, index, here, nameOf, night, error, onGo, onContents, onDisplay, onNight } = props;
-  const { t } = useI18n();
-  const [drag, setDrag] = useState<number | null>(null);
-  // While the slider is dragged, the line above it says where letting go would lead.
-  const at = drag === null ? here : placeAtFraction(index, drag);
-  const progress = progressOf(index, at);
-  const where = t("readProgress", progress);
-  return (
-    <View style={[styles.bar, styles.bottomBar, { backgroundColor: look.paper, borderTopColor: look.rule }]}>
-      <Text numberOfLines={1} style={[styles.where, { color: look.muted }]}>
-        {nameOf(at.chapter)} · {where}
-      </Text>
-      <Slider
-        look={look}
-        label={t("readSlider")}
-        text={where}
-        value={drag ?? progress.fraction}
-        onDrag={setDrag}
-        onPick={(fraction) => onGo(placeAtFraction(index, fraction))}
-      />
-      <View style={styles.actions}>
-        <Chip look={look} label={t("readContents")} onPress={onContents} />
-        <Chip look={look} label={t("readSettings")} onPress={onDisplay} />
-        <Chip look={look} label={t("readNight")} on={night} onPress={onNight} />
-      </View>
-      {error ? <Text style={[styles.small, { color: look.warn }]}>{error}</Text> : null}
-    </View>
-  );
-}
-
-/** The time, under the page. Redrawn as each minute starts, and on coming back to the app. */
-function Clock({ colour }: { colour: string }) {
-  const [now, setNow] = useState(() => new Date());
-  useEffect(() => {
-    const left = 60_000 - (now.getSeconds() * 1000 + now.getMilliseconds());
-    const timer = setTimeout(() => setNow(new Date()), left + 20);
-    return () => clearTimeout(timer);
-  }, [now]);
-  useEffect(() => {
-    const sub = AppState.addEventListener("change", (s) => {
-      if (s === "active") setNow(new Date());
-    });
-    return () => sub.remove();
-  }, []);
-  return (
-    <Text style={[styles.footText, { color: colour }]}>
-      {clockText(now.getHours(), now.getMinutes(), uses24hourClock())}
-    </Text>
-  );
-}
-
-/**
- * The battery's level, under the page beside the time: asked for once a minute and on coming
- * back to the app (the system tells only low and okay by itself). Nothing while it is not known.
- */
-function Battery({ colour }: { colour: string }) {
-  const { t } = useI18n();
-  const [level, setLevel] = useState(-1);
-  useEffect(() => {
-    let live = true;
-    const read = () => {
-      getBatteryLevelAsync().then(
-        (l) => {
-          if (live) setLevel(l);
-        },
-        () => {},
-      );
-    };
-    read();
-    const timer = setInterval(read, BATTERY_EVERY_MS);
-    const sub = AppState.addEventListener("change", (s) => {
-      if (s === "active") read();
-    });
-    return () => {
-      live = false;
-      clearInterval(timer);
-      sub.remove();
-    };
-  }, []);
-  const text = batteryText(level);
-  if (!text) return null;
-  return (
-    <Text accessibilityLabel={t("readBatteryLevel", { level: text })} style={[styles.footText, { color: colour }]}>
-      {text}
-    </Text>
-  );
-}
-
-// --- sheets ----------------------------------------------------------------------------------
-
-type ContentsProps = {
-  look: Look;
-  text: BookText;
-  index: BookIndex;
-  current: number; // the chapter on screen
-  marks: Bookmark[];
-  nameOf: (chapter: number) => string;
-  showText: (text: string) => string; // the book's text as shown
-  hasAudio: (chapter: number) => boolean;
-  onListen: ((chapter: number) => void) | null; // listen from a chapter's start
-  onGo: (place: ReaderPlace) => void;
-  onRemove: (mark: Bookmark) => void;
-  onClose: () => void;
-};
-
-/** The chapters, opened at the one on screen, and in a second tab the bookmarks. */
-function ContentsSheet(props: ContentsProps) {
-  const { look, text, index, current, marks, nameOf, showText, hasAudio, onListen, onGo, onRemove, onClose } = props;
-  const { t, lang } = useI18n();
-  const { height } = useWindowDimensions();
-  const [tab, setTab] = useState<"contents" | "bookmarks">("contents");
-  // The same height for both tabs: a whole number of chapter rows.
-  const rows = Math.max(3, Math.floor((height * 0.6) / ROW));
-  const at = Math.max(0, chapterPosition(index, current));
-  const listed = useMemo(() => visibleBookmarks(marks, index), [marks, index]);
-  const paragraphOf = (mark: Bookmark) =>
-    text.chapters[chapterPosition(index, mark.chapter)]?.paragraphs[mark.paragraph] ?? "";
-  return (
-    <Sheet look={look} onClose={onClose}>
-      <View style={styles.sheetHead}>
-        <View style={[styles.tabs, styles.grow]} accessibilityRole="tablist">
-          {(["contents", "bookmarks"] as const).map((name) => (
-            <Chip
-              key={name}
-              look={look}
-              role="tab"
-              label={t(name === "contents" ? "readContents" : "readBookmarks")}
-              on={tab === name}
-              onPress={() => setTab(name)}
-            />
-          ))}
-        </View>
-        <Close look={look} onClose={onClose} />
-      </View>
-      {tab === "contents" ? (
-        <FlatList
-          style={{ flexGrow: 0, height: rows * ROW }}
-          data={text.chapters}
-          keyExtractor={(_c, i) => String(i)}
-          getItemLayout={(_data, i) => ({ length: ROW, offset: ROW * i, index: i })}
-          // Opens with the chapter on screen two rows down, but never scrolled past the end.
-          initialScrollIndex={Math.max(0, Math.min(at - 2, text.chapters.length - rows))}
-          renderItem={({ item: c }) => {
-            const on = c.index === current;
-            return (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityState={{ selected: on }}
-                onPress={() => onGo({ chapter: c.index, paragraph: 0, offset: 0 })}
-                style={({ pressed }) => [
-                  styles.row,
-                  { borderBottomColor: look.rule },
-                  (on || pressed) && { backgroundColor: look.wash },
-                ]}
-              >
-                <Text numberOfLines={1} style={[styles.rowName, styles.grow, { color: on ? look.accent : look.ink }]}>
-                  {nameOf(c.index)}
-                </Text>
-                {hasAudio(c.index) && onListen ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={`${nameOf(c.index)}: ${t("listenFromChapter")}`}
-                    onPress={() => onListen(c.index)}
-                    hitSlop={6}
-                    style={styles.rowListen}
-                  >
-                    <Headphone colour={look.accent} size={18} />
-                  </Pressable>
-                ) : hasAudio(c.index) ? (
-                  <Text style={[styles.small, { color: look.muted }]}>{t("readHasAudio")}</Text>
-                ) : null}
-              </Pressable>
-            );
-          }}
-        />
-      ) : (
-        <FlatList
-          style={{ flexGrow: 0, height: rows * ROW }}
-          data={listed}
-          keyExtractor={(b) => `${b.chapter}:${b.paragraph}`}
-          ListEmptyComponent={<Text style={[styles.empty, { color: look.muted }]}>{t("readNoBookmarks")}</Text>}
-          renderItem={({ item: b }) => (
-            <View style={[styles.entry, { borderBottomColor: look.rule }]}>
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => onGo({ chapter: b.chapter, paragraph: b.paragraph, offset: 0 })}
-                style={({ pressed }) => [styles.entryText, pressed && styles.pressed]}
-              >
-                <Text numberOfLines={1} style={[styles.small, { color: look.muted }]}>
-                  {nameOf(b.chapter)} · {new Date(b.created).toLocaleDateString(lang)}
-                </Text>
-                <Text numberOfLines={1} style={[styles.quote, { color: look.ink }]}>
-                  {excerpt(showText(paragraphOf(b)))}
-                </Text>
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={t("readBookmarkRemove")}
-                onPress={() => onRemove(b)}
-                style={styles.icon}
-              >
-                <Text style={[styles.remove, { color: look.muted }]}>×</Text>
-              </Pressable>
-            </View>
-          )}
-        />
-      )}
-    </Sheet>
-  );
-}
-
-type DisplayProps = {
-  look: Look;
-  settings: ReaderSettings;
-  night: boolean; // night now (by the switch, or by the system when following it)
-  playing: boolean; // the player plays this book: auto page turn waits
-  onChange: (change: Partial<ReaderSettings>) => void;
-  onBrightnessDrag: (brightness: number | null) => void; // while its slider is dragged; null: let go
-  onOwnBrightness: () => void; // the reader's own brightness switched on
-  onClose: () => void;
-};
-
-const DISPLAY_TABS: DisplayTab[] = ["text", "colours", "page"];
-const TAB_LABELS: Record<DisplayTab, string> = { text: "readTabText", colours: "readTabColours", page: "readTabPage" };
-
-/**
- * How the text is shown, in three tabs (text, colours, the page), so the sheet stays low
- * and the page behind it shows each change at once.
- */
-function DisplaySheet(props: DisplayProps) {
-  const { look, settings, night, playing, onChange, onBrightnessDrag, onOwnBrightness, onClose } = props;
-  const { t } = useI18n();
-  const [tab, setTab] = useState<DisplayTab>("text");
-  return (
-    <Sheet look={look} onClose={onClose}>
-      <View style={styles.sheetHead}>
-        <View style={[styles.tabs, styles.grow]} accessibilityRole="tablist">
-          {DISPLAY_TABS.map((name) => (
-            <Chip
-              key={name}
-              look={look}
-              role="tab"
-              label={t(TAB_LABELS[name])}
-              on={tab === name}
-              onPress={() => setTab(name)}
-            />
-          ))}
-        </View>
-        <Close look={look} onClose={onClose} />
-      </View>
-      <ScrollView style={styles.sheetBody} contentContainerStyle={styles.sheetList} keyboardShouldPersistTaps="handled">
-        {tab === "text" ? <TextSettings look={look} settings={settings} onChange={onChange} /> : null}
-        {tab === "colours" ? (
-          <>
-            <ColourSettings look={look} settings={settings} night={night} onChange={onChange} />
-            <BrightnessSetting
-              look={look}
-              brightness={settings.brightness}
-              onChange={onChange}
-              onDrag={onBrightnessDrag}
-              onOwn={onOwnBrightness}
-            />
-          </>
-        ) : null}
-        {tab === "page" ? (
-          <PageSettings look={look} settings={settings} playing={playing} onChange={onChange} />
-        ) : null}
-      </ScrollView>
-    </Sheet>
-  );
-}
-
-type SettingsProps = { look: Look; settings: ReaderSettings; onChange: (change: Partial<ReaderSettings>) => void };
-
-function TextSettings({ look, settings, onChange }: SettingsProps) {
-  const { t } = useI18n();
-  return (
-    <>
-      <SizeSetting look={look} size={settings.size} onChange={onChange} />
-      <Setting look={look} label={t("readLineSpacing")}>
-        {SPACING_NAMES.map((s) => (
-          <Chip
-            key={s}
-            look={look}
-            label={t(SPACING_LABELS[s])}
-            on={settings.spacing === s}
-            onPress={() => onChange({ spacing: s })}
-          />
-        ))}
-      </Setting>
-      <Setting look={look} label={t("readParaSpacing")}>
-        {PARAGRAPH_NAMES.map((p) => (
-          <Chip
-            key={p}
-            look={look}
-            label={t(PARAGRAPH_LABELS[p])}
-            on={settings.paragraph === p}
-            onPress={() => onChange({ paragraph: p })}
-          />
-        ))}
-      </Setting>
-      <Setting look={look} label={t("readMargins")}>
-        {MARGIN_NAMES.map((m) => (
-          <Chip
-            key={m}
-            look={look}
-            label={t(MARGIN_LABELS[m])}
-            on={settings.margin === m}
-            onPress={() => onChange({ margin: m })}
-          />
-        ))}
-      </Setting>
-      <SwitchRow look={look} label={t("readIndent")} value={settings.indent} onChange={(indent) => onChange({ indent })} />
-      <FontSetting look={look} font={settings.font} onChange={onChange} />
-      <Setting look={look} label={t("readScript")}>
-        {SCRIPTS.map((s) => (
-          <Chip
-            key={s}
-            look={look}
-            label={t(s === "original" ? "readScriptOriginal" : "readScriptTraditional")}
-            on={settings.script === s}
-            onPress={() => onChange({ script: s })}
-          />
-        ))}
-      </Setting>
-      {settings.script === "traditional" ? (
-        <Text style={[styles.small, { color: look.muted }]}>{t("readScriptHint")}</Text>
-      ) : null}
-    </>
-  );
-}
-
-/**
- * The font of the page's text: the system's sans and serif, the bundled kai, and fonts
- * imported from the phone (each can be removed again; the reader then goes back to sans).
- */
-function FontSetting({ look, font, onChange }: { look: Look; font: string; onChange: SettingsProps["onChange"] }) {
-  const { t } = useI18n();
-  const fonts = useImportedFonts();
-  const [message, setMessage] = useState("");
-  const [busy, setBusy] = useState(false);
-  const live = useRef(true);
-  useEffect(
-    () => () => {
-      live.current = false;
-    },
-    [],
-  );
-  const pick = async () => {
-    setMessage("");
-    setBusy(true);
-    try {
-      const result = await importFont();
-      if (!live.current || !result) return;
-      if (result.ok) onChange({ font: result.font.id });
-      else setMessage(t(result.error, { n: FONT_LIMIT }));
-    } finally {
-      if (live.current) setBusy(false);
-    }
-  };
-  const remove = (f: ImportedFont) =>
-    Alert.alert(t("readFontRemoveTitle"), t("readFontRemoveAsk", { name: f.name }), [
-      { text: t("cancel"), style: "cancel" },
-      {
-        text: t("readFontRemoveOk"),
-        style: "destructive",
-        onPress: () => {
-          if (font === f.id) onChange({ font: "sans" });
-          removeFont(f.id).catch(() => {});
-        },
-      },
-    ]);
-  return (
-    <View style={styles.picker}>
-      <Setting look={look} label={t("readFont")}>
-        {BUILT_IN_FONTS.map((f) => (
-          <Chip key={f} look={look} label={t(FONT_LABELS[f])} on={font === f} onPress={() => onChange({ font: f })} />
-        ))}
-        {fonts.map((f) => (
-          <Chip key={f.id} look={look} label={f.name} on={font === f.id} onPress={() => onChange({ font: f.id })} />
-        ))}
-      </Setting>
-      <Setting look={look} label="">
-        <Chip look={look} label={t("readFontImport")} disabled={busy} onPress={pick} />
-        {fonts.map((f) => (
-          <Chip
-            key={f.id}
-            look={look}
-            label={t("readFontRemove", { name: f.name })}
-            shown={`× ${f.name}`}
-            onPress={() => remove(f)}
-          />
-        ))}
-      </Setting>
-      <Text accessibilityLiveRegion="polite" style={[styles.small, { color: message ? look.warn : look.muted }]}>
-        {message || t("readFontImportHint")}
-      </Text>
-    </View>
-  );
-}
-
-type BrightnessProps = {
-  look: Look;
-  brightness: number | null;
-  onChange: SettingsProps["onChange"];
-  onDrag: (brightness: number | null) => void;
-  onOwn: () => void;
-};
-
-/** The screen's brightness while reading: the system's, or the reader's own on a slider. */
-function BrightnessSetting({ look, brightness, onChange, onDrag, onOwn }: BrightnessProps) {
-  const { t } = useI18n();
-  const [drag, setDrag] = useState<number | null>(null);
-  const shown = drag ?? brightnessFraction(brightness);
-  // The sheet closed during a drag: the brightness goes back to the setting.
-  const dragged = useStable(onDrag);
-  useEffect(() => () => dragged(null), [dragged]);
-  return (
-    <View style={styles.picker}>
-      <SwitchRow
-        look={look}
-        label={`${t("readBrightness")}: ${t("readBrightnessSystem")}`}
-        value={brightness === null}
-        onChange={(system) => (system ? onChange({ brightness: null }) : onOwn())}
-      />
-      {brightness !== null ? (
-        <Slider
-          look={look}
-          label={t("readBrightnessSlider")}
-          text={`${Math.round(brightnessAt(shown) * 100)}%`}
-          value={shown}
-          step={0.05}
-          onDrag={(fraction) => {
-            setDrag(fraction);
-            onDrag(fraction === null ? null : brightnessAt(fraction));
-          }}
-          onPick={(fraction) => onChange({ brightness: brightnessAt(fraction) })}
-        />
-      ) : null}
-    </View>
-  );
-}
-
-/**
- * The text size: a slider through the whole range, applied when it is let go (each size
- * lays the text out again), and a step either way for a fine change.
- */
-function SizeSetting({ look, size, onChange }: { look: Look; size: number; onChange: SettingsProps["onChange"] }) {
-  const { t } = useI18n();
-  const [drag, setDrag] = useState<number | null>(null);
-  const shown = drag === null ? Math.round(size) : sizeAt(drag);
-  return (
-    <View style={styles.picker}>
-      <Setting look={look} label={t("readFontSize")}>
-        <Chip
-          look={look}
-          label={t("readSmaller")}
-          shown="A−"
-          disabled={sizeStep(size, -1) === size}
-          onPress={() => onChange({ size: sizeStep(size, -1) })}
-          style={styles.step}
-        />
-        <Text style={[styles.sizeNow, { color: look.ink }]}>{shown}</Text>
-        <Chip
-          look={look}
-          label={t("readLarger")}
-          shown="A+"
-          disabled={sizeStep(size, 1) === size}
-          onPress={() => onChange({ size: sizeStep(size, 1) })}
-          style={styles.step}
-        />
-      </Setting>
-      {/* The whole width of the sheet: a size per few pixels of travel. */}
-      <Slider
-        look={look}
-        label={t("readSizeSlider")}
-        text={String(shown)}
-        value={drag ?? sizeFraction(size)}
-        step={1 / (SIZE_MAX - SIZE_MIN)}
-        onDrag={setDrag}
-        onPick={(fraction) => onChange({ size: sizeAt(fraction) })}
-      />
-    </View>
-  );
-}
-
-function ColourSettings({ look, settings, night, onChange }: SettingsProps & { night: boolean }) {
-  const { t } = useI18n();
-  const custom = settings.theme === "custom";
-  const low = contrast(settings.customText, settings.customBackground) < LOW_CONTRAST;
-  const themes = [
-    ...THEME_NAMES.map((name) => ({ name, ...READER_THEMES[name] })),
-    { name: "custom" as const, background: settings.customBackground, text: settings.customText },
-  ];
-  return (
-    <>
-      <Setting look={look} label={t("readTheme")}>
-        {themes.map(({ name, background, text }) => {
-          const on = settings.theme === name;
-          // Each choice is a sample of its theme.
-          return (
-            <Pressable
-              key={name}
-              accessibilityRole="button"
-              accessibilityState={{ selected: on }}
-              onPress={() => onChange({ theme: name })}
-              style={[
-                styles.chip,
-                styles.swatch,
-                { backgroundColor: background, borderColor: on ? look.accent : look.rule },
-              ]}
-            >
-              <Text numberOfLines={1} style={[styles.chipText, { color: text }]}>
-                {t(THEME_LABELS[name])}
-              </Text>
-            </Pressable>
-          );
-        })}
-      </Setting>
-      {custom ? (
-        <>
-          <ColourPicker
-            look={look}
-            label={t("readCustomText")}
-            value={settings.customText}
-            swatches={TEXT_SWATCHES}
-            onPick={(customText) => onChange({ customText })}
-          />
-          <ColourPicker
-            look={look}
-            label={t("readCustomBackground")}
-            value={settings.customBackground}
-            swatches={BACKGROUND_SWATCHES}
-            onPick={(customBackground) => onChange({ customBackground })}
-          />
-          {low ? <Text style={[styles.small, { color: look.warn }]}>{t("readLowContrast")}</Text> : null}
-        </>
-      ) : null}
-      <SwitchRow
-        look={look}
-        label={t("readNight")}
-        value={night}
-        disabled={settings.followSystem} // the system decides then
-        onChange={(on) => onChange({ night: on })}
-      />
-      <SwitchRow
-        look={look}
-        label={t("readFollowSystem")}
-        value={settings.followSystem}
-        onChange={(followSystem) => onChange({ followSystem })}
-      />
-    </>
-  );
-}
-
-type PickerProps = {
-  look: Look;
-  label: string;
-  value: string; // "#rrggbb"
-  swatches: string[];
-  onPick: (hex: string) => void;
-};
-
-/**
- * One of the custom colours: a few to tap, or any typed as hex (taken when typing ends, or
- * when the field goes away first: a tap on Close or another tab does not end the typing).
- */
-function ColourPicker({ look, label, value, swatches, onPick }: PickerProps) {
-  const { t } = useI18n();
-  const [typed, setTyped] = useState(value);
-  const [bad, setBad] = useState(false);
-  useEffect(() => {
-    setTyped(value);
-    setBad(false);
-  }, [value]);
-  const latest = useRef({ typed, value, onPick });
-  latest.current = { typed, value, onPick };
-  useEffect(
-    () => () => {
-      const { typed, value, onPick } = latest.current;
-      const hex = colourLeft(typed, value);
-      if (hex) onPick(hex);
-    },
-    [],
-  );
-  const take = () => {
-    const hex = hexColour(typed);
-    setBad(hex === null);
-    if (hex) {
-      setTyped(hex);
-      onPick(hex);
-    }
-  };
-  return (
-    <View style={styles.picker}>
-      <Setting look={look} label={label}>
-        {swatches.map((c) => (
-          <Pressable
-            key={c}
-            accessibilityRole="button"
-            accessibilityLabel={c}
-            accessibilityState={{ selected: value === c }}
-            onPress={() => onPick(c)}
-            hitSlop={4}
-            style={[styles.dot, { backgroundColor: c, borderColor: value === c ? look.accent : look.rule }]}
-          />
-        ))}
-        <TextInput
-          value={typed}
-          onChangeText={setTyped}
-          onEndEditing={take}
-          accessibilityLabel={`${label}: ${t("readHexLabel")}`}
-          placeholder="#rrggbb"
-          placeholderTextColor={look.faint}
-          autoCapitalize="none"
-          autoCorrect={false}
-          returnKeyType="done"
-          maxLength={7}
-          selectionColor={look.accent}
-          style={[styles.hex, { color: look.ink, borderColor: bad ? look.warn : look.rule, backgroundColor: look.control }]}
-        />
-      </Setting>
-      {bad ? (
-        <Text accessibilityLiveRegion="polite" style={[styles.small, { color: look.warn }]}>
-          {t("readHexBad")}
-        </Text>
-      ) : null}
-    </View>
-  );
-}
-
-const awakeLabel = (t: (key: string, vars?: Record<string, string | number>) => string, a: Awake) =>
-  a === "system" ? t("readAwakeSystem") : a === "always" ? t("readAwakeAlways") : t("readAwakeMinutes", { n: a });
-
-function PageSettings({ look, settings, playing, onChange }: SettingsProps & { playing: boolean }) {
-  const { t } = useI18n();
-  const timed = typeof settings.awake === "number";
-  return (
-    <>
-      <Setting look={look} label={t("readMode")}>
-        {READER_MODES.map((m) => (
-          <Chip
-            key={m}
-            look={look}
-            label={t(MODE_LABELS[m])}
-            on={settings.mode === m}
-            onPress={() => onChange({ mode: m })}
-          />
-        ))}
-      </Setting>
-      <Setting look={look} label={t("readTap")}>
-        {TAP_MODES.map((m) => (
-          <Chip
-            key={m}
-            look={look}
-            label={t(TAP_LABELS[m])}
-            on={settings.tap === m}
-            disabled={settings.mode !== "pages"} // scroll mode: a tap is always the menu
-            onPress={() => onChange({ tap: m })}
-          />
-        ))}
-      </Setting>
-      {settings.tap === "anywhere" && settings.mode === "pages" ? (
-        <Text style={[styles.small, { color: look.muted }]}>{t("readTapAnywhereHint")}</Text>
-      ) : null}
-      <Setting look={look} label={t("readTurn")}>
-        {TURN_MODES.map((m) => (
-          <Chip
-            key={m}
-            look={look}
-            label={t(TURN_LABELS[m])}
-            on={settings.turn === m}
-            disabled={settings.mode !== "pages"} // scroll mode: nothing turns
-            onPress={() => onChange({ turn: m })}
-          />
-        ))}
-      </Setting>
-      {settings.turn !== "none" && settings.mode === "pages" ? (
-        <Text style={[styles.small, { color: look.muted }]}>{t("readTurnHint")}</Text>
-      ) : null}
-      {volumeKeysAvailable() ? ( // not on iOS, which gives an app no way to take them
-        <SwitchRow
-          look={look}
-          label={t("readVolumeKeys")}
-          value={settings.volumeKeys}
-          onChange={(volumeKeys) => onChange({ volumeKeys })}
-        />
-      ) : null}
-      {settings.volumeKeys && volumeKeysAvailable() ? (
-        <Text style={[styles.small, { color: look.muted }]}>{t("readVolumeKeysHint")}</Text>
-      ) : null}
-      <Setting look={look} label={t("readAwake")}>
-        {AWAKE_CHOICES.map((a) => (
-          <Chip
-            key={String(a)}
-            look={look}
-            label={awakeLabel(t, a)}
-            on={settings.awake === a}
-            onPress={() => onChange({ awake: a })}
-          />
-        ))}
-      </Setting>
-      {timed ? <Text style={[styles.small, { color: look.muted }]}>{t("readAwakeHint")}</Text> : null}
-      <SwitchRow look={look} label={t("readAuto")} value={settings.autoTurn} onChange={(autoTurn) => onChange({ autoTurn })} />
-      {settings.autoTurn ? (
-        <>
-          <Setting look={look} label="">
-            <Chip
-              look={look}
-              label={t("readAutoFaster")}
-              shown="−"
-              disabled={autoStep(settings.autoSeconds, -1) === settings.autoSeconds}
-              onPress={() => onChange({ autoSeconds: autoStep(settings.autoSeconds, -1) })}
-              style={styles.step}
-            />
-            <Text style={[styles.autoNow, { color: look.ink }]}>
-              {t("readAutoEvery", { n: Math.round(settings.autoSeconds) })}
-            </Text>
-            <Chip
-              look={look}
-              label={t("readAutoSlower")}
-              shown="+"
-              disabled={autoStep(settings.autoSeconds, 1) === settings.autoSeconds}
-              onPress={() => onChange({ autoSeconds: autoStep(settings.autoSeconds, 1) })}
-              style={styles.step}
-            />
-          </Setting>
-          {settings.mode === "scroll" ? (
-            <Text style={[styles.small, { color: look.muted }]}>{t("readAutoScroll")}</Text>
-          ) : null}
-          {playing ? <Text style={[styles.small, { color: look.muted }]}>{t("readAutoPaused")}</Text> : null}
-        </>
-      ) : null}
-      <SwitchRow
-        look={look}
-        label={t("readShowTitle")}
-        value={settings.showTitle}
-        onChange={(showTitle) => onChange({ showTitle })}
-      />
-      <SwitchRow
-        look={look}
-        label={t("readShowProgress")}
-        value={settings.showProgress}
-        onChange={(showProgress) => onChange({ showProgress })}
-      />
-      <SwitchRow
-        look={look}
-        label={t("readShowClock")}
-        value={settings.showClock}
-        onChange={(showClock) => onChange({ showClock })}
-      />
-      <SwitchRow
-        look={look}
-        label={t("readShowBattery")}
-        value={settings.showBattery}
-        onChange={(showBattery) => onChange({ showBattery })}
-      />
-      <SwitchRow
-        look={look}
-        label={t("readStatusBar")}
-        value={settings.statusBar}
-        onChange={(statusBar) => onChange({ statusBar })}
-      />
-      <SwitchRow
-        look={look}
-        label={t("readSpeakerColours")}
-        value={settings.speakerColours}
-        onChange={(speakerColours) => onChange({ speakerColours })}
-      />
-    </>
-  );
-}
-
-type SwitchRowProps = {
-  look: Look;
-  label: string;
-  value: boolean;
-  disabled?: boolean;
-  onChange: (value: boolean) => void;
-};
-
-function SwitchRow({ look, label, value, disabled, onChange }: SwitchRowProps) {
-  return (
-    <View style={[styles.setting, disabled && styles.disabled]}>
-      <Text style={[styles.settingLabel, styles.grow, { color: look.muted }]}>{label}</Text>
-      <Switch
-        accessibilityLabel={label}
-        value={value}
-        disabled={disabled}
-        onValueChange={onChange}
-        {...(Platform.OS === "ios"
-          ? {
-              // iOS colours the track; its knob is white, which the light accent of a dark theme would hide.
-              trackColor: { true: look.accent },
-              ios_backgroundColor: look.rule,
-              thumbColor: look.dark ? (value ? look.paper : look.knob) : undefined,
-            }
-          : { trackColor: { false: look.rule, true: look.faint }, thumbColor: value ? look.accent : look.knob })}
-      />
-    </View>
-  );
-}
-
-function Setting({ look, label, children }: { look: Look; label: string; children: ReactNode }) {
-  return (
-    <View style={styles.setting}>
-      <Text style={[styles.settingLabel, { color: look.muted }]}>{label}</Text>
-      <View style={styles.choices}>{children}</View>
-    </View>
-  );
-}
-
-type SearchProps = {
-  look: Look;
-  found: Found | null; // the last search, kept while the reader is open
-  nameOf: (chapter: number) => string;
-  showParts: ((parts: string[]) => string[]) | null; // a snippet as shown; null: as it is
-  onSearch: (query: string) => void;
-  onGo: (hit: SearchHit) => void;
-  onClose: () => void;
-};
-
-/** Search through the whole book. It runs when the query is sent, not while it is typed. */
-function SearchSheet({ look, found, nameOf, showParts, onSearch, onGo, onClose }: SearchProps) {
-  const { t } = useI18n();
-  const [query, setQuery] = useState(found?.query ?? "");
-  const hits = found?.result.hits ?? [];
-  const more = found?.result.more ? " " + t("readSearchMore", { n: SEARCH_LIMIT }) : "";
-  const summary = !found
-    ? ""
-    : hits.length === 0
-      ? t("readSearchNone")
-      : t("readSearchCount", { n: hits.length }) + more;
-  return (
-    <Sheet look={look} title={t("readSearch")} tall onClose={onClose}>
-      <TextInput
-        value={query}
-        onChangeText={setQuery}
-        onSubmitEditing={() => onSearch(query)}
-        placeholder={t("readSearchHint")}
-        placeholderTextColor={look.faint}
-        accessibilityLabel={t("readSearch")}
-        autoFocus={!found}
-        autoCapitalize="none"
-        autoCorrect={false}
-        returnKeyType="search"
-        maxLength={100}
-        selectionColor={look.accent}
-        style={[styles.query, { color: look.ink, borderColor: look.rule, backgroundColor: look.control }]}
-      />
-      {summary ? (
-        <Text accessibilityLiveRegion="polite" style={[styles.small, { color: look.muted }]}>
-          {summary}
-        </Text>
-      ) : null}
-      <FlatList
-        style={styles.fill}
-        data={hits}
-        keyExtractor={(_hit, i) => String(i)}
-        keyboardShouldPersistTaps="handled"
-        renderItem={({ item: hit }) => {
-          // Converted as one piece, so the match is cut out exactly where it was found.
-          const [before, match, after] = showParts ? showParts([hit.before, hit.match, hit.after]) : [hit.before, hit.match, hit.after];
-          return (
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => {
-              Keyboard.dismiss();
-              onGo(hit);
-            }}
-            style={({ pressed }) => [
-              styles.entry,
-              styles.hit,
-              { borderBottomColor: look.rule },
-              pressed && { backgroundColor: look.wash },
-            ]}
-          >
-            <Text numberOfLines={1} style={[styles.small, { color: look.muted }]}>
-              {nameOf(hit.chapter)}
-            </Text>
-            <Text numberOfLines={1} style={[styles.quote, { color: look.ink }]}>
-              {before}
-              <Text style={[styles.match, { color: look.accent, backgroundColor: look.wash }]}>{match}</Text>
-              {after}
-            </Text>
-          </Pressable>
-          );
-        }}
-      />
-    </Sheet>
-  );
-}
-
 const styles = StyleSheet.create({
   root: { flex: 1 },
-  none: { padding: space.page, gap: space.gap, backgroundColor: color.background },
+  none: { padding: space.page, gap: space.gap },
   fill: { flex: 1 },
   grow: { flex: 1 },
   pressed: { opacity: 0.7 },
-  disabled: { opacity: 0.4 },
   unseen: { opacity: 0 },
   page: { flex: 1, marginTop: PAGE_TOP },
   window: { overflow: "hidden" },
@@ -3173,133 +2137,40 @@ const styles = StyleSheet.create({
   turner: {
     minHeight: 44,
     paddingHorizontal: 16,
-    borderRadius: 12,
+    borderRadius: radius.inner,
     borderWidth: StyleSheet.hairlineWidth,
     alignItems: "center",
     justifyContent: "center",
   },
   turnerAbove: { marginTop: 8, marginBottom: 20 },
   turnerBelow: { marginTop: 12 },
-  turnerText: { fontFamily: font.mono, fontSize: 13 },
-  ended: { fontFamily: font.mono, marginTop: 20, textAlign: "center", fontSize: 13 },
+  turnerText: { fontSize: size.control, lineHeight: 20, textAlign: "center" },
+  ended: { marginTop: 20, textAlign: "center", fontSize: size.small },
   pageMark: { position: "absolute", top: -PAGE_TOP, right: 5 }, // in the margin beside the text
   wait: { position: "absolute", top: 0, bottom: 0, left: 0, right: 0, alignItems: "center", justifyContent: "center" },
   // Fixed line heights: the rows around the page keep their height whatever they show,
   // so a new chapter's name or a new minute never changes the page's room.
-  head: { fontFamily: font.mono, fontSize: 11, lineHeight: 16, paddingTop: 8 },
+  head: { fontFamily: font.sans, fontSize: size.meta, lineHeight: 16, paddingTop: 8 },
   foot: {
     flexDirection: "row",
     alignItems: "center",
     gap: 12,
-    minHeight: 38, // the menu handle (24) and the padding: the same with or without it
+    minHeight: FOOT, // the menu handle (24) and the padding: the same with or without it
     paddingTop: 6,
     paddingBottom: 8,
   },
-  footless: { height: 8 },
+  footless: { height: FOOTLESS },
   footText: { fontFamily: font.mono, fontSize: 11, lineHeight: 16 },
-  menuHandle: { minWidth: 44, height: 24, borderRadius: 12, alignItems: "center", justifyContent: "center" },
-  menuHandleText: { fontFamily: font.mono, fontSize: 14, lineHeight: 16 },
-  noteBox: { position: "absolute", left: 0, right: 0, bottom: 44, alignItems: "center" },
+  menuHandle: { minWidth: 44, height: 24, borderRadius: radius.pill, alignItems: "center", justifyContent: "center" },
+  over: { position: "absolute", top: 0, bottom: 0, left: 0, right: 0 },
+  noteBox: { position: "absolute", left: 0, right: 0, alignItems: "center" },
   note: {
-    fontFamily: font.mono,
-    fontSize: 13,
+    fontSize: size.small,
+    lineHeight: 19,
     paddingHorizontal: 14,
     paddingVertical: 8,
-    borderRadius: 16,
+    borderRadius: radius.inset,
     overflow: "hidden",
   },
-  bar: { position: "absolute", left: 0, right: 0 },
-  topBar: {
-    top: 0,
-    minHeight: 52,
-    flexDirection: "row",
-    alignItems: "center",
-    paddingHorizontal: 6,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-  },
-  bottomBar: {
-    bottom: 0,
-    paddingHorizontal: 16,
-    paddingTop: 10,
-    paddingBottom: 12,
-    gap: 6,
-    borderTopWidth: StyleSheet.hairlineWidth,
-  },
-  icon: { width: 44, height: 44, alignItems: "center", justifyContent: "center" },
-  backArrow: { fontSize: 26, lineHeight: 30 },
-  barTitle: { flex: 1, fontFamily: font.display, fontWeight: font.heading, fontSize: 16, paddingHorizontal: 4 },
-  ribbon: { width: 12, height: 17, overflow: "hidden", alignItems: "center", justifyContent: "flex-end" },
-  ribbonCut: { width: 9, height: 9, marginBottom: -4.5, transform: [{ rotate: "45deg" }] },
-  glass: { width: 20, height: 20 },
-  lens: { position: "absolute", left: 1, top: 1, width: 13, height: 13, borderRadius: 6.5, borderWidth: 1.6 },
-  handle: {
-    position: "absolute",
-    left: 11,
-    top: 14,
-    width: 8,
-    height: 1.8,
-    borderRadius: 1,
-    transform: [{ rotate: "45deg" }],
-  },
-  where: { fontFamily: font.mono, fontSize: 12 },
-  actions: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
-  chip: { minHeight: 40, paddingHorizontal: 14, borderRadius: 11, alignItems: "center", justifyContent: "center" },
-  chipText: { fontFamily: font.mono, fontSize: 13 },
-  small: { fontFamily: font.mono, fontSize: 12 },
-  sheetHead: { flexDirection: "row", alignItems: "center", gap: 12 },
-  tabs: { flexDirection: "row", gap: 8 },
-  row: {
-    height: ROW,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 12,
-    paddingHorizontal: 8,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-  },
-  rowName: { fontFamily: font.mono, fontSize: 14 },
-  rowListen: { width: 40, height: 40, alignItems: "center", justifyContent: "center" },
-  cardBox: { position: "absolute", left: 0, right: 0, bottom: 52 },
-  quote: { fontSize: 15 }, // a piece of the book's text: in the font it is read in
-  entry: { minHeight: ENTRY, flexDirection: "row", alignItems: "center", borderBottomWidth: StyleSheet.hairlineWidth },
-  entryText: { flex: 1, minHeight: ENTRY, justifyContent: "center", gap: 4, paddingVertical: 8, paddingHorizontal: 8 },
-  hit: {
-    flexDirection: "column",
-    alignItems: "stretch",
-    justifyContent: "center",
-    gap: 4,
-    paddingVertical: 8,
-    paddingHorizontal: 8,
-  },
-  remove: { fontSize: 22, lineHeight: 26 },
-  empty: { fontFamily: font.mono, fontSize: 13, lineHeight: 20, paddingVertical: 16, paddingHorizontal: 8 },
-  setting: { flexDirection: "row", alignItems: "center", gap: 12 },
-  settingLabel: { width: 88, fontFamily: font.mono, fontSize: 12 },
-  choices: { flex: 1, flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 },
-  step: { minWidth: 52 },
-  sizeNow: { minWidth: 28, textAlign: "center", fontFamily: font.mono, fontSize: 14 },
-  autoNow: { minWidth: 96, textAlign: "center", fontFamily: font.mono, fontSize: 13 },
-  swatch: { borderWidth: 1.5 },
-  sheetBody: { flexGrow: 0, flexShrink: 1 },
-  sheetList: { gap: 12 },
-  picker: { gap: 6 },
-  dot: { width: 30, height: 30, borderRadius: 15, borderWidth: 2 },
-  hex: {
-    minWidth: 96,
-    minHeight: 40,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 11,
-    borderWidth: StyleSheet.hairlineWidth,
-    fontFamily: font.mono,
-    fontSize: 14,
-  },
-  query: {
-    minHeight: 44,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderRadius: 11,
-    borderWidth: StyleSheet.hairlineWidth,
-    fontSize: 16,
-  },
-  match: { fontWeight: "700" },
+  cardBox: { position: "absolute", left: 0, right: 0 },
 });

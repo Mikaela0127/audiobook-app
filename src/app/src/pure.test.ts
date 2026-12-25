@@ -13,11 +13,10 @@ import {
   sleepCheck,
   sleepFor,
   sleepLeft,
-  TAG_COLOURS,
-  tagColour,
 } from "./follow.ts";
 import { bookTitle, importHeaders } from "./importing.ts";
-import { beside, bytes, clock, neighbours, runAt, speakerName } from "./format.ts";
+import { beside, bytes, clock, neighbours, runAt,
+  speakerAt, speakerName } from "./format.ts";
 import {
   AUTO_DEFAULT,
   autoTargets,
@@ -485,11 +484,17 @@ test("current line, previous line and next line", () => {
   assert.equal(lineAfter([], 1), null);
 });
 
-test("a speaker keeps one colour", () => {
-  assert.equal(tagColour("a"), tagColour("a"));
-  assert.ok(TAG_COLOURS.includes(tagColour("")));
-  const used = new Set(["a", "b", "c", "d", "e", "a+b", "narrator2", "x9"].map(tagColour));
-  assert.ok(used.size >= 4, `only ${used.size} colours for 8 speakers`);
+test("the speaker read at a time, for the mini player", () => {
+  const unit = (speaker: string) => ({ key: "0.0", kind: "speech", speaker, fixed: false });
+  const runs = [
+    { key: "0.0", voice: "narrator", text: "", start: 1, end: 5, units: [unit("narrator")] },
+    { key: "1.0", voice: "yan", text: "", start: 5, end: 9, units: [unit("yan")] },
+    { key: "2.0", voice: "lin-wan", text: "", start: 9, end: 12, units: [] },
+  ];
+  assert.deepEqual([0, 1, 4.9, 5, 9, 99].map((s) => speakerAt({ runs }, s)), [
+    "narrator", "narrator", "narrator", "yan", "lin-wan", "lin-wan",
+  ]);
+  assert.equal(speakerAt({ runs: [] }, 3), "narrator");
 });
 
 test("sleep timer", () => {

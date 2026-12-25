@@ -5,13 +5,15 @@
 // Studio: studio -> production (analysis, voices, rendering) -> cast / voices
 // Me:     me -> models (the model that labels who speaks, and its keys)
 // Studio's production page leads to models too, and back.
-// Listening happens in the reader; there is no player screen of its own.
+// The player (what plays, line by line) opens over any tab from the mini player, and over the
+// reader from its listening bar (there it is not a page here: the reader stays under it).
 
 export type Tab = "shelf" | "studio" | "me";
 export type Root = { name: Tab };
 export type Page =
   | { name: "book" | "production" | "cast" | "voices" | "reader"; id: string }
-  | { name: "models" };
+  | { name: "models" }
+  | { name: "player" };
 export type Route = Root | Page;
 
 export type NavState = { tab: Tab; stacks: Record<Tab, Route[]> };
@@ -59,11 +61,17 @@ export function pop(s: NavState): NavState {
   return stack.length > 1 ? withStack(s, s.tab, stack.slice(0, -1)) : s;
 }
 
+/** The player goes when it leads somewhere else: coming back to its tab, the page under it shows. */
+function closePlayer(s: NavState): NavState {
+  return top(s).name === "player" ? pop(s) : s;
+}
+
 /**
  * A book's reader on the shelf, from anywhere (the now-playing bar, the continue card, a
  * book just uploaded): above the book's page when the shelf shows it, else right above the shelf.
  */
-export function openReader(s: NavState, id: string): NavState {
+export function openReader(from: NavState, id: string): NavState {
+  const s = closePlayer(from);
   const stack = s.stacks.shelf;
   const at = stack.findIndex((r) => r.name === "book" && "id" in r && r.id === id);
   const below: Route[] = at >= 0 ? stack.slice(0, at + 1) : [stack[0]];
@@ -73,7 +81,8 @@ export function openReader(s: NavState, id: string): NavState {
 }
 
 /** A book's production page in Studio ("Make audiobook" on the shelf). */
-export function openStudio(s: NavState, id: string): NavState {
+export function openStudio(from: NavState, id: string): NavState {
+  const s = closePlayer(from);
   const stack = s.stacks.studio;
   const at = stack.findIndex((r) => r.name === "production" && "id" in r && r.id === id);
   return withStack(s, "studio", at >= 0 ? stack.slice(0, at + 1) : [stack[0], { name: "production", id }]);

@@ -70,7 +70,8 @@ test("group tabs: All, each group, Ungrouped; a deleted group's books count as u
   assert.deepEqual(ids(inTab([a, b, c], "none", groups)), ["b", "c"]);
   assert.equal(validTab(G2.id, groups), G2.id);
   assert.equal(validTab("0000000f", groups), "all");
-  assert.equal(validTab("none", []), "none");
+  assert.equal(validTab("none", groups), "none");
+  assert.equal(validTab("none", []), "all"); // the last group was deleted
 });
 
 test("pinned books come first in every order; manual puts unplaced books first, newest first", () => {

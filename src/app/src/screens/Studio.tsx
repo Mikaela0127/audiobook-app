@@ -3,17 +3,21 @@
 // page. The book list carries each book's production summary, so one request covers all,
 // repeated while the laptop works. Without the laptop the last list kept on the phone is
 // shown and nothing starts.
-import { useCallback } from "react";
+import { useCallback, useMemo } from "react";
 import { RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
 
 import { api } from "../api";
+import { Cover } from "../cover";
+import { localCover } from "../covers";
 import { useI18n } from "../i18n";
+import { Icon } from "../icon";
 import { errorText, isNetwork, useNav } from "../nav";
+import { coverVersion } from "../shelfdata";
 import { localLibrary, saveLibrary } from "../store";
 import { studioBusy, studioGroup, studioStage, type StudioGroup, type StudioStage } from "../studio";
-import { base, space } from "../theme";
+import { makeStyles, semibold, space, useTheme } from "../theme";
 import type { BookSummary, Queue } from "../types";
-import { Body, Button, Loading, Muted, Row, Title, Warn } from "../ui";
+import { Button, Loading, Muted, Progress, Row, Section, Title, Warn } from "../ui";
 import { useRemote } from "../useRemote";
 import { QueueBar } from "./QueueBar";
 
@@ -41,7 +45,9 @@ const GROUPS: { group: StudioGroup; label: string }[] = [
 ];
 
 export function StudioScreen() {
-  const { t, lang } = useI18n();
+  const styles = useStyles();
+  const { base, color } = useTheme();
+  const { t, fmt, lang } = useI18n();
   const nav = useNav();
   const stageText = useStageText();
   const remote = useRemote<Data>(
@@ -71,6 +77,9 @@ export function StudioScreen() {
     },
   );
 
+  const listed = remote.data?.books;
+  const covers = useMemo(() => new Map(listed?.map((b) => [b.id, localCover(b.id, coverVersion(b)) ?? undefined])), [listed]);
+
   if (remote.loading && !remote.data) return <Loading />;
   const offline = isNetwork(remote.error);
   const books = remote.data?.books ?? [];
@@ -84,7 +93,7 @@ export function StudioScreen() {
       contentContainerStyle={styles.page}
       refreshControl={<RefreshControl refreshing={false} onRefresh={remote.reload} />}
     >
-      <Title meta={t("appTitle")}>{t("tabStudio")}</Title>
+      <Title>{t("tabStudio")}</Title>
       <Muted>{t("studioIntro")}</Muted>
       {offline ? (
         <>
@@ -105,16 +114,25 @@ export function StudioScreen() {
         const inGroup = placed.filter((e) => e.group === group);
         if (inGroup.length === 0) return null;
         return (
-          <View key={group}>
-            <Text style={[base.meta, styles.heading]} accessibilityRole="header">
-              {t(label)}
-            </Text>
-            {inGroup.map(({ summary, stage }) => (
-              <Row key={summary.id} onPress={() => nav.push({ name: "production", id: summary.id })}>
-                <Body>{summary.title}</Body>
-                {stage ? <Muted>{stageText(stage)}</Muted> : null}
-              </Row>
-            ))}
+          <View key={group} style={styles.group}>
+            <Section title={t(label)} count={fmt(inGroup.length)} />
+            <View style={styles.list}>
+              {inGroup.map(({ summary, stage }) => (
+                <Row key={summary.id} style={styles.book} onPress={() => nav.push({ name: "production", id: summary.id })}>
+                  <Cover title={summary.title} uri={covers.get(summary.id)} width={48} />
+                  <View style={styles.about}>
+                    <Text style={base.h3}>{summary.title}</Text>
+                    {stage ? (
+                      <Text style={[base.muted, stage.key === "failed" && base.warn, stage.key === "approval" && styles.asks]}>
+                        {stageText(stage)}
+                      </Text>
+                    ) : null}
+                    {stage && "done" in stage ? <Progress value={stage.done} max={stage.total} /> : null}
+                  </View>
+                  <Icon name="forward" colour={color.muted} size={18} />
+                </Row>
+              ))}
+            </View>
           </View>
         );
       })}
@@ -122,8 +140,12 @@ export function StudioScreen() {
   );
 }
 
-const styles = StyleSheet.create({
-  page: { padding: space.page, gap: space.gap, paddingBottom: 120 },
+const useStyles = makeStyles(({ color, body }) => ({
+  page: { padding: space.page, paddingTop: 8, gap: space.gap, paddingBottom: 120 },
   left: { alignSelf: "flex-start" },
-  heading: { paddingBottom: 6 },
-});
+  group: { gap: 10, marginTop: 4 },
+  list: { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: color.border },
+  book: { flexDirection: "row", alignItems: "center", gap: 14 },
+  about: { flex: 1, gap: 6 },
+  asks: { color: color.accentInk, fontWeight: semibold(body) }, // it waits for the user
+}));

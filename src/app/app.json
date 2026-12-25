@@ -5,8 +5,8 @@
     "version": "0.2.6",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
-    "userInterfaceStyle": "light",
-    "backgroundColor": "#f7f7fa",
+    "userInterfaceStyle": "automatic",
+    "backgroundColor": "#f7f6fa",
     "ios": {
       "bundleIdentifier": "io.github.mikaela0127.audiobooks",
       "buildNumber": "8",
@@ -20,7 +20,7 @@
       "package": "io.github.mikaela0127.audiobooks",
       "versionCode": 8,
       "adaptiveIcon": {
-        "backgroundColor": "#f7f7fa",
+        "backgroundColor": "#f7f6fa",
         "foregroundImage": "./assets/android-icon-foreground.png"
       },
       "predictiveBackGestureEnabled": false,
@@ -64,6 +64,7 @@
       "expo-system-ui",
       "./plugins/withSigning",
       "./plugins/withPreciseSeeking",
+      "./plugins/withLook",
       "expo-font"
     ]
   }

@@ -3,26 +3,31 @@
 // Without the laptop it shows the last state kept on the phone and starts nothing.
 // A chapter tapped opens the book's reader listening from it; the trial chapter has a
 // small preview player of its own (preview.ts) that moves neither of the book's places.
-// A long chapter list has two floating shortcuts: go to chapter N, and back to the top.
+// A long chapter list has "go to chapter N" beside its heading; further down that floats over
+// the list, with "top".
 import { useEffect, useRef, useState } from "react";
 import { Modal, Pressable, RefreshControl, ScrollView, type ScrollViewInstance, StyleSheet, Text, TextInput, View } from "react-native";
 
 import { api } from "../api";
 import { useSwipeCloses } from "../back";
 import { localFullBook, localIndexes, onLocalChange, saveBook } from "../downloads";
+import { chapterLines } from "../chapters";
 import { clock, playable } from "../format";
 import { hasKey, useI18n } from "../i18n";
+import { Icon, type IconName } from "../icon";
 import { analysisCost, bookModel, estimateText, money } from "../listen";
 import { modelLine, modelTag } from "../models";
+import { useMiniHeight } from "../mini";
 import { errorText, isNetwork, isUnauthorised, useNav } from "../nav";
 import { listen } from "../player";
 import { chapterKey, seekPreview, stopPreview, toggleChapterPreview, usePreview } from "../preview";
 import { bookStage, jumpCount, jumpTarget } from "../studio";
-import { base, color, font, radius, space } from "../theme";
+import { font, makeStyles, radius, space, TOUCH, useTheme } from "../theme";
 import type { Book, Chapter, Queue } from "../types";
-import { Body, Button, Card, CardHead, Link, Loading, Muted, OverKeyboard, Progress, Row, Segmented, Title, Warn } from "../ui";
+import { Body, Button, Card, CardHead, CheckRow, Field, Link, Loading, Meta, Muted, OverKeyboard, PageHead, Progress, Section, Segmented, Warn } from "../ui";
 import { useRemote } from "../useRemote";
-import { ErrorBox, RenderNextCell, useChapterName } from "./Book";
+import { ChapterCell, ErrorBox, RenderNextCell, useChapterName } from "./Book";
+import { JumpIcon } from "./Listen";
 import { QueueBar } from "./QueueBar";
 import { useStageText } from "./Studio";
 
@@ -35,6 +40,8 @@ const NO_QUEUE: Queue = { paused: false, jobs: { queued: 0, running: 0 } };
 // cached: taken from the phone's copy, replaced by the laptop's first answer.
 type ChapterPick = { id: string; scope: "all" | "pick"; chosen: Set<number>; offpeak: boolean; switchTo: string | null; cached?: boolean };
 
+/** A label without the arrow that a text link carries. */
+const plain = (label: string) => label.replace(/\s*›$/, "");
 const active = (state: string) => state === "queued" || state === "running";
 // The shortcuts: "go to chapter" from this many chapters, "top" once scrolled this far.
 const JUMP_FROM = 8;
@@ -42,6 +49,8 @@ const TOP_AFTER = 600;
 const FLASH_MS = 1600;
 
 export function ProductionScreen({ id }: { id: string }) {
+  const mini = useMiniHeight();
+  const styles = useStyles();
   const { t, fmt, lang } = useI18n();
   const nav = useNav();
   const stageText = useStageText();
@@ -84,9 +93,11 @@ export function ProductionScreen({ id }: { id: string }) {
   }, [id]);
   // Where the chapter list and each row (by position) sit in the scrolled content.
   const scroller = useRef<ScrollViewInstance | null>(null);
+  const partY = useRef(0);
   const listY = useRef(0);
   const rowY = useRef(new Map<number, number>());
   const [far, setFar] = useState(false);
+  const [inList, setInList] = useState(false); // the list's heading is out of sight, above
   const [jumping, setJumping] = useState(false);
   const [flash, setFlash] = useState<number | null>(null); // the row just jumped to
   useEffect(() => {
@@ -96,7 +107,7 @@ export function ProductionScreen({ id }: { id: string }) {
   }, [flash]);
 
   if (remote.loading && !remote.data) return <Loading />;
-  if (!remote.data) return <ErrorBox error={remote.error} reload={remote.reload} />;
+  if (!remote.data) return <ErrorBox error={remote.error} reload={remote.reload} back={t("backStudio")} />;
   const { book, queue } = remote.data;
   const offline = isNetwork(remote.error);
   // Only the laptop's own answer can start anything: the phone's copy may be old.
@@ -114,29 +125,46 @@ export function ProductionScreen({ id }: { id: string }) {
     }
   }
   const canPlay = (c: Chapter) => (live ? playable(c) : have.has(c.index));
+  const picks = pick?.scope === "pick"; // a choice of chapters shows
+  const picking = live && picks && !active(book.attribution.state); // and can be changed
+  const toggle = (index: number) =>
+    setPick((p) => {
+      if (!p) return p;
+      const chosen = new Set(p.chosen);
+      if (chosen.has(index)) chosen.delete(index);
+      else chosen.add(index);
+      return { ...p, chosen };
+    });
+  const jumps = jumpCount(book.chapters.map((c) => c.kind)) >= JUMP_FROM;
+  const lines = chapterLines(book.chapters, chapterName);
+  const digits = Math.max(2, String(book.chapters.length).length);
   function goTo(pos: number) {
     const y = rowY.current.get(pos);
     if (y === undefined) return;
-    scroller.current?.scrollTo({ y: Math.max(0, listY.current + y - 8), animated: true });
+    scroller.current?.scrollTo({ y: Math.max(0, partY.current + listY.current + y - 8), animated: true });
     setFlash(pos);
   }
 
   return (
     <View style={styles.flex}>
     <ScrollView
+      keyboardShouldPersistTaps="handled"
+      automaticallyAdjustKeyboardInsets
       ref={scroller}
-      contentContainerStyle={styles.page}
+      contentContainerStyle={[styles.page, { paddingBottom: 120 + mini }]} // clear of the shortcuts below
       refreshControl={<RefreshControl refreshing={false} onRefresh={remote.reload} />}
       scrollEventThrottle={100}
-      onScroll={(e) => setFar(e.nativeEvent.contentOffset.y > TOP_AFTER)}
+      onScroll={(e) => {
+        const { y } = e.nativeEvent.contentOffset;
+        setFar(y > TOP_AFTER);
+        setInList(y > partY.current + listY.current);
+      }}
     >
-      <Link label={t("backStudio")} onPress={nav.pop} />
-      <Title meta={`${stageText(bookStage(book))} · ${t("chapterCount", { n: fmt(book.chapter_count) })}`}>
-        {book.title}
-      </Title>
-      <Muted>
-        {t("characters")}: {fmt(book.chars)}
-      </Muted>
+      <PageHead back={t("backStudio")} onBack={nav.pop} title={book.title}>
+        {/* A failure is told, with its cause, in the card below, when that is there. */}
+        {live && bookStage(book).key === "failed" ? null : <Muted>{stageText(bookStage(book))}</Muted>}
+        <Meta>{`${t("chapterCount", { n: fmt(book.chapter_count) })} · ${t("charCount", { n: fmt(book.chars) })}`}</Meta>
+      </PageHead>
       {offline ? (
         <>
           <Warn>{t("productionOffline")}</Warn>
@@ -157,48 +185,46 @@ export function ProductionScreen({ id }: { id: string }) {
       {book.split === "none" ? <Muted>{t("noHeadings")}</Muted> : null}
       {playError ? <Warn>{playError}</Warn> : null}
       {nextError ? <Warn>{nextError}</Warn> : null}
-      <View style={styles.list} onLayout={(e) => (listY.current = e.nativeEvent.layout.y)}>
-        {book.chapters.map((c, pos) => {
-          const picking = live && pick?.scope === "pick" && !active(book.attribution.state);
-          const toggle = () =>
-            setPick((p) => {
-              if (!p) return p;
-              const chosen = new Set(p.chosen);
-              if (chosen.has(c.index)) chosen.delete(c.index);
-              else chosen.add(c.index);
-              return { ...p, chosen };
-            });
-          return (
-          <View key={c.index} onLayout={(e) => rowY.current.set(pos, e.nativeEvent.layout.y)}>
-          <Row onPress={picking ? toggle : canPlay(c) ? () => play(book, c) : undefined}
-               style={[styles.chapter, flash === pos && styles.flash,
-                       pick?.scope === "pick" && pick.chosen.has(c.index) && styles.chosen]}>
-            {pick?.scope === "pick" ? (
-              <Muted style={[styles.num, pick.chosen.has(c.index) && styles.chosenNum]}>{String(pos + 1)}</Muted>
-            ) : null}
-            <Body style={[styles.flex, !c.attributed && { color: color.muted }]}>{chapterName(c)}</Body>
-            {canPlay(c) ? (
-              <Muted style={styles.listen}>
-                {have.has(c.index) ? "↓ " : ""}▶ {clock(c.audio_seconds ?? 0)}
-              </Muted>
-            ) : (
-              <Muted>{t("charCount", { n: fmt(c.chars) })}</Muted>
-            )}
-            {live && !picking ? (
-              <RenderNextCell book={book} chapter={c} reload={remote.reload} onError={setNextError} />
-            ) : null}
-          </Row>
-          </View>
-          );
-        })}
+      <View style={styles.part} onLayout={(e) => (partY.current = e.nativeEvent.layout.y)}>
+        <Section
+          title={t("chapters")}
+          count={fmt(book.chapter_count)}
+          action={jumps ? <Button small icon="list" label={t("jumpChapter")} onPress={() => setJumping(true)} /> : null}
+        />
+        <View style={styles.list} onLayout={(e) => (listY.current = e.nativeEvent.layout.y)}>
+          {book.chapters.map((c, pos) => (
+            <View
+              key={c.index}
+              onLayout={(e) => rowY.current.set(pos, e.nativeEvent.layout.y)}
+              style={[styles.chapter, picks && pick.chosen.has(c.index) && styles.chosen, flash === pos && styles.flash]}
+            >
+              <ChapterCell
+                // While chapters are chosen the numbers are places in the list, as the range fields count.
+                line={picks ? { number: String(pos + 1), name: chapterName(c) } : lines[pos]}
+                digits={digits}
+                spoken={chapterName(c)}
+                time={canPlay(c) ? clock(c.audio_seconds ?? 0) : t("charCount", { n: fmt(c.chars) })}
+                dim={!c.attributed}
+                now={false}
+                tick={picks ? pick.chosen.has(c.index) : undefined}
+                choosing={picking}
+                here={canPlay(c) && have.has(c.index)}
+                onPress={picking ? () => toggle(c.index) : canPlay(c) ? () => play(book, c) : undefined}
+              />
+              {live && !picking ? (
+                <RenderNextCell book={book} chapter={c} reload={remote.reload} onError={setNextError} />
+              ) : null}
+            </View>
+          ))}
+        </View>
       </View>
     </ScrollView>
-    <View style={styles.shortcuts} pointerEvents="box-none">
-      {jumpCount(book.chapters.map((c) => c.kind)) >= JUMP_FROM ? (
-        <Shortcut label={t("jumpChapter")} onPress={() => setJumping(true)} />
+    <View style={[styles.shortcuts, { bottom: 16 + mini }]} pointerEvents="box-none">
+      {jumps && inList ? (
+        <Shortcut icon="list" label={t("jumpChapter")} onPress={() => setJumping(true)} />
       ) : null}
       {far ? (
-        <Shortcut label={`↑ ${t("toTop")}`} onPress={() => scroller.current?.scrollTo({ y: 0, animated: true })} />
+        <Shortcut icon="arrowUp" label={t("toTop")} onPress={() => scroller.current?.scrollTo({ y: 0, animated: true })} />
       ) : null}
     </View>
     {jumping ? (
@@ -216,17 +242,22 @@ export function ProductionScreen({ id }: { id: string }) {
 }
 
 /** A small floating button over the chapter list. */
-function Shortcut({ label, onPress }: { label: string; onPress: () => void }) {
+function Shortcut({ icon, label, onPress }: { icon: IconName; label: string; onPress: () => void }) {
+  const styles = useStyles();
+  const { base, color } = useTheme();
   return (
     <Pressable accessibilityRole="button" onPress={onPress}
                style={({ pressed }) => [styles.shortcut, pressed && styles.shortcutPressed]}>
-      <Text style={[base.body, styles.shortcutText]}>{label}</Text>
+      <Icon name={icon} colour={color.accentInk} size={18} />
+      <Text maxFontSizeMultiplier={1.6} style={[base.body, styles.shortcutText]}>{label}</Text>
     </Pressable>
   );
 }
 
 /** Asks for a chapter number (see jumpTarget) and hands back its row's 0-based position. */
 function JumpDialog({ kinds, onGo, onClose }: { kinds: string[]; onGo: (pos: number) => void; onClose: () => void }) {
+  const styles = useStyles();
+  const { base } = useTheme();
   const { t, fmt } = useI18n();
   const count = jumpCount(kinds);
   const [text, setText] = useState("");
@@ -238,12 +269,13 @@ function JumpDialog({ kinds, onGo, onClose }: { kinds: string[]; onGo: (pos: num
     else onGo(pos);
   };
   return (
-    <Modal transparent animationType="fade" visible onRequestClose={onClose}>
+    <Modal transparent statusBarTranslucent animationType="fade" visible onRequestClose={onClose}>
       <Pressable style={styles.dialogBack} onPress={onClose} accessibilityLabel={t("cancel")} />
       <OverKeyboard style={styles.dialogWrap}>
         <View style={styles.dialog}>
           <Text style={base.h3} accessibilityRole="header">{t("jumpTitle")}</Text>
-          <TextInput
+          <Field
+            label={t("jumpHint", { n: fmt(count) })}
             value={text}
             onChangeText={(v) => {
               setText(v);
@@ -254,10 +286,7 @@ function JumpDialog({ kinds, onGo, onClose }: { kinds: string[]; onGo: (pos: num
             keyboardType="number-pad"
             returnKeyType="go"
             maxLength={6}
-            placeholder={t("jumpHint", { n: fmt(count) })}
-            placeholderTextColor={color.muted}
-            accessibilityLabel={t("jumpHint", { n: fmt(count) })}
-            style={styles.rangeInput}
+            style={styles.number}
           />
           {bad ? <Warn>{t("jumpBad", { n: fmt(count) })}</Warn> : null}
           <View style={styles.dialogButtons}>
@@ -298,6 +327,8 @@ function Attribution({
   pick: ChapterPick;
   setPick: (p: ChapterPick) => void;
 }) {
+  const styles = useStyles();
+  const { base } = useTheme();
   const { t, fmt, lang } = useI18n();
   const nav = useNav();
   const { post, error } = usePost();
@@ -331,7 +362,7 @@ function Attribution({
   const costs = [
     ...(spent ? [t("attribCost", { cost: spent })] : []),
     ...(cost.peak > 0 ? [estimateText(t, cost)] : []),
-  ].join(t("listSep"));
+  ];
   const nothingChosen = pick.scope === "pick" && pick.chosen.size === 0;
   const complete = left.length === 0 && !nothingChosen;
   const start = (p: ChapterPick) =>
@@ -394,64 +425,85 @@ function Attribution({
           })}
         </Warn>
       ) : null}
-      <Muted>{modelLine(t, model)}</Muted>
-      <Link label={t("modelsLink")} onPress={() => nav.push({ name: "models" })} />
-      {costs ? <Muted>{costs}</Muted> : null}
-      {other ? (
-        <Row onPress={() => setPick({ ...pick, switchTo: switching ? null : otherTag })} style={styles.check}>
-          <Body>{(switching ? "☑ " : "☐ ") + t("attribSwitch", { name: other.name, old: own.name })}</Body>
-        </Row>
-      ) : null}
-      {model.has_offpeak ? (
-        <>
-          <Row
-            onPress={() => {
-              const next = { ...pick, offpeak: !pick.offpeak };
-              setPick(next);
-              if (running) start(next); // a running job reads it before each request
-            }}
-            style={styles.check}
-          >
-            <Body>{(pick.offpeak ? "☑ " : "☐ ") + t("attribOffpeak")}</Body>
-          </Row>
-          <Muted>
-            {a.peak_now
-              ? t("peakNow", { time: hhmm(a.peak_ends), provider: model.provider_name })
-              : t("offpeakNow", { provider: model.provider_name })}
-          </Muted>
-        </>
-      ) : null}
-      {!running ? (
-        <>
-          <Muted>{t("attribScope")}</Muted>
-          <Segmented
-            items={[
-              { key: "all", label: t("attribScopeAll") },
-              { key: "pick", label: t("attribScopePick") },
-            ]}
-            value={pick.scope}
-            onChange={(scope) => setPick({ ...pick, scope })}
-          />
-        </>
-      ) : null}
-      {pick.scope === "pick" && !running ? (
-        <View style={styles.range}>
-          <Body>{t("rangeFrom")}</Body>
-          <TextInput value={from} onChangeText={setFrom} keyboardType="number-pad" maxLength={6} style={styles.rangeInput} />
-          <Body>{t("rangeTo")}</Body>
-          <TextInput value={to} onChangeText={setTo} keyboardType="number-pad" maxLength={6} style={styles.rangeInput} />
-          <Body>{t("rangeUnit")}</Body>
-          <Button label={t("rangeApply")} onPress={applyRange} />
-          <Button label={t("rangeClear")} onPress={() => setPick({ ...pick, chosen: new Set() })} />
+      <View style={styles.block}>
+        <Muted>{modelLine(t, model)}</Muted>
+        {costs.map((line) => (
+          <Muted key={line}>{line}</Muted>
+        ))}
+        <Link label={`${t("modelsLink")} ›`} onPress={() => nav.push({ name: "models" })} />
+      </View>
+      {other || model.has_offpeak ? (
+        <View style={styles.block}>
+          {other ? (
+            <CheckRow
+              on={switching}
+              label={t("attribSwitch", { name: other.name, old: own.name })}
+              onPress={() => setPick({ ...pick, switchTo: switching ? null : otherTag })}
+              style={styles.check}
+            />
+          ) : null}
+          {model.has_offpeak ? (
+            <>
+              <CheckRow
+                on={pick.offpeak}
+                label={t("attribOffpeak")}
+                onPress={() => {
+                  const next = { ...pick, offpeak: !pick.offpeak };
+                  setPick(next);
+                  if (running) start(next); // a running job reads it before each request
+                }}
+                style={styles.check}
+              />
+              <Muted>
+                {a.peak_now
+                  ? t("peakNow", { time: hhmm(a.peak_ends), provider: model.provider_name })
+                  : t("offpeakNow", { provider: model.provider_name })}
+              </Muted>
+            </>
+          ) : null}
         </View>
       ) : null}
-      {pick.scope === "pick" ? <Muted>{t("attribPicked", { n: fmt(pick.chosen.size) })}</Muted> : null}
+      {!running || pick.scope === "pick" ? (
+        <View style={styles.block}>
+          {!running ? (
+            <>
+              <Muted>{t("attribScope")}</Muted>
+              <Segmented
+                role="radio"
+                label={t("attribScope")}
+                items={[
+                  { key: "all", label: t("attribScopeAll") },
+                  { key: "pick", label: t("attribScopePick") },
+                ]}
+                value={pick.scope}
+                onChange={(scope) => setPick({ ...pick, scope })}
+              />
+            </>
+          ) : null}
+          {pick.scope === "pick" && !running ? (
+            <>
+              <View style={styles.range}>
+                <Body>{t("rangeFrom")}</Body>
+                <TextInput value={from} onChangeText={setFrom} keyboardType="number-pad" maxLength={6} accessibilityLabel={t("rangeFrom")} style={styles.rangeInput} />
+                <Body>{t("rangeTo")}</Body>
+                <TextInput value={to} onChangeText={setTo} keyboardType="number-pad" maxLength={6} accessibilityLabel={t("rangeTo")} style={styles.rangeInput} />
+                {t("rangeUnit") ? <Body>{t("rangeUnit")}</Body> : null}
+              </View>
+              <View style={styles.buttons}>
+                <Button small label={t("rangeApply")} onPress={applyRange} />
+                <Button small label={t("rangeClear")} disabled={nothingChosen} onPress={() => setPick({ ...pick, chosen: new Set() })} />
+              </View>
+            </>
+          ) : null}
+          {pick.scope === "pick" ? <Muted>{t("attribPicked", { n: fmt(pick.chosen.size) })}</Muted> : null}
+        </View>
+      ) : null}
       {error ? <Warn>{error}</Warn> : null}
       {/* chapters_done counts only the current selection: any analysed chapter has a cast. */}
       {book.chapters.some((c) => c.attributed) ? (
-        <View style={styles.links}>
-          <Link label={t("castLink")} onPress={() => nav.push({ name: "cast", id: book.id })} />
-          <Link label={t("voicesLink")} onPress={() => nav.push({ name: "voices", id: book.id })} />
+        <View style={[styles.block, styles.buttons]}>
+          <Button icon="cast" label={plain(t("castLink"))} onPress={() => nav.push({ name: "cast", id: book.id })} style={styles.grow} />
+          <Button icon="studio" label={plain(t("voicesLink"))} onPress={() => nav.push({ name: "voices", id: book.id })} style={styles.grow} />
         </View>
       ) : null}
     </Card>
@@ -459,6 +511,7 @@ function Attribution({
 }
 
 function Narration({ book, queue, reload }: { book: Book; queue: Queue; reload: () => Promise<void> }) {
+  const { base } = useTheme();
   const { t, fmt } = useI18n();
   const { post, error } = usePost();
   const chapterName = useChapterName();
@@ -513,7 +566,6 @@ function Narration({ book, queue, reload }: { book: Book; queue: Queue; reload: 
           kind="primary"
           label={t("renderApprove")}
           onPress={() => post(path, { action: "approve" }, reload)}
-          style={styles.left}
         />
       ) : null}
       {error ? <Warn>{error}</Warn> : null}
@@ -526,6 +578,8 @@ function Narration({ book, queue, reload }: { book: Book; queue: Queue; reload: 
  * back or on. Its own player (preview.ts): the book's reading and listening places stay.
  */
 function TrialPreview({ id, chapter }: { id: string; chapter: Chapter }) {
+  const styles = useStyles();
+  const { color } = useTheme();
   const { t } = useI18n();
   const preview = usePreview();
   const key = chapterKey(id, chapter.index);
@@ -533,21 +587,34 @@ function TrialPreview({ id, chapter }: { id: string; chapter: Chapter }) {
   useEffect(() => stopPreview, []); // leaving the page stops it
   const duration = mine && preview.duration > 0 ? preview.duration : (chapter.audio_seconds ?? 0);
   return (
-    <View style={styles.trial}>
-      <Link
-        label={mine && preview.playing ? `❚❚ ${t("playPause")}` : t("renderListen")}
-        onPress={() => toggleChapterPreview(id, chapter.index)}
-      />
+    <View style={styles.block}>
+      <View style={styles.trial}>
+        <Button
+          icon={mine && preview.playing ? "pause" : "play"}
+          label={mine && preview.playing ? t("playPause") : plain(t("renderListen"))}
+          onPress={() => toggleChapterPreview(id, chapter.index)}
+          style={styles.grow}
+        />
+        {mine
+          ? ([-1, 1] as const).map((side) => (
+              <Pressable
+                key={side}
+                accessibilityRole="button"
+                accessibilityLabel={t(side < 0 ? "playBack15" : "playFwd15")}
+                onPress={() => seekPreview(preview.time + 15 * side)}
+                style={({ pressed }) => [styles.jump, pressed && styles.pressed]}
+              >
+                <JumpIcon side={side} colour={color.text} size={28} />
+              </Pressable>
+            ))
+          : null}
+      </View>
       {mine ? (
         <>
           <Progress value={preview.time} max={Math.max(1, duration)} />
-          <View style={styles.links}>
-            <Muted>
-              {clock(preview.time)} / {clock(duration)}
-            </Muted>
-            <Link label={t("playBack15")} onPress={() => seekPreview(preview.time - 15)} />
-            <Link label={t("playFwd15")} onPress={() => seekPreview(preview.time + 15)} />
-          </View>
+          <Meta>
+            {clock(preview.time)} / {clock(duration)}
+          </Meta>
         </>
       ) : null}
       {preview.failed === key ? <Warn>{t("playAudioFailed")}</Warn> : null}
@@ -555,50 +622,63 @@ function TrialPreview({ id, chapter }: { id: string; chapter: Chapter }) {
   );
 }
 
-const styles = StyleSheet.create({
-  trial: { gap: 6 },
+const useStyles = makeStyles(({ base, color, shadow }) => ({
+  trial: { flexDirection: "row", alignItems: "center", gap: 8 },
+  jump: { width: TOUCH, height: TOUCH, alignItems: "center", justifyContent: "center" },
+  pressed: { opacity: 0.6 },
+  // A part of a card, under a line.
+  block: { gap: 8, paddingTop: 12, marginTop: 2, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: color.border },
+  buttons: { flexDirection: "row", flexWrap: "wrap", gap: 10 },
+  grow: { flexGrow: 1 },
+  part: { gap: 10, marginTop: 4 },
   page: { padding: space.page, gap: space.gap, paddingBottom: 120 },
   left: { alignSelf: "flex-start" },
-  links: { flexDirection: "row", flexWrap: "wrap", gap: 18, marginTop: 4 },
   list: { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: color.border },
-  chapter: { flexDirection: "row", alignItems: "center", gap: 12 },
-  num: { fontVariant: ["tabular-nums"], minWidth: 28 },
-  // A chosen chapter: the whole row tinted, with a bar on the left.
-  chosen: { backgroundColor: color.lavender, borderLeftWidth: 4, borderLeftColor: color.lavenderInk },
-  chosenNum: { color: color.lavenderInk, fontWeight: "600" },
+  chapter: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: color.border,
+  },
+  mark: { width: 20, alignItems: "center" },
+  // A chosen chapter: the whole row tinted, out to the page's edges.
+  chosen: { backgroundColor: color.accentSoft, marginHorizontal: -space.page, paddingHorizontal: space.page },
   check: { paddingVertical: 6 },
   range: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 },
   rangeInput: {
     ...base.input,
     fontFamily: font.mono,
-    minWidth: 64,
-    paddingVertical: 6,
-    paddingHorizontal: 10,
+    minWidth: 72,
+    minHeight: TOUCH,
+    paddingVertical: 8,
+    paddingHorizontal: 12,
     borderRadius: radius.inner,
-    borderWidth: StyleSheet.hairlineWidth,
+    borderWidth: 1,
     borderColor: color.border,
+    backgroundColor: color.background,
   },
+  number: { fontFamily: font.mono },
   flex: { flex: 1 },
-  listen: { color: color.lavenderInk },
-  flash: { backgroundColor: color.lavender },
+  flash: { backgroundColor: color.accentSoft },
   shortcuts: { position: "absolute", right: space.page, bottom: 16, alignItems: "flex-end", gap: 10 },
   shortcut: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    minHeight: TOUCH,
     paddingVertical: 9,
     paddingHorizontal: 16,
-    borderRadius: 999,
+    borderRadius: radius.pill,
     backgroundColor: color.surface,
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: color.border,
-    elevation: 3,
-    shadowColor: color.shadow,
-    shadowOpacity: 1,
-    shadowRadius: 8,
-    shadowOffset: { width: 0, height: 2 },
+    ...shadow.floating,
   },
   shortcutPressed: { backgroundColor: color.control },
-  shortcutText: { color: color.lavenderInk },
-  dialogBack: { ...StyleSheet.absoluteFill, backgroundColor: "rgba(36, 34, 41, 0.28)" },
+  shortcutText: { color: color.accentInk },
+  dialogBack: { ...StyleSheet.absoluteFill, backgroundColor: color.scrim },
   dialogWrap: { flex: 1, justifyContent: "center", padding: space.page },
-  dialog: { gap: 12, padding: 20, borderRadius: radius.inner * 2, backgroundColor: color.surface },
-  dialogButtons: { flexDirection: "row", justifyContent: "flex-end", gap: 10 },
-});
+  dialog: { gap: 12, padding: 20, borderRadius: radius.surface, borderWidth: 1, borderColor: color.sheetEdge, backgroundColor: color.surface },
+  dialogButtons: { flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: 10 },
+}));

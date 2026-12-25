@@ -196,7 +196,6 @@ test("covers: only PNG, JPEG and WebP, and only a real version is asked for", ()
   assert.ok(!L.isImage([0x47, 0x49, 0x46, 0x38]));
   assert.equal(L.coverVersion({ cover: "0123456789abcdef" }), "0123456789abcdef");
   assert.equal(L.coverVersion({ cover: "../x" }), null);
-  assert.match(L.coverColour("Any title"), /^#[0-9a-f]{6}$/);
 });
 
 test("trash entries are checked", () => {
@@ -544,4 +543,249 @@ test("the model card's texts exist in all three languages, on the phone's page a
       delete globalThis.window;
     }
   }
+});
+
+// --- the look: in step with the app ----------------------------------------------------------
+
+// The app's own modules say what is right; Node reads their types away.
+const app = (name) => import(new URL(`../app/src/${name}.ts`, import.meta.url));
+const read = (name) => readFileSync(new URL(name, import.meta.url), "utf8");
+const [T, look, reading, paths, shelfOfApp, lines, chaptersOfApp] = await Promise.all(
+  ["tokens", "look", "reader", "iconPaths", "shelf", "spokenLines", "chapters"].map(app),
+);
+const kebab = (key) => key.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase());
+const TITLES = ["Harbour Letters", "\u96fe\u6e2f\u6765\u4fe1", "\u8336\u8def", "A", "", "\u4e09\u4f53\uff1a\u4e00\u4e2a\u5f88\u957f\u5f88\u957f\u5f88\u957f\u7684\u4e66\u540d\u6545\u4e8b", "Mixed \u4e2d\u6587 2", "\u96fe\u6e2f\u706f\u5854\u6765\u4fe1\u96c6 \u4f5c\u8005\uff1a\u67d0\u67d0", "\u4f5c\u8005\uff1a\u67d0\u67d0", "\u300a1984\u300b", "\u300a\u300b", "\u4e00\u00b7\u4e8c\u00b7\u4e09"];
+
+/** Every block with exactly this selector, as { name: value }. */
+function blocks(css, selector) {
+  const start = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return [...css.matchAll(new RegExp(`(?:^|\\n) *${start} \\{([^}]*)\\}`, "g"))].map((m) =>
+    Object.fromEntries([...m[1].matchAll(/([\w-]+): *([^;]+);/g)].map((d) => [d[1], d[2].trim()])),
+  );
+}
+
+function tokensOf(mode) {
+  const out = { "color-scheme": mode };
+  for (const [key, value] of Object.entries(mode === "dark" ? T.DARK : T.LIGHT)) out["--" + kebab(key)] = value;
+  T.CAST_COLOURS.forEach((c, i) => {
+    out[`--cast-${i}`] = c[mode].wash;
+    out[`--cast-${i}-ink`] = c[mode].ink;
+  });
+  out["--narrator"] = T.NARRATOR[mode].wash;
+  out["--narrator-ink"] = T.NARRATOR[mode].ink;
+  return out;
+}
+
+test("the page has the app's tokens, light and dark, and the panel has them too", () => {
+  const page = read("./style.css");
+  assert.deepEqual(blocks(page, ":root, .light"), [tokensOf("light")]);
+  assert.deepEqual(blocks(page, ':root:not([data-theme="light"])'), [tokensOf("dark")]); // the device's
+  assert.deepEqual(blocks(page, ':root[data-theme="dark"], .dark'), [tokensOf("dark")]); // the choice
+  const panel = blocks(read("./panel/panel.css"), ":root");
+  assert.equal(panel.length, 2);
+  for (const [i, mode] of ["light", "dark"].entries()) {
+    const { "color-scheme": _, ...want } = tokensOf(mode);
+    for (const [key, value] of Object.entries(want)) assert.equal(panel[i][key], value, `panel ${mode} ${key}`);
+  }
+});
+
+test("shape, sizes and the cover's colours are the app's", () => {
+  const own = blocks(read("./style.css"), ":root")[0]; // the one after it is a wide screen's
+  for (const [key, value] of Object.entries(T.radius)) assert.equal(own["--radius-" + kebab(key)], value + "px", key);
+  for (const [key, value] of Object.entries(T.size)) assert.equal(parseFloat(own["--size-" + kebab(key)]) * 16, value, key);
+  assert.equal(own["--touch"], T.TOUCH + "px");
+  assert.equal(own["--page"], T.space.page + "px"); // the phone's: a wide screen has more
+  assert.equal(own["--gap"], T.space.gap + "px");
+  assert.equal(own["--cover-ink"], T.COVER_INK);
+  assert.equal(own["--cover-line"], T.COVER_LINE);
+});
+
+/** The colours of a reader theme on the page: the mode's own, then what the theme changes. */
+function readerTokens(name) {
+  const dark = name === "dark" || name === "black";
+  return { ...tokensOf(dark ? "dark" : "light"), ...blocks(read("./style.css"), "#view-read.theme-" + name)[0] };
+}
+const ROLES = { background: "paper", surface: "surface", text: "ink", muted: "muted", border: "rule", control: "control", selected: "selected", "accent-ink": "accent", accent: "fill", "on-accent": "onFill", "accent-soft": "wash", "switch-off": "knob", warn: "warn", "sheet-edge": "edge" };
+
+test("the reader's themes are worked out as in the app", () => {
+  assert.deepEqual(Object.keys(L.READER_THEMES), Object.keys(reading.READER_THEMES));
+  for (const [name, colours] of Object.entries(reading.READER_THEMES)) {
+    const want = look.lookOf({ ...colours, dark: name === "dark" || name === "black" });
+    const got = readerTokens(name);
+    for (const [ours, theirs] of Object.entries(ROLES)) assert.equal(got["--" + ours], want[theirs], `${name} ${ours}`);
+  }
+});
+
+function contrast(a, b) {
+  const light = (hex) => {
+    const [r, g, b] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255).map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const [high, low] = [light(a), light(b)].sort((x, y) => y - x);
+  return (high + 0.05) / (low + 0.05);
+}
+
+test("text reaches 4.5:1 on everything it is set on, light, dark and in every reader theme", () => {
+  const grounds = {
+    text: ["background", "surface", "control", "selected", "accent-soft"],
+    muted: ["background", "surface", "control"],
+    "accent-ink": ["background", "surface", "accent-soft"],
+    warn: ["background", "surface", "control", "warn-soft"],
+    "on-accent": ["accent"],
+  };
+  const pages = { light: tokensOf("light"), dark: tokensOf("dark") };
+  for (const name of Object.keys(L.READER_THEMES)) pages[name] = readerTokens(name);
+  const low = [];
+  for (const [page, c] of Object.entries(pages)) {
+    for (const [ink, on] of Object.entries(grounds))
+      for (const ground of on) {
+        const got = contrast(c["--" + ink], c["--" + ground]);
+        if (got < 4.5) low.push(`${page}: ${ink} on ${ground} ${got.toFixed(2)}`);
+      }
+    for (const who of ["narrator", ...T.CAST_COLOURS.map((_, i) => "cast-" + i)]) {
+      const got = contrast(c[`--${who}-ink`], c["--" + who]);
+      if (got < 4.5) low.push(`${page}: the initial of ${who} ${got.toFixed(2)}`);
+    }
+    // A toast is the page turned over.
+    if (contrast(c["--background"], c["--text"]) < 4.5) low.push(`${page}: a toast`);
+  }
+  assert.deepEqual(low, []);
+});
+
+test("what the voice reads is marked in the app's colours", () => {
+  assert.deepEqual(L.ACCENT_SOFT, { light: T.LIGHT.accentSoft, dark: T.DARK.accentSoft });
+  for (const [name, { background, text }] of Object.entries(L.READER_THEMES)) {
+    const dark = name === "dark" || name === "black";
+    const page = look.lookOf({ background, text, dark });
+    for (const speaker of ["narrator", "lin", "yan", "zhou", "a-long-id-7"])
+      for (const colours of [true, false]) {
+        const own = colours && speaker !== "narrator";
+        const wash = own ? T.castColour(speaker, dark).wash : L.ACCENT_SOFT[dark ? "dark" : "light"];
+        const got = L.markColours({ dark, paper: background, ink: text }, wash);
+        assert.deepEqual(got, look.markColours(page, speaker, colours), `${name} ${speaker} ${colours}`);
+        assert.ok(contrast(text, got.now) >= 4.5, `${name} ${speaker}`);
+      }
+  }
+});
+
+test("a character keeps one colour, on the page and in the app", () => {
+  for (const id of ["narrator", "", "lin", "yan", "zhou", "guard-3", "\u6797\u665a"]) {
+    const name = L.castName(id);
+    const want = T.castColour(id, false).wash;
+    assert.equal(tokensOf("light")["--" + name], want, id);
+  }
+  for (const name of ["Lin", "\u6797\u665a", " x", "", "\ud83d\ude42 smile"]) assert.equal(L.initialOf(name), T.initialOf(name));
+  const css = read("./style.css");
+  T.CAST_COLOURS.forEach((_, i) => assert.equal(blocks(css, ".avatar.cast-" + i)[0].background, `var(--cast-${i})`));
+});
+
+test("a made cover is the app's: its colour, how the title is set, and the lines at its foot", () => {
+  for (const title of TITLES) {
+    assert.equal(L.coverColour(title), shelfOfApp.coverColour(title), title);
+    const set = shelfOfApp.coverTitle(title);
+    assert.deepEqual(L.coverTitle(title), set, title);
+    for (const width of [48, 68, 110, 140]) {
+      const height = Math.round(width * 1.4);
+      const { lines: at } = shelfOfApp.coverMeasures(set, width, height);
+      const want = at.length ? (at[at.length - 1] + 0.5) / height : 0;
+      assert.ok(Math.abs(L.coverField(set, width) - want) < 1e-9, `${title} ${width}`);
+    }
+  }
+});
+
+test("the player cuts a chapter into lines and stretches as the app does", () => {
+  const say = (start, end, speaker, text) => ({ key: `${start}`, start, end, voice: speaker, text, units: [{ key: `${start}`, kind: "speech", speaker, fixed: false, start: 0, end: text.length }] });
+  const long = say(2.5, 9, "narrator", "\u6d77\u4e0a\u8d77\u96fe\u4e86\u3002".repeat(30));
+  const runs = [say(0, 2, "narrator", "The harbour was quiet."), long, say(9.4, 11, "lin", "Who is there?"), say(11.2, 12, "yan", "Me!")];
+  assert.deepEqual(L.beatsOf(runs), lines.beatsOf(runs));
+  const beats = L.beatsOf(runs);
+  assert.ok(beats.length > runs.length); // the long line is shown in pieces
+  for (const time of [-1, 0, 2.4, 5, 9.4, 11.5, 60]) assert.equal(L.beatAt(beats, time), lines.beatAt(beats, time));
+  assert.deepEqual(L.stretches(runs, 12), lines.stretches(runs, 12));
+  assert.deepEqual(L.stretches([], 12), lines.stretches([], 12));
+});
+
+test("the chapter list reads as in the app: the number in its own column", () => {
+  const chapters = [
+    { kind: "preamble", title: "" },
+    { kind: "chapter", title: "\u7b2c\u4e00\u7ae0 \u706f\u5854" },
+    { kind: "chapter", title: "\u7b2c\u4e8c\u56de" },
+    { kind: "chapter", title: "Chapter 3: The door" },
+    { kind: "chapter", title: "\u7b2c\u4e00\u7ae0 \u53c8\u4e00\u5377" },
+    { kind: "part", title: "Notes" },
+    { kind: "chapter", title: "\u516d\u00b7\u4e24\u53ea\u94c1\u76d2" },
+    { kind: "chapter", title: "7. \u6f6e\u6c34" },
+    { kind: "chapter", title: "8.5 \u500d" },
+    { kind: "chapter", title: "9\u2014\u20142" },
+    { kind: "chapter", title: "Chapter 10.5" },
+    { kind: "chapter", title: "\u7b2c\u5341\u4e00\u7ae0\uff0e\u6f6e\u6c34" },
+  ];
+  const nameOf = (c) => c.title || "Before";
+  assert.deepEqual(L.chapterLines(chapters, nameOf), chaptersOfApp.chapterLines(chapters, nameOf));
+  assert.equal(L.chapterLines(chapters, nameOf)[1].name, "\u706f\u5854");
+  for (const n of ["\u4e00\u767e\u96f6\u4e09", "\u5341\u4e8c", "\u4e24\u5343", "\u4e00\u4e8c\u3007", "\uff11\uff12", "\u5341\u767e", "x", ""]) assert.equal(L.chineseNumber(n), chaptersOfApp.chineseNumber(n), n);
+});
+
+test("the icons are the app's, and each one asked for exists", () => {
+  for (const [name, path] of Object.entries(L.ICONS)) assert.equal(path, paths.ICONS[name], name);
+  assert.deepEqual([...L.FILLED].sort(), [...paths.FILLED].sort());
+  assert.deepEqual([...L.SOLID].sort(), [...paths.SOLID].sort());
+  const html = read("./index.html");
+  const js = read("./app.js");
+  const used = [...html.matchAll(/data-icon="(\w+)"/g), ...js.matchAll(/\bicon\("(\w+)"\)/g), ...js.matchAll(/iconOnly\([^;]*?, "(\w+)",/g)].map((m) => m[1]);
+  assert.ok(used.length > 40);
+  for (const name of used) assert.ok(name in L.ICONS, name);
+});
+
+test("icons are drawn, not typed, and a control with an icon alone has a label", () => {
+  const html = read("./index.html");
+  const typed = /[\u2190-\u21ff\u25a0-\u25ff\u2600-\u27bf\u2261\u22ef\u266a\u00d7\u2039\u203a]/;
+  assert.doesNotMatch(html, typed);
+  assert.ok(!typed.test(read("./app.js").replace(/^\s*\/\/.*$/gm, "").replace('+ "\u00d7"', "")), "app.js"); // a speed is "1.5\u00d7"
+  // A round button of the page: a label of its own, or one that app.js sets.
+  const byScript = ["back", "shelf-view", "bar-toggle", "read-mark", "panel-toggle", "mini-toggle"];
+  for (const [tag] of html.matchAll(/<(?:button|a)\b[^>]*class="(?:round|bare|disc)[^>]*>/g)) {
+    const id = /\bid="([\w-]+)"/.exec(tag)?.[1];
+    assert.ok(/data-i18n-label=/.test(tag) || byScript.includes(id), tag);
+  }
+  assert.doesNotMatch(html, /\sstyle="|<style|<script(?![^>]*\bsrc=)/); // the server's content policy refuses them
+});
+
+test("a row of choices says what it chooses", () => {
+  const html = read("./index.html");
+  const rows = [...html.matchAll(/<div\b[^>]*class="(?:segs|swatches)"[^>]*>/g)].map(([tag]) => tag);
+  assert.ok(rows.length > 10);
+  for (const tag of rows) {
+    if (tag.includes('role="tablist"')) continue; // its tabs name themselves
+    assert.match(tag, /role="group"/);
+    const by = /aria-labelledby="([\w-]+)"/.exec(tag)?.[1];
+    if (by) assert.equal(html.split(`id="${by}"`).length, 2, tag);
+    else assert.match(tag, /data-i18n-label=/);
+  }
+});
+
+test("the style sheets take their colours from the tokens", () => {
+  const css = read("./style.css");
+  // Kept: the swatches (each shows its own theme) and the shade under a picture's button.
+  const rest = css
+    .replace(/\n *(?::root|\.light|\.dark|#view-read\.theme-)[^{]*\{[^}]*\}/g, "")
+    .replace(/\n\.swatch\.swatch-[^\n]*/g, "")
+    .replace(/background: rgba\(0, 0, 0, \.45\)/, "");
+  assert.doesNotMatch(rest, /#[0-9a-fA-F]{3,8}\b(?![^{]*\{)|rgba?\(/);
+  for (const [name, { background, text }] of Object.entries(L.READER_THEMES)) {
+    const [swatch] = blocks(css, ".swatch.swatch-" + name);
+    assert.deepEqual([swatch.background, swatch.color], [background, text], name);
+  }
+  // What a sheet uses is defined: by a sheet, or by the script.
+  const js = read("./app.js");
+  for (const [file, ...with_] of [["./style.css"], ["./models.css", "./style.css"], ["./models.css", "./panel/panel.css"], ["./panel/panel.css"]]) {
+    const all = [file, ...with_].map(read).join("\n") + js.replace(/"(--[\w-]+)"/g, "$1:");
+    for (const [, name] of read(file).matchAll(/var\((--[\w-]+)/g)) assert.ok(new RegExp(name + " *:").test(all), `${file} with ${with_}: ${name}`);
+  }
+});
+
+test("the choice of light and dark: anything else is automatic", () => {
+  assert.deepEqual(L.THEMES, ["auto", "light", "dark"]);
+  assert.equal(L.validTheme("dark"), "dark");
+  for (const odd of [null, "", "blue", 3]) assert.equal(L.validTheme(odd), "auto");
 });

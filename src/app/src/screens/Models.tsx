@@ -9,7 +9,6 @@ import {
   RefreshControl,
   ScrollView,
   StyleSheet,
-  TextInput,
   View,
   type TextInputProps,
 } from "react-native";
@@ -29,14 +28,15 @@ import {
   type CustomForm,
 } from "../models";
 import { errorText, isUnauthorised, useNav } from "../nav";
-import { base, color, font, radius, space } from "../theme";
+import { font, makeStyles, space } from "../theme";
 import type { ModelChoice, ModelKey, ModelStatus } from "../types";
-import { Body, Button, Card, CardHead, Link, Loading, Muted, Row, Segmented, Title, Warn } from "../ui";
+import { Body, Button, Card, CardHead, CheckRow, Field, IconButton, Link, Loading, Muted, PageError, PageHead, Segmented, Warn } from "../ui";
 import { useRemote } from "../useRemote";
 
 const TEST_TIMEOUT_MS = 320_000; // the laptop gives the user's own model up to 300 s
 
 export function ModelsScreen() {
+  const styles = useStyles();
   const { t, lang } = useI18n();
   const nav = useNav();
   const backLabel = t(nav.below?.name === "production" ? "backBook" : "backMe");
@@ -60,10 +60,13 @@ export function ModelsScreen() {
     // A laptop older than this page has no such address.
     const old = remote.error instanceof HttpError && remote.error.status === 404;
     return (
-      <View style={styles.page}>
-        <Link label={backLabel} onPress={nav.pop} />
-        <Warn>{old ? t("modelsOldLaptop") : errorText(lang, remote.error)}</Warn>
-      </View>
+      <PageError
+        back={backLabel}
+        onBack={nav.pop}
+        message={old ? t("modelsOldLaptop") : errorText(lang, remote.error)}
+        retry={t("retry")}
+        onRetry={remote.reload}
+      />
     );
   }
   return (
@@ -73,9 +76,13 @@ export function ModelsScreen() {
       automaticallyAdjustKeyboardInsets // iOS scrolls only a one-line field clear of the keyboard by itself
       refreshControl={<RefreshControl refreshing={false} onRefresh={remote.reload} />}
     >
-      <Link label={backLabel} onPress={nav.pop} />
-      <Title meta={t("tabMe")}>{t("modelsTitle")}</Title>
-      {remote.error ? <Warn>{errorText(lang, remote.error)}</Warn> : null}
+      <PageHead back={backLabel} onBack={nav.pop} title={t("modelsTitle")} />
+      {remote.error ? (
+        <>
+          <Warn>{errorText(lang, remote.error)}</Warn>
+          <Button label={t("retry")} onPress={remote.reload} style={styles.left} />
+        </>
+      ) : null}
       <Models
         status={status}
         setStatus={(s) => setAnswer({ status: s, change: ++changes.current })}
@@ -96,6 +103,7 @@ function Models({
   setStatus: (s: ModelStatus) => void;
   reload: () => Promise<void>;
 }) {
+  const styles = useStyles();
   const { t, lang } = useI18n();
   const nav = useNav();
   const [busy, setBusy] = useState(false);
@@ -188,7 +196,7 @@ function Models({
             <Choice
               key={c.key}
               on={c.key === m?.key}
-              title={c.name}
+              label={c.name}
               detail={[
                 c.accuracy
                   ? `${t("costAccuracy")} ${c.accuracy[0]}% (${t("accuracyHard", { percent: c.accuracy[1] })})`
@@ -203,8 +211,7 @@ function Models({
             <Choice
               key={OWN_MODEL}
               on={opening}
-              title={t("customNew")}
-              detail={[]}
+              label={t("customNew")}
               onPress={() => {
                 setMessage(null);
                 setOwnOpen(true);
@@ -225,7 +232,7 @@ function Models({
           <CardHead
             title={t("keysTitle", { provider: m.provider_name })}
             action={
-              <Button label={t("modelTest")} onPress={() => void test()} disabled={busy || unsaved || !keys.some((k) => k.active)} />
+              <Button small label={t("modelTest")} onPress={() => void test()} disabled={busy || unsaved || !keys.some((k) => k.active)} />
             }
           />
           {keys.length === 0 ? <Warn>{t("keyNone")}</Warn> : null}
@@ -267,37 +274,10 @@ function Models({
   );
 }
 
-/** One of several, like a radio button. */
-function Choice({
-  on,
-  title,
-  detail,
-  onPress,
-  disabled,
-}: {
-  on: boolean;
-  title: string;
-  detail: (string | null)[];
-  onPress: () => void;
-  disabled: boolean;
-}) {
-  const press = disabled || on ? undefined : onPress;
-  return (
-    <View
-      accessible
-      accessibilityRole="radio"
-      accessibilityState={{ checked: on, disabled }}
-      accessibilityActions={[{ name: "activate" }]}
-      onAccessibilityAction={press}
-    >
-      <Row onPress={press}>
-        <Body style={on ? styles.chosen : undefined}>{(on ? "● " : "○ ") + title}</Body>
-        {detail.filter(Boolean).map((line) => (
-          <Muted key={line}>{line}</Muted>
-        ))}
-      </Row>
-    </View>
-  );
+/** One of several, in a list. */
+function Choice(props: { on: boolean; label: string; detail?: (string | null)[]; onPress: () => void; disabled: boolean }) {
+  const styles = useStyles();
+  return <CheckRow role="radio" style={styles.choice} {...props} />;
 }
 
 function KeyRow({
@@ -313,32 +293,34 @@ function KeyRow({
   use: () => void;
   remove: () => void;
 }) {
+  const styles = useStyles();
   const { t, lang } = useI18n();
   const name = keyName(t, k);
   return (
     <View style={styles.key}>
-      <View style={styles.flex}>
-        <Choice
-          on={k.active}
-          title={name}
-          detail={[k.added ? t("keyAdded", { date: new Date(k.added).toLocaleDateString(lang) }) : null]}
-          onPress={use}
-          disabled={busy}
-        />
-      </View>
-      {/* In a box of its own: a link sets its own alignment, to the top of the row. */}
-      <View>
-        <Link
-          label={t("keyDelete")}
-          onPress={() => {
-            if (busy) return;
-            Alert.alert(t("keyDelete"), t("keyDeleteConfirm", { name, provider }), [
-              { text: t("cancel"), style: "cancel" },
-              { text: t("keyDelete"), style: "destructive", onPress: remove },
-            ]);
-          }}
-        />
-      </View>
+      <CheckRow
+        role="radio"
+        on={k.active}
+        label={name}
+        detail={[k.added ? t("keyAdded", { date: new Date(k.added).toLocaleDateString(lang) }) : null]}
+        onPress={use}
+        disabled={busy}
+        style={styles.flex}
+      />
+      <IconButton
+        bare
+        danger
+        icon="trash"
+        drawn={36}
+        label={`${t("keyDelete")}: ${name}`}
+        disabled={busy}
+        onPress={() =>
+          Alert.alert(t("keyDelete"), t("keyDeleteConfirm", { name, provider }), [
+            { text: t("cancel"), style: "cancel" },
+            { text: t("keyDelete"), style: "destructive", onPress: remove },
+          ])
+        }
+      />
     </View>
   );
 }
@@ -352,15 +334,16 @@ function NewKey({
   busy: boolean;
   add: (key: string, name: string) => Promise<boolean>;
 }) {
+  const styles = useStyles();
   const { t } = useI18n();
   const [open, setOpen] = useState(first);
   const [key, setKey] = useState("");
   const [name, setName] = useState("");
-  if (!open) return <Link label={t("keyAdd")} onPress={() => setOpen(true)} />;
+  if (!open) return <Button small icon="add" label={t("keyAdd")} onPress={() => setOpen(true)} style={styles.left} />;
   return (
     <>
-      <Field label={t("keyValue")} value={key} onChangeText={setKey} maxLength={600} secureTextEntry editable={!busy} />
-      <Field label={t("keyName")} value={name} onChangeText={setName} maxLength={40} editable={!busy} />
+      <Input label={t("keyValue")} value={key} onChangeText={setKey} maxLength={600} secureTextEntry editable={!busy} />
+      <Input label={t("keyName")} value={name} onChangeText={setName} maxLength={40} editable={!busy} />
       <Button
         kind="primary"
         label={t("keySave")}
@@ -390,13 +373,15 @@ function OwnModel({
   const { t } = useI18n();
   const [more, setMore] = useState(false);
   const field = (name: keyof CustomForm, label: string, extra: TextInputProps = {}) => (
-    <Field label={t(label)} value={form[name]} onChangeText={(v) => setForm({ ...form, [name]: v })} editable={!busy} {...extra} />
+    <Input label={t(label)} value={form[name]} onChangeText={(v) => setForm({ ...form, [name]: v })} editable={!busy} {...extra} />
   );
   const number: TextInputProps = { keyboardType: "decimal-pad", maxLength: 12 };
   return (
     <Card>
       <Muted>{t("customFormat")}</Muted>
       <Segmented
+        role="radio"
+        label={t("customFormat")}
         items={[
           { key: "chat", label: "OpenAI" },
           { key: "messages", label: "Claude" },
@@ -422,6 +407,8 @@ function OwnModel({
           {field("price_out", "customPriceOut", number)}
           <Muted>{t("customCurrency")}</Muted>
           <Segmented
+            role="radio"
+            label={t("customCurrency")}
             items={[
               { key: "USD", label: "USD $" },
               { key: "CNY", label: "CNY ¥" },
@@ -439,41 +426,29 @@ function OwnModel({
   );
 }
 
-function Field({ label, ...input }: { label: string } & TextInputProps) {
+/** A field for what is neither a word nor a password of this phone's: nothing corrects or keeps it. */
+function Input(input: { label: string } & TextInputProps) {
+  const styles = useStyles();
   return (
-    <View style={styles.field}>
-      <Muted>{label}</Muted>
-      <TextInput
-        accessibilityLabel={label}
-        autoCapitalize="none"
-        autoCorrect={false}
-        autoComplete="off"
-        importantForAutofill="no"
-        textContentType={input.secureTextEntry ? "oneTimeCode" : "none"} // iOS: no offer to save a key as a password
-        placeholderTextColor={color.dashed}
-        {...input}
-        style={styles.input}
-      />
-    </View>
+    <Field
+      autoCapitalize="none"
+      autoCorrect={false}
+      autoComplete="off"
+      importantForAutofill="no"
+      textContentType={input.secureTextEntry ? "oneTimeCode" : "none"} // iOS: no offer to save a key as a password
+      {...input}
+      style={styles.input}
+    />
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = makeStyles(({ color }) => ({
   page: { padding: space.page, gap: space.gap, paddingBottom: 120 },
+  left: { alignSelf: "flex-start" },
   list: { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: color.border },
-  chosen: { color: color.lavenderInk, fontWeight: "600" },
-  good: { color: color.lavenderInk },
-  key: { flexDirection: "row", alignItems: "center", gap: 12 },
+  choice: { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: color.border },
+  good: { color: color.accentInk },
+  key: { flexDirection: "row", alignItems: "center", gap: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: color.border },
   flex: { flex: 1 },
-  field: { gap: 6 },
-  input: {
-    ...base.input,
-    fontFamily: font.mono,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    borderRadius: radius.inner,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: color.border,
-    backgroundColor: color.surface,
-  },
-});
+  input: { fontFamily: font.mono },
+}));

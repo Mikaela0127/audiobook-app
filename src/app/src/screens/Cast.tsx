@@ -6,17 +6,19 @@ import { Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from "r
 import { api } from "../api";
 import { localBook, saveBook } from "../downloads";
 import { useI18n } from "../i18n";
-import { isNetwork, useNav } from "../nav";
-import { base, color, space } from "../theme";
+import { Icon } from "../icon";
+import { errorText, isNetwork, useNav } from "../nav";
+import { makeStyles, space, useTheme } from "../theme";
 import type { Book, Cast, CastMember } from "../types";
-import { Body, Link, Loading, Muted, Row, Title, Warn } from "../ui";
+import { Avatar, Button, Loading, Meta, Muted, PageError, PageHead, Row, Warn } from "../ui";
 import { localCast, saveCast } from "../store";
 import { useRemote } from "../useRemote";
-import { errorText } from "../nav";
 
 const MAIN_CAST = 15;
 
 export function CastScreen({ id }: { id: string }) {
+  const styles = useStyles();
+  const { base, color } = useTheme();
   const { t, fmt, lang } = useI18n();
   const nav = useNav();
   const [showMinor, setShowMinor] = useState(false);
@@ -40,10 +42,7 @@ export function CastScreen({ id }: { id: string }) {
   if (remote.loading && !remote.data) return <Loading />;
   if (!remote.data)
     return (
-      <View style={styles.page}>
-        <Link label={t("backBook")} onPress={nav.pop} />
-        <Warn>{errorText(lang, remote.error)}</Warn>
-      </View>
+      <PageError back={t("backBook")} onBack={nav.pop} message={errorText(lang, remote.error)} retry={t("retry")} onRetry={remote.reload} />
     );
   const [book, cast] = remote.data;
   const speaking = cast.characters.filter((c) => c.lines > 0);
@@ -55,9 +54,17 @@ export function CastScreen({ id }: { id: string }) {
       contentContainerStyle={styles.page}
       refreshControl={<RefreshControl refreshing={false} onRefresh={remote.reload} />}
     >
-      <Link label={t("backBook")} onPress={nav.pop} />
-      <Title meta={book.title}>{t("castTitle")}</Title>
-      {isNetwork(remote.error) ? <Warn>{t("offline")}</Warn> : null}
+      <PageHead back={t("backBook")} onBack={nav.pop} title={t("castTitle")}>
+        <Muted>{book.title}</Muted>
+      </PageHead>
+      {remote.error ? (
+        <>
+          <Warn>{isNetwork(remote.error) ? t("offline") : errorText(lang, remote.error)}</Warn>
+          <Button label={t("retry")} onPress={remote.reload} style={styles.left} />
+        </>
+      ) : remote.cached ? (
+        <Muted>{t("updating")}</Muted>
+      ) : null}
       <Muted>
         {t("castSummary", {
           done: fmt(cast.chapters_done),
@@ -66,18 +73,23 @@ export function CastScreen({ id }: { id: string }) {
         })}
       </Muted>
       {cast.characters.length === 0 ? <Muted>{t("castEmpty")}</Muted> : null}
-      <View style={styles.list}>
-        {main.map((c, i) => (
-          <Member key={i} c={c} />
-        ))}
-      </View>
+      {main.length > 0 ? (
+        <View style={styles.list}>
+          {main.map((c, i) => (
+            <Member key={i} c={c} />
+          ))}
+        </View>
+      ) : null}
       {rest.length > 0 ? (
-        <>
-          <Pressable onPress={() => setShowMinor((v) => !v)} accessibilityRole="button">
-            <Text style={[base.body, { color: color.muted }]}>
-              {showMinor ? "▾ " : "▸ "}
-              {t("castMinor", { n: fmt(rest.length) })}
-            </Text>
+        <View>
+          <Pressable
+            onPress={() => setShowMinor((v) => !v)}
+            accessibilityRole="button"
+            accessibilityState={{ expanded: showMinor }}
+            style={({ pressed }) => [styles.fold, pressed && styles.pressed]}
+          >
+            <Text style={[base.h3, styles.flex]}>{t("castMinor", { n: fmt(rest.length) })}</Text>
+            <Icon name={showMinor ? "up" : "down"} colour={color.muted} />
           </Pressable>
           {showMinor ? (
             <View style={styles.list}>
@@ -86,7 +98,7 @@ export function CastScreen({ id }: { id: string }) {
               ))}
             </View>
           ) : null}
-        </>
+        </View>
       ) : null}
       {cast.joint.length > 0 ? (
         <Muted>
@@ -100,25 +112,36 @@ export function CastScreen({ id }: { id: string }) {
 }
 
 function Member({ c }: { c: CastMember }) {
+  const styles = useStyles();
+  const { base } = useTheme();
   const { t, fmt } = useI18n();
   const traits = [c.gender, c.age_band].filter((x) => x && x !== "unknown").map((x) => t("trait." + x));
   return (
-    <Row>
-      <View style={styles.who}>
-        <Body style={styles.name}>{c.name}</Body>
-        <Muted>{t("castLines", { n: fmt(c.lines) })}</Muted>
+    <Row style={styles.member}>
+      <Avatar id={c.id ?? c.name} name={c.name} />
+      <View style={styles.about}>
+        <View style={styles.who}>
+          <Text style={[base.h3, styles.name]}>{c.name}</Text>
+          <Meta>{t("castLines", { n: fmt(c.lines) })}</Meta>
+        </View>
+        {c.aliases.length ? <Muted>{c.aliases.join(t("listSep"))}</Muted> : null}
+        {traits.length ? <Muted>{traits.join(" · ")}</Muted> : null}
+        {c.voice ? <Text style={[base.muted, styles.voice]}>{c.voice}</Text> : null}
       </View>
-      {c.aliases.length ? <Muted>{c.aliases.join(t("listSep"))}</Muted> : null}
-      {traits.length ? <Muted>{traits.join(" · ")}</Muted> : null}
-      {c.voice ? <Body style={styles.voice}>{c.voice}</Body> : null}
     </Row>
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = makeStyles(({ color }) => ({
   page: { padding: space.page, gap: space.gap, paddingBottom: 120 },
+  left: { alignSelf: "flex-start" },
+  flex: { flex: 1 },
   list: { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: color.border },
-  who: { flexDirection: "row", justifyContent: "space-between", alignItems: "baseline", gap: 12 },
-  name: { fontWeight: "600" },
-  voice: { color: color.lavenderInk, fontSize: 13 },
-});
+  fold: { minHeight: 48, flexDirection: "row", alignItems: "center", gap: 12 },
+  pressed: { opacity: 0.6 },
+  member: { flexDirection: "row", alignItems: "flex-start", gap: 14 },
+  about: { flex: 1, gap: 3 },
+  who: { flexDirection: "row", flexWrap: "wrap", alignItems: "baseline", columnGap: 12 },
+  name: { flexGrow: 1, flexShrink: 1 },
+  voice: { color: color.text },
+}));

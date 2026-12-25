@@ -2,20 +2,22 @@
 // type the address and the token. The token is checked with the laptop before it is kept.
 import { CameraView, useCameraPermissions } from "expo-camera";
 import { useRef, useState } from "react";
-import { Alert, Modal, Platform, ScrollView, StyleSheet, TextInput, View } from "react-native";
+import { Alert, Modal, Platform, ScrollView, StyleSheet, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 
 import { HttpError, pair } from "../api";
 import { useI18n } from "../i18n";
 import { normaliseServer, parsePairLink, TOKEN_RE, type Pairing } from "../pairing";
-import { base, color, font, radius, space } from "../theme";
-import { Body, Button, Muted, Title, Warn } from "../ui";
+import { font, makeStyles, space } from "../theme";
+import { CAMERA_BACK } from "../tokens";
+import { Body, Button, Card, Field, Title, Warn } from "../ui";
 
 // The laptop's address may be set at build time (scripts/local.env); the QR code carries it anyway.
 const DEFAULT_SERVER = process.env.EXPO_PUBLIC_DEFAULT_SERVER ?? "";
 const EMPTIED_MS = 100; // long enough for the emptied field to be drawn
 
 export function PairScreen({ onPaired }: { onPaired: () => void }) {
+  const styles = useStyles();
   const { t } = useI18n();
   const [server, setServer] = useState(DEFAULT_SERVER);
   const [token, setToken] = useState("");
@@ -91,26 +93,23 @@ export function PairScreen({ onPaired }: { onPaired: () => void }) {
 
   return (
     <SafeAreaView style={styles.safe}>
-      <ScrollView contentContainerStyle={styles.page} keyboardShouldPersistTaps="handled">
+      <ScrollView contentContainerStyle={styles.page} keyboardShouldPersistTaps="handled" automaticallyAdjustKeyboardInsets>
         <Title meta={t("appTitle")}>{t("pairTitle")}</Title>
         <Body>{t("pairIntroApp")}</Body>
-        <Button kind="primary" label={t("pairScan")} onPress={scan} disabled={pairing} style={styles.scan} />
-        <View style={styles.field}>
-          <Muted>{t("pairServer")}</Muted>
-          <TextInput
+        <Button kind="primary" icon="scan" label={t("pairScan")} onPress={scan} disabled={pairing} />
+        <Card>
+          <Field
+            label={t("pairServer")}
             value={server}
             onChangeText={setServer}
             autoCapitalize="none"
             autoCorrect={false}
             keyboardType="url"
             placeholder="https://<laptop>.ts.net:8443"
-            placeholderTextColor={color.muted}
             style={styles.input}
           />
-        </View>
-        <View style={styles.field}>
-          <Muted>{t("pairToken")}</Muted>
-          <TextInput
+          <Field
+            label={t("pairToken")}
             value={token}
             onChangeText={setToken}
             autoCapitalize="none"
@@ -119,8 +118,8 @@ export function PairScreen({ onPaired }: { onPaired: () => void }) {
             importantForAutofill="no"
             style={styles.input}
           />
-        </View>
-        <Button label={t("pairButton")} onPress={submit} disabled={!token.trim() || pairing} />
+          <Button label={t("pairButton")} onPress={submit} disabled={!token.trim() || pairing} />
+        </Card>
         {message ? <Warn>{message}</Warn> : null}
       </ScrollView>
       <Modal visible={scanning} animationType="slide" onRequestClose={() => setScanning(false)}>
@@ -147,21 +146,10 @@ export function PairScreen({ onPaired }: { onPaired: () => void }) {
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = makeStyles(({ color }) => ({
   safe: { flex: 1, backgroundColor: color.background },
   page: { padding: space.page, gap: space.gap },
-  scan: { alignSelf: "flex-start", marginVertical: 6 },
-  field: { gap: 6 },
-  input: {
-    ...base.input,
-    fontFamily: font.mono,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    borderRadius: radius.inner,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: color.border,
-    backgroundColor: color.surface,
-  },
-  cameraBox: { flex: 1, backgroundColor: "#000" },
+  input: { fontFamily: font.mono },
+  cameraBox: { flex: 1, backgroundColor: CAMERA_BACK },
   cameraBar: { position: "absolute", left: 0, right: 0, bottom: 0, alignItems: "center", padding: 24 },
-});
+}));

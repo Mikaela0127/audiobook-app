@@ -16,7 +16,7 @@
     <p class="muted small" data-i18n="modelHelp"></p>
     <div class="stack">
       <select data-part="select" data-i18n-label="modelTitle"></select>
-      <button type="button" class="plain" data-part="test" data-i18n="modelTest"></button>
+      <button type="button" class="quiet" data-part="test" data-i18n="modelTest"></button>
     </div>
     <p class="small" data-part="note"></p>
     <form class="fields" data-part="custom" novalidate hidden>
@@ -113,9 +113,9 @@
    * Fills `root` with the card. The page gives its own ways to talk and to translate:
    * t(key, vars), hasText(key), lang(), post(path, body) -> the answer, errorText(err) ->
    * what to show ("" when the page has dealt with it), load() -> the state on the server,
-   * and changed(model), called with every new state. Returns { show(model), relabel() }.
+   * changed(model), called with every new state, and ask(text) -> whether to go on. Returns { show(model), relabel() }.
    */
-  window.ModelCard = function ModelCard(root, { t, hasText, lang, post, errorText, load, changed }) {
+  window.ModelCard = function ModelCard(root, { t, hasText, lang, post, errorText, load, changed, ask = (text) => window.confirm(text) }) {
     root.innerHTML = MARKUP;
     const part = (name) => root.querySelector(`[data-part="${name}"]`);
     const select = part("select");
@@ -235,11 +235,11 @@
       text.append(element("strong", "", keyName(k)));
       if (k.added) text.append(element("span", "muted small", t("keyAdded", { date: new Date(k.added).toLocaleDateString(lang()) })));
       label.append(radio, text);
-      const remove = element("button", "plain", t("keyDelete"));
+      const remove = element("button", "quiet small-key danger", t("keyDelete"));
       remove.type = "button";
       remove.setAttribute("aria-label", `${t("keyDelete")}: ${keyName(k)}`);
-      remove.addEventListener("click", () => {
-        if (!confirm(t("keyDeleteConfirm", { name: keyName(k), provider: m.provider_name }))) return;
+      remove.addEventListener("click", async () => {
+        if (!(await ask(t("keyDeleteConfirm", { name: keyName(k), provider: m.provider_name })))) return;
         change(`/api/models/keys/${k.id}/delete`, undefined, () => say(t("keyDeleted"), "ok"));
       });
       row.append(label, remove);

@@ -1,30 +1,67 @@
-/* Desktop-first control panel layout, sharing tokens with src/web/style.css. */
+/* The control panel on the computer. The colours are those of src/web/style.css (the same
+   names and values; web.test.mjs compares the two), and it follows the system's light or dark. */
 :root {
   color-scheme: light dark;
-  --bg: #f6f7f9;
-  --card: #ffffff;
-  --text: #1d2433;
-  --muted: #667085;
-  --line: #e3e6ec;
-  --accent: #2f6fde;
-  --warn: #b25e09;
-  --ok: #18794e;
-  --code-bg: #f1f3f7;
-  font-family: system-ui, -apple-system, "Noto Sans SC", "Noto Sans TC", sans-serif;
+  color-scheme: light;
+  --background: #f7f6fa;
+  --surface: #ffffff;
+  --text: #242229;
+  --muted: #66616f;
+  --border: #e5e2e9;
+  --control: #ecebf0;
+  --accent: #6a4cab;
+  --on-accent: #ffffff;
+  --accent-ink: #553a92;
+  --accent-soft: #ebe3ff;
+  --selected: #ffffff;
+  --warn: #9a3b3b;
+  --warn-soft: #f8e4e2;
+  --switch-off: #8d8896;
+  --scrim: rgba(36, 34, 41, 0.32);
+  --sheet-edge: #e5e2e9;
+  --shadow: #242229;
+  --cast-0: #fadfe6; --cast-0-ink: #8a2f4f;
+  --cast-1: #d8e4f6; --cast-1-ink: #274c80;
+  --cast-2: #e5efcd; --cast-2-ink: #475f16;
+  --cast-3: #fbe3cc; --cast-3-ink: #7f4611;
+  --cast-4: #cfecf2; --cast-4-ink: #14586a;
+  --cast-5: #f3dcf1; --cast-5-ink: #782d6e;
+  --cast-6: #fadad2; --cast-6-ink: #8c321a;
+  --cast-7: #d5ebe4; --cast-7-ink: #1d5c4b;
+  --narrator: #e8e5ee; --narrator-ink: #565062;
+  font-family: system-ui, -apple-system, "Microsoft YaHei", "Noto Sans SC", "Noto Sans TC", sans-serif;
   font-size: 16px;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #11151c;
-    --card: #1b212b;
-    --text: #e8ebf0;
-    --muted: #98a2b3;
-    --line: #2a313d;
-    --accent: #78a6ff;
-    --warn: #f0a050;
-    --ok: #5cc995;
-    --code-bg: #131820;
+    color-scheme: dark;
+    --background: #15131c;
+    --surface: #1e1b28;
+    --text: #ece9f3;
+    --muted: #a8a4b6;
+    --border: #312d3d;
+    --control: #282434;
+    --accent: #b9a2ef;
+    --on-accent: #1b1430;
+    --accent-ink: #cbb9f8;
+    --accent-soft: #352b52;
+    --selected: #443c5a;
+    --warn: #f0a3a0;
+    --warn-soft: #43262a;
+    --switch-off: #7b768a;
+    --scrim: rgba(0, 0, 0, 0.55);
+    --sheet-edge: #443f54;
+    --shadow: #000000;
+    --cast-0: #552536; --cast-0-ink: #f6b9ca;
+    --cast-1: #24406a; --cast-1-ink: #bcd4f7;
+    --cast-2: #384718; --cast-2-ink: #cfe39d;
+    --cast-3: #573718; --cast-3-ink: #f6cd9f;
+    --cast-4: #174653; --cast-4-ink: #a5dfec;
+    --cast-5: #4d2648; --cast-5-ink: #efb9e6;
+    --cast-6: #5c2a1d; --cast-6-ink: #f8bba9;
+    --cast-7: #1f4a3f; --cast-7-ink: #a9e2d1;
+    --narrator: #383345; --narrator-ink: #cfc9dc;
   }
 }
 
@@ -34,7 +71,7 @@
 
 body {
   margin: 0;
-  background: var(--bg);
+  background: var(--background);
   color: var(--text);
   line-height: 1.5;
 }
@@ -47,8 +84,8 @@ body {
   position: sticky;
   top: 0;
   z-index: 1;
-  background: var(--card);
-  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
 }
 
 .bar-inner {
@@ -87,8 +124,8 @@ body {
   font-size: 0.85rem;
   background: transparent;
   color: var(--text);
-  border: 1px solid var(--line);
-  border-radius: 6px;
+  border: 1px solid var(--border);
+  border-radius: 11px;
   padding: 0.2rem 0.35rem;
 }
 
@@ -111,15 +148,15 @@ main {
 }
 
 .ok {
-  color: var(--ok);
+  color: var(--accent-ink);
 }
 
 .card {
   margin: 0 0 1rem;
   padding: 1rem 1.1rem;
-  border-radius: 10px;
-  background: var(--card);
-  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--surface);
+  border: 1px solid var(--border);
 }
 
 .card p {
@@ -134,7 +171,7 @@ main {
   flex-wrap: wrap;
   padding-bottom: 0.55rem;
   margin-bottom: 0.65rem;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--border);
 }
 
 .card-head h2 {
@@ -164,13 +201,13 @@ main {
 code {
   font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
   font-size: 0.9rem;
-  background: var(--code-bg);
+  background: var(--control);
   padding: 0.1rem 0.35rem;
   border-radius: 5px;
 }
 
 a {
-  color: var(--accent);
+  color: var(--accent-ink);
 }
 
 input,
@@ -184,17 +221,17 @@ button {
   font: inherit;
   font-size: 0.92rem;
   padding: 0.5rem 0.7rem;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  background: var(--surface);
   color: var(--text);
 }
 
 input[type="password"] {
   padding: 0.5rem 0.7rem;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  background: var(--surface);
   color: var(--text);
   font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
   font-size: 0.92rem;
@@ -202,19 +239,29 @@ input[type="password"] {
 
 button {
   padding: 0.45rem 0.9rem;
-  border: 1px solid transparent;
-  border-radius: 8px;
+  border: 0;
+  border-radius: 11px;
   background: var(--accent);
-  color: #ffffff;
+  color: var(--on-accent);
   font-size: 0.92rem;
+  font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
 }
 
-button.plain {
-  background: transparent;
-  color: var(--accent);
-  border-color: var(--line);
+button.plain,
+button.quiet {
+  background: var(--control);
+  color: var(--text);
+}
+
+button.danger {
+  color: var(--warn);
+}
+
+:focus-visible {
+  outline: 3px solid color-mix(in srgb, var(--accent) 60%, transparent);
+  outline-offset: 2px;
 }
 
 button:disabled {
@@ -248,9 +295,9 @@ button:disabled {
 .qr-box {
   margin-top: 0.85rem;
   padding: 0.9rem;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--background);
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -263,7 +310,7 @@ button:disabled {
   padding: 0.5rem;
   background: #ffffff;
   border-radius: 8px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--border);
 }
 
 .check {
@@ -285,9 +332,9 @@ button:disabled {
   padding: 0.7rem 0.8rem;
   max-height: 16rem;
   overflow: auto;
-  border-radius: 8px;
-  border: 1px solid var(--line);
-  background: var(--code-bg);
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--control);
   font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
   font-size: 0.82rem;
   line-height: 1.45;
@@ -303,9 +350,9 @@ button:disabled {
 .banner {
   margin: 0 0 1rem;
   padding: 0.65rem 0.9rem;
-  border-radius: 8px;
+  border-radius: 10px;
   border: 1px solid var(--warn);
-  background: var(--card);
+  background: var(--surface);
   color: var(--warn);
   font-size: 0.92rem;
 }
@@ -314,5 +361,3 @@ button:disabled {
   text-align: center;
   padding: 2rem 1.25rem;
 }
-
-

@@ -1,24 +1,34 @@
-// Voice candidates: 3 per round for the narrator and each main character. Listen, pick
-// one, or describe another voice for 3 new candidates. Runs on the laptop's GPU.
+// Voice candidates, a card for each character: 3 per round for the narrator and each main
+// character. Listen, pick one, or describe another voice for 3 new candidates. Runs on the
+// laptop's GPU.
 import { useEffect, useState } from "react";
-import { RefreshControl, ScrollView, StyleSheet, TextInput, View } from "react-native";
+import { Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 
 import { api } from "../api";
+import { clock } from "../format";
 import { hasKey, useI18n } from "../i18n";
+import { Icon } from "../icon";
 import { errorText, isUnauthorised, useNav } from "../nav";
 import { stopPreview, togglePreview, usePreview } from "../preview";
-import { base, color, font, radius, space } from "../theme";
+import { font, makeStyles, radius, size, space, TOUCH, useTheme } from "../theme";
+import { NARRATOR_ID } from "../tokens";
 import type { Book, Candidate, Queue, Round, VoiceMember, Voices } from "../types";
-import { Body, Button, Card, CardHead, Link, Loading, Muted, Progress, Row, Title, Warn } from "../ui";
+import { Avatar, Body, Button, Card, CardHead, Link, Loading, Muted, PageError, PageHead, Progress, Segmented, Warn } from "../ui";
 import { useRemote } from "../useRemote";
 import { QueueBar } from "./QueueBar";
 
 const active = (state: string) => state === "queued" || state === "running";
 
 export function VoicesScreen({ id }: { id: string }) {
+  const styles = useStyles();
+  const { base } = useTheme();
   const { t, fmt, lang } = useI18n();
   const nav = useNav();
   const [error, setError] = useState("");
+  const [shown, setShown] = useState<"all" | "left">("all");
+  // "Not picked" lists who was without a voice when it was chosen: a card does not go away
+  // under the finger the moment its voice is picked, with a clip of it still playing.
+  const [kept, setKept] = useState<string[]>([]);
   const remote = useRemote(
     () =>
       Promise.all([api<Book>(`/api/books/${id}`), api<Voices>(`/api/books/${id}/voices`), api<Queue>("/api/queue")]),
@@ -43,10 +53,7 @@ export function VoicesScreen({ id }: { id: string }) {
   if (remote.loading && !remote.data) return <Loading />;
   if (!remote.data)
     return (
-      <View style={styles.page}>
-        <Link label={t("backBook")} onPress={nav.pop} />
-        <Warn>{errorText(lang, remote.error)}</Warn>
-      </View>
+      <PageError back={t("backBook")} onBack={nav.pop} message={errorText(lang, remote.error)} retry={t("retry")} onRetry={remote.reload} />
     );
   const [book, v, queue] = remote.data;
   const job = v.job;
@@ -60,16 +67,15 @@ export function VoicesScreen({ id }: { id: string }) {
     (m) => !m.rounds.length || m.rounds.some((r) => r.candidates.some((c) => !c.ready && !c.failed)),
   );
 
-  return (
-    <ScrollView
-      contentContainerStyle={styles.page}
-      keyboardShouldPersistTaps="handled"
-      automaticallyAdjustKeyboardInsets // iOS scrolls only a one-line field clear of the keyboard by itself
-      refreshControl={<RefreshControl refreshing={false} onRefresh={remote.reload} />}
-    >
-      <Link label={t("backBook")} onPress={nav.pop} />
-      <Title meta={book.title}>{t("voicesTitle")}</Title>
-      <QueueBar queue={queue} onChange={remote.reload} />
+  const left = v.characters.filter((m) => !m.chosen);
+  const listed = shown === "all" ? v.characters : v.characters.filter((m) => !m.chosen || kept.includes(m.id));
+  const label = running
+    ? t("voicesStop")
+    : v.characters.some((m) => m.rounds.length)
+      ? t("voicesContinue")
+      : t("voicesStart");
+  const jobCard = (
+    <>
       <Card>
         <CardHead
           title={t("voicesCardTitle")}
@@ -77,13 +83,7 @@ export function VoicesScreen({ id }: { id: string }) {
             running || missing ? (
               <Button
                 kind={running ? "plain" : "primary"}
-                label={
-                  running
-                    ? t("voicesStop")
-                    : v.characters.some((m) => m.rounds.length)
-                      ? t("voicesContinue")
-                      : t("voicesStart")
-                }
+                label={label}
                 onPress={async () => {
                   await post("", { action: running ? "stop" : "start" });
                 }}
@@ -94,13 +94,51 @@ export function VoicesScreen({ id }: { id: string }) {
         <Body style={job.state === "failed" ? base.warn : undefined}>{state}</Body>
         {job.state === "running" && job.total ? <Progress value={job.done || 0} max={job.total} /> : null}
         <Muted>{t("voicesHelp")}</Muted>
-        {error ? <Warn>{error}</Warn> : null}
       </Card>
-      <View style={styles.list}>
-        {v.characters.map((m) => (
-          <Member key={m.id} id={id} m={m} post={post} verr={verr} />
-        ))}
-      </View>
+      <QueueBar queue={queue} onChange={remote.reload} />
+    </>
+  );
+  // While there is something to make, that comes first; with every voice made, the choosing does.
+  const making = running || missing || job.state === "failed";
+
+  return (
+    <ScrollView
+      contentContainerStyle={styles.page}
+      keyboardShouldPersistTaps="handled"
+      automaticallyAdjustKeyboardInsets // iOS scrolls only a one-line field clear of the keyboard by itself
+      refreshControl={<RefreshControl refreshing={false} onRefresh={remote.reload} />}
+    >
+      <PageHead back={t("backBook")} onBack={nav.pop} title={t("voicesChoose")}>
+        {/* The count stays whole beside a long title, and under it where there is no room. */}
+        <View style={styles.sub}>
+          <Text numberOfLines={1} style={[base.muted, styles.title]}>
+            {book.title}
+          </Text>
+          <Text style={base.muted}>
+            {t("voicesPicked", { n: v.characters.length - left.length, total: v.characters.length })}
+          </Text>
+        </View>
+      </PageHead>
+      {v.characters.length ? (
+        <Segmented<"all" | "left">
+          value={shown}
+          onChange={(to) => {
+            setKept(left.map((m) => m.id));
+            setShown(to);
+          }}
+          items={[
+            { key: "all", label: t("voicesAll", { n: v.characters.length }) },
+            { key: "left", label: t("voicesLeft", { n: left.length }) },
+          ]}
+        />
+      ) : null}
+      {error ? <Warn>{error}</Warn> : null}
+      {making ? jobCard : null}
+      {listed.map((m) => (
+        <Member key={m.id} id={id} m={m} post={post} verr={verr} />
+      ))}
+      {listed.length === 0 && v.characters.length > 0 ? <Muted style={styles.none}>{t("voicesAllPicked")}</Muted> : null}
+      {making ? null : jobCard}
     </ScrollView>
   );
 }
@@ -116,30 +154,36 @@ function Member({
   post: (path: string, body: unknown) => Promise<boolean>;
   verr: (code: string | null) => string;
 }) {
+  const styles = useStyles();
+  const { base, color } = useTheme();
   const { t } = useI18n();
   const [describing, setDescribing] = useState(false);
   const [text, setText] = useState("");
+  const name = m.narrator ? t("narrator") : m.name;
   return (
-    <Row>
+    <Card style={styles.card}>
       <View style={styles.who}>
-        <Body style={styles.name}>{m.narrator ? t("narrator") : m.name}</Body>
-        {m.chosen ? (
-          <Muted style={styles.chosenTag}>{t("voiceChosenTag", { round: m.chosen.round, n: m.chosen.n })}</Muted>
-        ) : null}
+        <Avatar id={m.narrator ? NARRATOR_ID : m.id} name={name} size={46} />
+        <View style={styles.flex}>
+          <Text style={base.h3} accessibilityRole="header">
+            {name}
+          </Text>
+          {m.voice ? <Muted>{m.voice}</Muted> : null}
+        </View>
       </View>
-      {m.voice ? <Muted>{m.voice}</Muted> : null}
       {m.rounds.map((round) => (
-        <View key={round.round} style={styles.round}>
-          <Muted>
-            {round.description
-              ? t("voiceRoundOwn", { round: round.round, text: round.description })
-              : t("voiceRound", { round: round.round })}
-          </Muted>
-          <View style={styles.cands}>
-            {round.candidates.map((c) => (
-              <CandidateBox key={c.n} id={id} m={m} round={round} c={c} post={post} verr={verr} />
-            ))}
-          </View>
+        <View key={round.round}>
+          {/* The only round, from the character's own description, needs no heading. */}
+          {round.description || m.rounds.length > 1 ? (
+            <Muted style={styles.round}>
+              {round.description
+                ? t("voiceRoundOwn", { round: round.round, text: round.description })
+                : t("voiceRound", { round: round.round })}
+            </Muted>
+          ) : null}
+          {round.candidates.map((c) => (
+            <CandidateRow key={c.n} id={id} m={m} name={name} round={round} c={c} post={post} verr={verr} />
+          ))}
         </View>
       ))}
       {m.rounds.length ? (
@@ -154,7 +198,7 @@ function Member({
               placeholderTextColor={color.muted}
               style={styles.input}
             />
-            <View style={styles.cands}>
+            <View style={styles.buttons}>
               <Button
                 kind="primary"
                 label={t("voiceDescribeSend")}
@@ -170,16 +214,20 @@ function Member({
             </View>
           </View>
         ) : (
-          <Link label={t("voiceDescribe")} onPress={() => setDescribing(true)} />
+          <View style={styles.more}>
+            <Link label={t("voiceDescribe")} onPress={() => setDescribing(true)} />
+          </View>
         )
       ) : null}
-    </Row>
+    </Card>
   );
 }
 
-function CandidateBox({
+/** One candidate: hear it, and pick it. */
+function CandidateRow({
   id,
   m,
+  name,
   round,
   c,
   post,
@@ -187,65 +235,115 @@ function CandidateBox({
 }: {
   id: string;
   m: VoiceMember;
+  name: string;
   round: Round;
   c: Candidate;
   post: (path: string, body: unknown) => Promise<boolean>;
   verr: (code: string | null) => string;
 }) {
+  const styles = useStyles();
+  const { base, color } = useTheme();
   const { t } = useI18n();
   const preview = usePreview();
   const key = `${m.slot}/${round.round}/${c.n}`;
+  const [busy, setBusy] = useState(false);
   const chosen = Boolean(m.chosen && m.chosen.round === round.round && m.chosen.n === c.n);
   const playing = preview.current === key;
+  const failed = preview.failed === key;
+  const label = t("voiceNumber", { n: c.n });
+  const about = `${name}, ${label}`;
   return (
-    <View style={[styles.cand, chosen && styles.chosen]}>
-      <Button
-        label={playing ? `■ ${c.n}` : preview.failed === key ? t("voicePlayFailed") : `▶ ${c.n}`}
+    <View style={styles.cand}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`${t(playing ? "voicesStop" : "playPlay")}: ${about}`}
+        accessibilityState={{ disabled: !c.ready }}
         disabled={!c.ready}
         onPress={() => togglePreview(key, `/api/books/${id}/voices/${key}/line.wav`)}
-      />
+        style={({ pressed }) => [styles.touch, pressed && styles.pressed, !c.ready && styles.off]}
+      >
+        <View style={[styles.play, chosen && styles.playChosen, playing && styles.playing]}>
+          <Icon
+            name={playing ? "stop" : "play"}
+            colour={playing ? color.onAccent : chosen ? color.accentInk : color.text}
+            size={16}
+          />
+        </View>
+      </Pressable>
+      <View style={styles.flex}>
+        <Text style={base.body}>{label}</Text>
+        {failed ? (
+          <Text accessibilityLiveRegion="polite" style={base.warn}>
+            {t("voicePlayFailed")}
+          </Text>
+        ) : null}
+      </View>
+      {playing && preview.duration > 0 ? <Text style={base.number}>{clock(preview.duration)}</Text> : null}
       {c.ready ? (
-        <Button
-          kind={chosen ? "primary" : "plain"}
-          label={chosen ? t("voiceChosen") : t("voicePick")}
-          disabled={chosen}
-          onPress={() => post("/pick", { character: m.id, round: round.round, n: c.n }).then(() => {})}
-        />
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`${t(chosen ? "voicePicked" : "voicePick")}: ${about}`}
+          accessibilityState={{ selected: chosen, disabled: chosen || busy }}
+          disabled={chosen || busy}
+          onPress={async () => {
+            setBusy(true);
+            await post("/pick", { character: m.id, round: round.round, n: c.n });
+            setBusy(false);
+          }}
+          style={({ pressed }) => [styles.pickTouch, pressed && styles.pressed, busy && styles.off]}
+        >
+          <View style={[styles.pick, chosen && styles.picked]}>
+            <Text style={[styles.pickText, chosen && styles.pickedText]}>{t(chosen ? "voicePicked" : "voicePick")}</Text>
+          </View>
+        </Pressable>
       ) : (
-        <Muted>{c.failed ? verr(c.failed) : t("voiceWaiting")}</Muted>
+        <Muted style={styles.why}>{c.failed ? verr(c.failed) : t("voiceWaiting")}</Muted>
       )}
     </View>
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = makeStyles(({ base, body, color }) => ({
   page: { padding: space.page, gap: space.gap, paddingBottom: 120 },
-  list: { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: color.border },
-  who: { flexDirection: "row", justifyContent: "space-between", alignItems: "baseline", gap: 12 },
-  name: { fontWeight: "600" },
-  chosenTag: { color: color.lavenderInk },
-  round: { gap: 8, marginTop: 10 },
-  cands: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
+  flex: { flex: 1 },
+  sub: { flexDirection: "row", flexWrap: "wrap", columnGap: 12 },
+  title: { flexShrink: 1 },
+  none: { textAlign: "center", paddingVertical: 24 },
+  card: { gap: 0, paddingVertical: 14 },
+  who: { flexDirection: "row", alignItems: "center", gap: 14, paddingBottom: 12 },
+  round: { paddingTop: 12, paddingBottom: 8, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: color.border },
   cand: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
-    padding: 4,
-    borderRadius: radius.control,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: color.border,
+    gap: 8,
+    minHeight: 54,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: color.border,
   },
-  chosen: { backgroundColor: color.lavender, borderColor: color.lavender },
-  describe: { gap: 8, marginTop: 10 },
+  // Drawn 34 wide, 44 to the finger; the circle still starts at the card's edge.
+  touch: { width: TOUCH, height: TOUCH, marginLeft: -5, alignItems: "center", justifyContent: "center" },
+  play: { width: 34, height: 34, borderRadius: 17, alignItems: "center", justifyContent: "center", backgroundColor: color.control },
+  playChosen: { backgroundColor: color.accentSoft },
+  playing: { backgroundColor: color.accent },
+  pickTouch: { minHeight: TOUCH, minWidth: TOUCH, justifyContent: "center" },
+  pick: { borderRadius: radius.pill, backgroundColor: color.control, paddingHorizontal: 12, paddingVertical: 5 },
+  picked: { backgroundColor: color.accentSoft },
+  pickText: { fontFamily: body, fontSize: size.small, lineHeight: 19, color: color.text },
+  pickedText: { fontFamily: font.sans, fontWeight: "600", color: color.accentInk },
+  why: { flexShrink: 1, maxWidth: "55%", textAlign: "right" },
+  pressed: { opacity: 0.7 },
+  off: { opacity: 0.4 },
+  more: { paddingTop: 8, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: color.border },
+  buttons: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
+  describe: { gap: 8, paddingTop: 12, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: color.border },
   input: {
     ...base.body,
-    fontFamily: font.mono,
     minHeight: 72,
     padding: 10,
     textAlignVertical: "top",
     borderRadius: radius.inner,
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: color.border,
-    backgroundColor: color.surface,
+    backgroundColor: color.background,
   },
-});
+}));
