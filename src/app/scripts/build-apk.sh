@@ -117,7 +117,8 @@ cd android
   --max-workers=2 \
   -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=768m" \
   -Pkotlin.compiler.execution.strategy=in-process \
-  -PreactNativeArchitectures=arm64-v8a
+  -PreactNativeArchitectures=arm64-v8a \
+  -PreactNativeDevServerIp=localhost
 
 APK=app/build/outputs/apk/release/app-release.apk
 # Any failed signing step removes the APK, so the release path never holds a debug-signed
@@ -143,6 +144,14 @@ if [ -n "$release_password" ]; then
   mv -f "$APK.signed" "$APK"
 fi
 ls -lh "$APK"
+
+# React Native writes the address of the building machine into the APK (for development
+# builds) unless it is given one, as above. A build that carries another one is not kept.
+RESOURCES=$("${APKSIGNER%/*}/aapt2" dump resources "$APK") || fail_apk "aapt2 could not read $APK."
+DEV_SERVER=$(awk '/react_native_dev_server_ip$/ { getline; print $2 }' <<<"$RESOURCES")
+if [ "$DEV_SERVER" != '"localhost"' ]; then
+  fail_apk "The APK names $DEV_SERVER as its development server, not localhost."
+fi
 
 # Check which key signed the APK: never the React Native template's public debug key,
 # exactly one signer, and the pinned certificate when RELEASE_CERT_SHA256 is set.
